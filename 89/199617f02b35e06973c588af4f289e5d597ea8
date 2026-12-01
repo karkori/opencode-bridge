@@ -1,0 +1,16 @@
+ui/panel.css
+  h_cf5ef453a1a9ed 151-201
+ui/panel.ts
+  h_cf5ef453a1a9ed 112,155,228,259,286,331,340,356-393,396,400-413,470,472-476,643,873-874,1036,1081,1090,1279,1734-1740,1742,1748
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "89199617f02b35e06973c588af4f289e5d597ea8",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
