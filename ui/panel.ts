@@ -109,6 +109,7 @@ type StatusFilter = "all" | "running" | "idle" | "failed";
 interface UiState {
   tab: ActiveTab;
   loading: boolean;
+  syncing: boolean;
   error: string | null;
   notice: string | null;
   sessions: SessionSummary[];
@@ -151,6 +152,7 @@ const emptySelection = (): ModelSelection => ({
 const state: UiState = {
   tab: "sessions",
   loading: true,
+  syncing: false,
   error: null,
   notice: null,
   sessions: [],
@@ -223,6 +225,7 @@ function maybeStartSessionsListPolling(): void {
       return;
     }
     sessionsListPollInFlight = true;
+    setSyncing(true);
     void app
       .callServerTool({
         name: "opencode_list_sessions",
@@ -253,6 +256,7 @@ function maybeStartSessionsListPolling(): void {
       .catch(() => undefined)
       .finally(() => {
         sessionsListPollInFlight = false;
+        setSyncing(false);
       });
   }, 3_000);
 }
@@ -279,6 +283,7 @@ function startSessionPolling(sessionId: string, options: SessionPollOptions = {}
       return;
     }
     pollInFlight = true;
+    setSyncing(true);
     void app
       .callServerTool({
         name: "opencode_session_status",
@@ -318,16 +323,12 @@ function startSessionPolling(sessionId: string, options: SessionPollOptions = {}
 
           if (titleStillPending) {
             idleTicksAfterFinish++;
-            state.notice = "OpenCode finished — waiting briefly for auto-generated title…";
             render();
             return;
           }
 
           stopSessionPolling();
-          state.notice =
-            detail.status === "idle"
-              ? "OpenCode finished processing."
-              : `OpenCode session ended (${detail.status}).`;
+          state.notice = null;
           // Update sessions cache silently without clobbering detail view
           void refreshSessions(true);
           render();
@@ -336,6 +337,7 @@ function startSessionPolling(sessionId: string, options: SessionPollOptions = {}
       .catch(() => undefined)
       .finally(() => {
         pollInFlight = false;
+        setSyncing(false);
       });
   }, 2_500);
 }
@@ -351,10 +353,62 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+let refreshBtnEl: HTMLButtonElement | null = null;
+
+function setSyncing(active: boolean): void {
+  state.syncing = active;
+  if (refreshBtnEl && refreshBtnEl.isConnected) {
+    refreshBtnEl.classList.toggle("is-spinning", active || state.loading);
+  }
+}
+
+function createRefreshIcon(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("class", "icon-svg");
+  svg.setAttribute("aria-hidden", "true");
+
+  const path1 = document.createElementNS(ns, "path");
+  path1.setAttribute("d", "M21 12a9 9 0 1 1-2.64-6.36");
+  const path2 = document.createElementNS(ns, "polyline");
+  path2.setAttribute("points", "21 3 21 9 15 9");
+  svg.append(path1, path2);
+  return svg;
+}
+
+function createStatusPill(status: SessionSummary["status"]): HTMLElement {
+  const pill = el("span", `pill pill-${status}`);
+  if (status === "running") {
+    pill.append(el("span", "status-dot"));
+  }
+  pill.append(document.createTextNode(status));
+  return pill;
+}
+
 function shortWorkspaceName(cwd: string): string {
   const normalized = cwd.replace(/\/+$/, "");
-  const parts = normalized.split("/");
+  const parts = normalized.split("/").filter((p) => p.length > 0);
   return parts[parts.length - 1] || normalized || "/";
+}
+
+function disambiguatedWorkspaceLabel(cwd: string, allCwds: readonly string[]): string {
+  const base = shortWorkspaceName(cwd);
+  const duplicates = allCwds.filter((other) => shortWorkspaceName(other) === base);
+  if (duplicates.length <= 1) return base;
+  const parts = cwd
+    .replace(/\/+$/, "")
+    .split("/")
+    .filter((p) => p.length > 0);
+  if (parts.length >= 2) {
+    return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+  }
+  return base;
 }
 
 function formatCompactTokens(n: number): string {
@@ -413,8 +467,13 @@ function getKnownWorkspaces(): Array<{ cwd: string; label: string; count: number
   if (state.modelsData?.cwd && !counts.has(state.modelsData.cwd)) {
     counts.set(state.modelsData.cwd, 0);
   }
+  const allCwds = [...counts.keys()];
   return [...counts.entries()]
-    .map(([cwd, count]) => ({ cwd, label: shortWorkspaceName(cwd), count }))
+    .map(([cwd, count]) => ({
+      cwd,
+      label: disambiguatedWorkspaceLabel(cwd, allCwds),
+      count,
+    }))
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
 }
 
@@ -563,7 +622,6 @@ async function openSessionDetail(sessionId: string): Promise<void> {
       state.sessionDetail = detail;
       state.promptSel = selectionFromSpec(detail.model, detail.agent);
       if (detail.status === "running") {
-        state.notice = "OpenCode is running in the background (auto-refreshing every 2.5s)…";
         startSessionPolling(sessionId);
       }
     }
@@ -582,7 +640,7 @@ async function handleSendPrompt(): Promise<void> {
     state.sessionDetail?.recent_messages.filter((m) => m.role === "assistant").length ?? 0;
   state.sendingPrompt = true;
   state.error = null;
-  state.notice = "Enqueuing prompt in OpenCode…";
+  state.notice = null;
   render();
   try {
     const chosenModel = composeModelString(state.promptSel);
@@ -601,7 +659,6 @@ async function handleSendPrompt(): Promise<void> {
       state.notice = null;
     } else {
       state.promptDraft = "";
-      state.notice = "Prompt running in OpenCode (auto-refreshing every 2.5s)…";
       await openSessionDetail(targetSessionId);
       startSessionPolling(targetSessionId, {
         previousAssistantCount,
@@ -813,10 +870,8 @@ async function handleCreateSession(sendInitialPrompt: boolean): Promise<void> {
     state.newTitle = "";
     state.newPrompt = "";
     state.tab = "sessions";
-    await refreshSessions();
-    state.notice = sendInitialPrompt
-      ? `Created ${createdId} — OpenCode is running your prompt (auto-refreshing every 2.5s)…`
-      : `Created session ${createdId}.`;
+    state.notice = null;
+    await refreshSessions(true);
     await openSessionDetail(createdId);
     if (sendInitialPrompt) {
       startSessionPolling(createdId, {
@@ -978,7 +1033,7 @@ function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElement {
 
   const header = el("div", "row");
   header.append(el("span", "title-text", s.title));
-  header.append(el("span", `pill pill-${s.status}`, s.status));
+  header.append(createStatusPill(s.status));
 
   const meta = el("div", "meta-line");
   meta.append(el("span", "mono", s.session_id));
@@ -1023,6 +1078,7 @@ function renderSessionCardsInto(resultsContainer: HTMLElement): void {
       else groups.set(s.cwd, [s]);
     }
 
+    const allGroupCwds = [...groups.keys()];
     for (const [cwd, items] of groups.entries()) {
       const details = document.createElement("details");
       details.className = "workspace-group";
@@ -1031,7 +1087,7 @@ function renderSessionCardsInto(resultsContainer: HTMLElement): void {
       const summary = document.createElement("summary");
       summary.className = "workspace-summary";
       const left = el("div");
-      left.append(el("span", "workspace-name", shortWorkspaceName(cwd)));
+      left.append(el("span", "workspace-name", disambiguatedWorkspaceLabel(cwd, allGroupCwds)));
       left.append(el("div", "muted mono", cwd));
       const right = el("span", "pill", `${items.length}`);
       summary.append(left, right);
@@ -1220,7 +1276,7 @@ function renderSessionDetail(container: HTMLElement): void {
   const summaryCard = el("div", "card");
   const hRow = el("div", "row");
   hRow.append(el("span", "title-text", detail.title));
-  hRow.append(el("span", `pill pill-${detail.status}`, detail.status));
+  hRow.append(createStatusPill(detail.status));
 
   const meta = el("div", "meta-line");
   meta.append(el("span", "mono", detail.session_id));
@@ -1675,13 +1731,21 @@ function render(): void {
     render();
   });
 
-  const refreshBtn = el("button", "btn btn-sm", state.loading ? "…" : "Refresh");
+  const refreshBtn = el(
+    "button",
+    `btn btn-sm btn-icon${state.loading || state.syncing ? " is-spinning" : ""}`,
+  );
+  refreshBtn.type = "button";
+  refreshBtn.title = "Refresh";
+  refreshBtn.setAttribute("aria-label", "Refresh");
   refreshBtn.disabled = state.loading;
+  refreshBtn.append(createRefreshIcon());
   refreshBtn.addEventListener("click", () => {
     if (state.tab === "models") void loadModels();
     else if (state.selectedSessionId) void openSessionDetail(state.selectedSessionId);
     else void refreshSessions();
   });
+  refreshBtnEl = refreshBtn;
 
   topActions.append(defaultChip, refreshBtn);
   topbar.append(brand, topActions);
