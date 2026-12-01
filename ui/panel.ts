@@ -44,6 +44,14 @@ interface CompactDiffSummary {
   files: CompactDiffFile[];
 }
 
+interface ActiveBackgroundJob {
+  id: string;
+  kind: string;
+  status: string;
+  label: string;
+  child_session_id?: string;
+}
+
 interface SessionStatusData {
   session_id: string;
   title: string;
@@ -53,6 +61,7 @@ interface SessionStatusData {
   agent?: string;
   updated_at: string;
   pending_permissions: Array<{ id: string; action: string; resources: string[] }>;
+  active_background_jobs?: ActiveBackgroundJob[];
   recent_messages: CompactMessage[];
   diff?: CompactDiffSummary;
 }
@@ -1284,6 +1293,18 @@ function renderSessionDetail(container: HTMLElement): void {
   if (detail.agent) meta.append(el("span", undefined, `• ${detail.agent}`));
 
   summaryCard.append(hRow, meta, el("div", "muted mono", detail.cwd));
+  if (detail.active_background_jobs && detail.active_background_jobs.length > 0) {
+    const jobsRow = el("div", "meta-line");
+    for (const job of detail.active_background_jobs) {
+      const badge = el("span", "pill running");
+      badge.append(
+        el("span", "pill-dot"),
+        document.createTextNode(`${job.kind}: ${job.label}`),
+      );
+      jobsRow.append(badge);
+    }
+    summaryCard.append(jobsRow);
+  }
   container.append(summaryCard);
 
   // Prompt composer with Pro Cascading Selectors

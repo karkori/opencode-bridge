@@ -1,7 +1,13 @@
-import { OpenCode, type OpenCodeClient, type SessionMessageAssistant } from "@opencode/client";
+import {
+  type JobInfo,
+  OpenCode,
+  type OpenCodeClient,
+  type SessionMessageAssistant,
+} from "@opencode/client";
 import { type BridgeConfig, type PermissionMode, redactSecrets } from "./config.js";
 import { type DiscoveredEndpoint, discoverOpenCodeEndpoint } from "./discovery.js";
 import {
+  type ActiveBackgroundJob,
   type CompactDiffSummary,
   type CompactMessage,
   type CompactSessionSummary,
@@ -132,6 +138,7 @@ export interface PromptSessionResult {
   readonly tools_used?: readonly string[];
   readonly error?: string;
   readonly denied_permissions?: readonly DeniedPermissionRecord[];
+  readonly active_background_jobs?: readonly ActiveBackgroundJob[];
   readonly diff?: CompactDiffSummary;
   readonly note?: string;
 }
@@ -155,6 +162,7 @@ export interface SessionStatusResult {
     readonly action: string;
     readonly resources: readonly string[];
   }[];
+  readonly active_background_jobs?: readonly ActiveBackgroundJob[];
   readonly recent_messages: readonly CompactMessage[];
   readonly diff?: CompactDiffSummary;
 }
@@ -232,20 +240,32 @@ function formatSafeError(error: unknown, secrets: readonly (string | undefined)[
   return redactSecrets(raw, secrets);
 }
 
+export interface OpenCodeBridgeServiceOverrides {
+  readonly client?: OpenCodeClient;
+  readonly pollIntervalMs?: number;
+  readonly bgHandoffGraceMs?: number;
+}
+
 export class OpenCodeBridgeService implements BridgeBackend {
   private endpoint: DiscoveredEndpoint | undefined;
   private client: OpenCodeClient | undefined;
   private readonly sessionModes = new Map<string, PermissionMode>();
   private readonly knownSecrets = new Set<string>();
+  private readonly pollIntervalMs: number;
+  private readonly bgHandoffGraceMs: number;
 
   constructor(
     private readonly config: BridgeConfig,
     private readonly logger: Logger,
     private readonly preferences?: PreferencesStore,
+    overrides?: OpenCodeBridgeServiceOverrides,
   ) {
     if (config.password) {
       this.knownSecrets.add(config.password);
     }
+    this.client = overrides?.client;
+    this.pollIntervalMs = overrides?.pollIntervalMs ?? POLL_INTERVAL_MS;
+    this.bgHandoffGraceMs = overrides?.bgHandoffGraceMs ?? 8_000;
   }
 
   async getBridgeDefaults(): Promise<BridgeDefaults> {
@@ -387,26 +407,111 @@ export class OpenCodeBridgeService implements BridgeBackend {
     });
   }
 
+  private formatJobInfo(job: JobInfo): ActiveBackgroundJob {
+    const secrets = this.getActiveSecrets();
+    if (job.kind === "subagent") {
+      const desc = job.description?.trim() || job.title?.trim() || "subagent task";
+      return {
+        id: job.id,
+        kind: job.kind,
+        status: job.status,
+        label: redactSecrets(`${job.agent}: ${desc}`, secrets),
+        child_session_id: job.childSessionID,
+      };
+    }
+    if (job.kind === "shell") {
+      const firstLine = job.command.split(/\r?\n/, 1)[0]?.trim() || job.title?.trim() || "shell";
+      return {
+        id: job.id,
+        kind: job.kind,
+        status: job.status,
+        label: redactSecrets(firstLine, secrets),
+      };
+    }
+    return {
+      id: job.id,
+      kind: job.kind,
+      status: job.status,
+      label: redactSecrets(job.title?.trim() || job.kind, secrets),
+    };
+  }
+
+  private async listActiveBackgroundJobs(
+    client: OpenCodeClient,
+    sessionID: string,
+    knownActiveMap?: Record<string, unknown>,
+  ): Promise<ActiveBackgroundJob[]> {
+    const [jobsRaw, childrenRes, activeMap] = await Promise.all([
+      client.experimental?.job
+        ?.list({ sessionID, status: "running", descendants: true })
+        .catch(() => [] as JobInfo[]) ?? Promise.resolve([] as JobInfo[]),
+      client.session
+        .list({ parentID: sessionID, limit: 20, archived: false })
+        .catch(() => ({ data: [] })),
+      knownActiveMap !== undefined
+        ? Promise.resolve(knownActiveMap)
+        : client.session.active().catch(() => ({})),
+    ]);
+
+    const result: ActiveBackgroundJob[] = [];
+    const seenChildIds = new Set<string>();
+
+    for (const job of jobsRaw) {
+      if (job.status !== "running") continue;
+      const formatted = this.formatJobInfo(job);
+      result.push(formatted);
+      if (formatted.child_session_id) {
+        seenChildIds.add(formatted.child_session_id);
+      }
+    }
+
+    for (const child of childrenRes.data) {
+      if (seenChildIds.has(child.id)) continue;
+      const childActive = Object.prototype.hasOwnProperty.call(activeMap, child.id);
+      if (deriveSessionState(child, childActive) === "running") {
+        seenChildIds.add(child.id);
+        result.push({
+          id: child.id,
+          kind: "subagent",
+          status: "running",
+          label: child.title?.trim() || "subagent",
+          child_session_id: child.id,
+        });
+      }
+    }
+
+    return result;
+  }
+
   async listSessions(params: ListSessionsParams): Promise<ListSessionsResult> {
     const cwd = params.cwd ? await resolveAndValidateCwd(params.cwd) : undefined;
     const limit = params.limit ?? 10;
 
     return this.withClient(async (client) => {
-      const [sessionsRes, activeMap] = await Promise.all([
+      const [sessionsRes, activeMap, runningJobs] = await Promise.all([
         client.session.list({
           limit,
           order: "desc",
           archived: false,
+          parentID: null,
           ...(cwd !== undefined ? { directory: cwd } : {}),
           ...(params.search !== undefined && params.search.trim().length > 0
             ? { search: params.search.trim() }
             : {}),
         }),
         client.session.active(),
+        client.experimental?.job
+          ?.list({ status: "running" })
+          .catch(() => [] as JobInfo[]) ?? Promise.resolve([] as JobInfo[]),
       ]);
 
       const activeIds = new Set(Object.keys(activeMap));
-      const sessions = sessionsRes.data.map((s) => formatSessionSummary(s, activeIds.has(s.id)));
+      const sessionsWithRunningJobs = new Set(
+        runningJobs.filter((j) => j.status === "running").map((j) => j.sessionID),
+      );
+      const sessions = sessionsRes.data.map((s) =>
+        formatSessionSummary(s, activeIds.has(s.id), sessionsWithRunningJobs.has(s.id)),
+      );
 
       return {
         sessions,
@@ -629,6 +734,27 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
     let promptEnqueuedAt = Date.now();
     let sawRunningOrEnqueued = false;
+    let sawBackgroundJobs = false;
+    let backgroundJobsClearedAt: number | undefined;
+    let lastAssistantIdAtBgStart: string | undefined;
+    let latestActiveJobs: ActiveBackgroundJob[] = [];
+
+    const recordBackgroundJobs = async (jobs: ActiveBackgroundJob[]): Promise<void> => {
+      latestActiveJobs = jobs;
+      if (jobs.length > 0) {
+        if (!sawBackgroundJobs) {
+          const snap = await client.message
+            .list({ sessionID, limit: 6, order: "desc" })
+            .catch(() => ({ data: [] }));
+          const lastAsst = snap.data.find((m): m is SessionMessageAssistant => m.type === "assistant");
+          lastAssistantIdAtBgStart = lastAsst?.id;
+        }
+        sawBackgroundJobs = true;
+        backgroundJobsClearedAt = undefined;
+      } else if (sawBackgroundJobs && backgroundJobsClearedAt === undefined) {
+        backgroundJobsClearedAt = Date.now();
+      }
+    };
 
     const eventLoopPromise = (async (): Promise<void> => {
       try {
@@ -663,6 +789,18 @@ export class OpenCodeBridgeService implements BridgeBackend {
           if (!sawRunningOrEnqueued) continue;
 
           if (event.type === "session.execution.succeeded" || event.type === "session.idle") {
+            const activeJobs = await this.listActiveBackgroundJobs(client, sessionID);
+            await recordBackgroundJobs(activeJobs);
+            if (activeJobs.length > 0) {
+              this.logger.info(
+                "OpenCode session went idle while background jobs are running; continuing to wait",
+                {
+                  session_id: sessionID,
+                  active_jobs: activeJobs.length,
+                },
+              );
+              continue;
+            }
             outcome = "completed";
             settled = true;
             waitController.abort();
@@ -715,19 +853,11 @@ export class OpenCodeBridgeService implements BridgeBackend {
     const startedAt = Date.now();
     const pollLoopPromise = (async (): Promise<void> => {
       while (!waitController.signal.aborted && !settled) {
-        await delay(POLL_INTERVAL_MS, waitController.signal);
+        await delay(this.pollIntervalMs, waitController.signal);
         if (waitController.signal.aborted || settled) break;
         tick++;
 
         try {
-          if (hooks.onProgress) {
-            const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
-            await hooks.onProgress(
-              tick,
-              `OpenCode session ${sessionID} still running (${elapsedSec}s elapsed)…`,
-            );
-          }
-
           // Guard against any pending permission request missed on SSE
           const pendingPerms = await client.permission.list({ sessionID });
           for (const req of pendingPerms) {
@@ -738,25 +868,68 @@ export class OpenCodeBridgeService implements BridgeBackend {
             });
           }
 
-          // Check whether the session has finished since the prompt was enqueued
+          // Check whether the session or any background subagent/job is still running
           const activeMap = await client.session.active();
           const isStillActive = Object.prototype.hasOwnProperty.call(activeMap, sessionID);
-          if (!isStillActive) {
-            const recent = await client.message.list({
-              sessionID,
-              limit: 6,
-              order: "desc",
-            });
-            const completedAssistant = recent.data.find(
-              (m): m is SessionMessageAssistant =>
-                m.type === "assistant" &&
-                m.time.created >= promptEnqueuedAt &&
-                m.time.completed !== undefined,
+          const activeJobs = await this.listActiveBackgroundJobs(client, sessionID, activeMap);
+          await recordBackgroundJobs(activeJobs);
+
+          if (hooks.onProgress) {
+            const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+            const bgHint =
+              activeJobs.length > 0
+                ? ` (${activeJobs.length} background job${activeJobs.length === 1 ? "" : "s"}: ${activeJobs[0]?.label ?? "running"})`
+                : "";
+            await hooks.onProgress(
+              tick,
+              `OpenCode session ${sessionID} still running${bgHint} (${elapsedSec}s elapsed)…`,
             );
-            if (completedAssistant !== undefined) {
-              if (completedAssistant.error !== undefined) {
+          }
+
+          if (!isStillActive && activeJobs.length === 0) {
+            const [sessionSnap, recent] = await Promise.all([
+              client.session.get({ sessionID }),
+              client.message.list({
+                sessionID,
+                limit: 10,
+                order: "desc",
+              }),
+            ]);
+
+            if (deriveSessionState(sessionSnap, false, false) === "running") {
+              continue;
+            }
+
+            const newestAssistant = recent.data.find(
+              (m): m is SessionMessageAssistant =>
+                m.type === "assistant" && m.time.created >= promptEnqueuedAt,
+            );
+
+            // If a background subagent just finished, give OpenCode a short grace window
+            // to deliver <background-result> and wake up the parent session.
+            if (
+              sawBackgroundJobs &&
+              newestAssistant !== undefined &&
+              newestAssistant.id === lastAssistantIdAtBgStart &&
+              backgroundJobsClearedAt !== undefined &&
+              Date.now() - backgroundJobsClearedAt < this.bgHandoffGraceMs
+            ) {
+              continue;
+            }
+
+            // Never settle prematurely on intermediate tool-call steps or scheduled auto-retries
+            if (
+              newestAssistant !== undefined &&
+              newestAssistant.time.completed !== undefined &&
+              newestAssistant.finish !== "tool-calls" &&
+              newestAssistant.retry === undefined
+            ) {
+              if (newestAssistant.error !== undefined) {
+                if (sessionSnap.outcome !== "failed") {
+                  continue;
+                }
                 outcome = "failed";
-                executionError = completedAssistant.error.message;
+                executionError = newestAssistant.error.message;
               } else {
                 outcome = "completed";
               }
@@ -788,51 +961,80 @@ export class OpenCodeBridgeService implements BridgeBackend {
     }
 
     if (timedOut && !settled) {
-      const currentSession = await client.session.get({ sessionID }).catch(() => undefined);
+      const [currentSession, activeJobs] = await Promise.all([
+        client.session.get({ sessionID }).catch(() => undefined),
+        this.listActiveBackgroundJobs(client, sessionID).catch(() => latestActiveJobs),
+      ]);
       const modelStr = formatModelRef(currentSession?.model);
+      const bgDetail =
+        activeJobs.length > 0
+          ? ` (${activeJobs.length} active background job${activeJobs.length === 1 ? "" : "s"}: ${activeJobs.map((j) => `[${j.kind}] ${j.label}`).join("; ")})`
+          : "";
       return {
         session_id: sessionID,
         status: "running",
         ...(modelStr !== undefined ? { model: modelStr } : {}),
         ...(currentSession?.agent !== undefined ? { agent: currentSession.agent } : {}),
         ...(deniedPermissions.length > 0 ? { denied_permissions: deniedPermissions } : {}),
-        note: `OpenCode is still processing after ${Math.round(timeoutMs / 1000)}s and was NOT aborted. Call opencode_session_status with session_id="${sessionID}" to inspect progress/output, or opencode_abort to stop it.`,
+        ...(activeJobs.length > 0 ? { active_background_jobs: activeJobs } : {}),
+        note: `OpenCode is still processing after ${Math.round(timeoutMs / 1000)}s${bgDetail} and was NOT aborted. Wait briefly and call opencode_session_status with session_id="${sessionID}" (do not send a duplicate prompt), or call opencode_abort to stop it.`,
       };
     }
 
     // Fetch clean final snapshot
     const [sessionInfo, messagesRes, diffRaw] = await Promise.all([
       client.session.get({ sessionID }),
-      client.message.list({ sessionID, limit: 15, order: "desc" }),
+      client.message.list({ sessionID, limit: 30, order: "desc" }),
       includeDiff ? client.session.diff({ sessionID }).catch(() => []) : Promise.resolve(undefined),
     ]);
 
-    const latestAssistant = messagesRes.data.find(
-      (m): m is SessionMessageAssistant => m.type === "assistant" && m.time.created >= promptEnqueuedAt,
-    ) ?? messagesRes.data.find((m): m is SessionMessageAssistant => m.type === "assistant");
+    const secrets = this.getActiveSecrets();
+    const turnAssistantsDesc = messagesRes.data.filter(
+      (m): m is SessionMessageAssistant =>
+        m.type === "assistant" && m.time.created >= promptEnqueuedAt,
+    );
+
+    // Aggregate all tools used across every assistant step in this turn (chronological order)
+    const aggregatedTools = new Set<string>();
+    for (const msg of [...turnAssistantsDesc].reverse()) {
+      const extracted = extractAssistantContent(msg, secrets);
+      for (const toolName of extracted.toolsUsed) {
+        aggregatedTools.add(toolName);
+      }
+    }
+
+    // Prefer the newest completed non-error assistant message with text from this turn
+    const finalAssistant =
+      turnAssistantsDesc.find(
+        (m) =>
+          m.error === undefined &&
+          m.time.completed !== undefined &&
+          extractAssistantContent(m, secrets).text.length > 0,
+      ) ??
+      turnAssistantsDesc[0] ??
+      messagesRes.data.find((m): m is SessionMessageAssistant => m.type === "assistant");
 
     let responseText: string | undefined;
     let responseTruncated: boolean | undefined;
-    let toolsUsed: readonly string[] | undefined;
+    const toolsUsed: readonly string[] | undefined =
+      aggregatedTools.size > 0 ? [...aggregatedTools] : undefined;
 
-    if (latestAssistant !== undefined) {
-      const extracted = extractAssistantContent(latestAssistant);
-      const truncated = truncateText(extracted.text, this.config.maxMessageChars);
+    if (finalAssistant !== undefined) {
+      const extracted = extractAssistantContent(finalAssistant, secrets);
+      const safeText = redactSecrets(extracted.text, secrets);
+      const truncated = truncateText(safeText, this.config.maxMessageChars);
       responseText = truncated.text;
       responseTruncated = truncated.truncated;
-      if (extracted.toolsUsed.length > 0) {
-        toolsUsed = extracted.toolsUsed;
-      }
-      if (executionError === undefined && latestAssistant.error !== undefined) {
-        executionError = latestAssistant.error.message;
+      if (executionError === undefined && finalAssistant.error !== undefined) {
+        executionError = redactSecrets(finalAssistant.error.message, secrets);
         outcome = "failed";
       }
     }
 
     const diffSummary =
       diffRaw !== undefined ? formatCompactDiff(diffRaw, this.config.maxDiffChars) : undefined;
-    const modelStr = formatModelRef(latestAssistant?.model ?? sessionInfo.model);
-    const agentStr = latestAssistant?.agent ?? sessionInfo.agent;
+    const modelStr = formatModelRef(finalAssistant?.model ?? sessionInfo.model);
+    const agentStr = finalAssistant?.agent ?? sessionInfo.agent;
 
     return {
       session_id: sessionID,
@@ -859,19 +1061,25 @@ export class OpenCodeBridgeService implements BridgeBackend {
         client.session.active(),
         client.message.list({
           sessionID,
-          limit: Math.max(messagesLimit * 3, 12),
+          limit: Math.max(messagesLimit * 5, 24),
           order: "desc",
         }),
         client.permission.list({ sessionID }).catch(() => []),
         includeDiff ? client.session.diff({ sessionID }).catch(() => []) : Promise.resolve(undefined),
       ]);
 
+      const activeBackgroundJobs = await this.listActiveBackgroundJobs(client, sessionID, activeMap);
       const isActive = Object.prototype.hasOwnProperty.call(activeMap, sessionID);
       const chronological = [...messagesRes.data].reverse();
       const recentMessages = formatCompactMessages(
         chronological,
         this.config.maxMessageChars,
         messagesLimit,
+        {
+          maxTotalChars: Math.max(this.config.maxMessageChars + 2_000, 10_000),
+          secrets: this.getActiveSecrets(),
+          collapseToolSteps: true,
+        },
       );
       const diffSummary =
         diffRaw !== undefined ? formatCompactDiff(diffRaw, this.config.maxDiffChars) : undefined;
@@ -881,7 +1089,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
         session_id: sessionInfo.id,
         title: sessionInfo.title?.trim() || "(untitled)",
         cwd: sessionInfo.location.directory,
-        status: deriveSessionState(sessionInfo, isActive),
+        status: deriveSessionState(sessionInfo, isActive, activeBackgroundJobs.length > 0),
         ...(modelStr !== undefined ? { model: modelStr } : {}),
         ...(sessionInfo.agent !== undefined ? { agent: sessionInfo.agent } : {}),
         updated_at: new Date(sessionInfo.time.updated).toISOString(),
@@ -890,6 +1098,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
           action: p.action,
           resources: p.resources,
         })),
+        ...(activeBackgroundJobs.length > 0
+          ? { active_background_jobs: activeBackgroundJobs }
+          : {}),
         recent_messages: recentMessages,
         ...(diffSummary !== undefined ? { diff: diffSummary } : {}),
       };

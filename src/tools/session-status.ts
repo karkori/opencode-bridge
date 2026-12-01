@@ -3,6 +3,7 @@ import { z } from "zod";
 import { renderDiffMarkdown } from "../formatters.js";
 import {
   type ToolDeps,
+  activeBackgroundJobSchema,
   compactDiffSummarySchema,
   toToolError,
   toToolSuccess,
@@ -41,6 +42,7 @@ const outputSchema = z.object({
       resources: z.array(z.string()),
     }),
   ),
+  active_background_jobs: z.array(activeBackgroundJobSchema).optional(),
   recent_messages: z.array(
     z.object({
       id: z.string(),
@@ -94,6 +96,12 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
           );
         }
 
+        if (result.active_background_jobs && result.active_background_jobs.length > 0) {
+          lines.push(
+            `Active background jobs (${result.active_background_jobs.length}): ${result.active_background_jobs.map((j) => `[${j.kind}] ${j.label}${j.child_session_id ? ` (${j.child_session_id})` : ""}`).join("; ")}`,
+          );
+        }
+
         if (result.recent_messages.length > 0) {
           lines.push("", `Recent messages (${result.recent_messages.length}):`);
           for (const m of result.recent_messages) {
@@ -101,7 +109,8 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
               m.tools_used && m.tools_used.length > 0
                 ? ` [tools: ${m.tools_used.join(", ")}]`
                 : "";
-            lines.push(`[${m.role}${tools}] ${m.text}`);
+            const errTag = m.error ? ` [error]` : "";
+            lines.push(`[${m.role}${tools}${errTag}] ${m.text}`);
           }
         }
 
@@ -121,6 +130,9 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
             ...p,
             resources: [...p.resources],
           })),
+          ...(result.active_background_jobs !== undefined
+            ? { active_background_jobs: result.active_background_jobs.map((j) => ({ ...j })) }
+            : {}),
           recent_messages: result.recent_messages.map((m) => ({
             ...m,
             ...(m.tools_used !== undefined ? { tools_used: [...m.tools_used] } : {}),

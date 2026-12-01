@@ -2,9 +2,19 @@ import type {
   FileDiffInfo,
   SessionInfo,
   SessionMessageAssistant,
+  SessionMessageAssistantTool,
   SessionMessageInfo,
 } from "@opencode/client";
+import { redactSecrets } from "./config.js";
 import { formatModelRef } from "./security.js";
+
+export interface ActiveBackgroundJob {
+  readonly id: string;
+  readonly kind: string;
+  readonly status: string;
+  readonly label: string;
+  readonly child_session_id?: string;
+}
 
 export interface CompactMessage {
   readonly id: string;
@@ -17,6 +27,12 @@ export interface CompactMessage {
   readonly error?: string;
   readonly tools_used?: readonly string[];
   readonly created_at: string;
+}
+
+export interface FormatCompactMessagesOptions {
+  readonly maxTotalChars?: number;
+  readonly secrets?: readonly (string | undefined)[];
+  readonly collapseToolSteps?: boolean;
 }
 
 export interface CompactDiffFile {
@@ -80,11 +96,12 @@ export function toIsoTimestamp(epochMs: number | undefined): string {
 export function deriveSessionState(
   session: SessionInfo,
   isActive: boolean,
+  hasActiveBackgroundJobs = false,
 ): SessionRunState {
   const busyWithoutIdle =
     session.time.busy !== undefined &&
     (session.time.idle === undefined || session.time.busy > session.time.idle);
-  if (isActive || busyWithoutIdle) return "running";
+  if (isActive || hasActiveBackgroundJobs || busyWithoutIdle) return "running";
   if (session.outcome === "failed") return "failed";
   if (session.outcome === "interrupted") return "interrupted";
   return "idle";
@@ -93,12 +110,13 @@ export function deriveSessionState(
 export function formatSessionSummary(
   session: SessionInfo,
   isActive: boolean,
+  hasActiveBackgroundJobs = false,
 ): CompactSessionSummary {
   const model = formatModelRef(session.model);
   return {
     session_id: session.id,
     title: session.title?.trim() || "(untitled)",
-    status: deriveSessionState(session, isActive),
+    status: deriveSessionState(session, isActive, hasActiveBackgroundJobs),
     cwd: session.location.directory,
     ...(model !== undefined ? { model } : {}),
     ...(session.agent !== undefined ? { agent: session.agent } : {}),
@@ -107,93 +125,309 @@ export function formatSessionSummary(
   };
 }
 
-export function extractAssistantContent(message: SessionMessageAssistant): {
+function asNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function summarizeInline(raw: string, maxLen: number, secrets: readonly (string | undefined)[]): string {
+  const redacted = redactSecrets(raw, secrets).replace(/\s+/g, " ").trim();
+  if (redacted.length <= maxLen) return redacted;
+  return `${redacted.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+}
+
+export function summarizeToolPart(
+  part: SessionMessageAssistantTool,
+  secrets: readonly (string | undefined)[] = [],
+): string {
+  const status = part.state.status;
+  let preview: string | undefined;
+
+  if (status !== "streaming" && typeof part.state.input === "object" && part.state.input !== null) {
+    const input = part.state.input as Record<string, unknown>;
+    const toolName = part.name.toLowerCase();
+
+    if (toolName === "subagent") {
+      const agent = asNonEmptyString(input["agent"]);
+      const desc = asNonEmptyString(input["description"]) ?? asNonEmptyString(input["title"]);
+      if (agent && desc) {
+        preview = `${agent} — "${desc}"`;
+      } else {
+        preview = agent ?? desc;
+      }
+    } else if (toolName === "shell" || toolName === "execute" || toolName === "bash") {
+      const cmd = asNonEmptyString(input["command"]) ?? asNonEmptyString(input["cmd"]);
+      if (cmd) {
+        const firstLine = cmd.split(/\r?\n/, 1)[0]?.trim() ?? cmd;
+        preview = firstLine;
+      }
+    } else if (
+      toolName === "read" ||
+      toolName === "edit" ||
+      toolName === "write" ||
+      toolName === "delete"
+    ) {
+      preview =
+        asNonEmptyString(input["path"]) ??
+        asNonEmptyString(input["filePath"]) ??
+        asNonEmptyString(input["file"]);
+    } else if (toolName === "grep" || toolName === "glob" || toolName === "search") {
+      preview = asNonEmptyString(input["pattern"]) ?? asNonEmptyString(input["query"]);
+    } else if (toolName === "webfetch" || toolName === "websearch") {
+      preview = asNonEmptyString(input["url"]) ?? asNonEmptyString(input["query"]);
+    } else {
+      preview =
+        asNonEmptyString(input["description"]) ??
+        asNonEmptyString(input["command"]) ??
+        asNonEmptyString(input["path"]) ??
+        asNonEmptyString(input["query"]) ??
+        asNonEmptyString(input["url"]);
+    }
+  }
+
+  if (status === "error") {
+    const errMsg = summarizeInline(part.state.error.message, 60, secrets);
+    return preview
+      ? `${part.name}(error): ${summarizeInline(preview, 60, secrets)} — ${errMsg}`
+      : `${part.name}(error): ${errMsg}`;
+  }
+
+  if (preview) {
+    const compactPreview = summarizeInline(preview, 85, secrets);
+    return status === "completed"
+      ? `${part.name}: ${compactPreview}`
+      : `${part.name}(${status}): ${compactPreview}`;
+  }
+
+  return status === "completed" ? part.name : `${part.name}(${status})`;
+}
+
+export function extractAssistantContent(
+  message: SessionMessageAssistant,
+  secrets: readonly (string | undefined)[] = [],
+): {
   readonly text: string;
   readonly toolsUsed: readonly string[];
+  readonly toolSummaries: readonly string[];
 } {
   const textBlocks: string[] = [];
   const tools = new Set<string>();
+  const toolSummaries: string[] = [];
 
   for (const part of message.content) {
     if (part.type === "text" && part.text.trim().length > 0) {
       textBlocks.push(part.text.trim());
     } else if (part.type === "tool") {
       tools.add(part.name);
+      toolSummaries.push(summarizeToolPart(part, secrets));
     }
   }
 
   return {
     text: textBlocks.join("\n\n"),
     toolsUsed: [...tools],
+    toolSummaries,
   };
+}
+
+interface InternalCompactEntry {
+  message: CompactMessage;
+  isPureToolStep: boolean;
+  toolStepCount: number;
+  toolStepSummaries: string[];
+  isErroredDraft: boolean;
+  isCompletedSuccessAssistant: boolean;
+}
+
+function formatCollapsedToolSteps(summaries: readonly string[], stepCount: number): string {
+  const recent = summaries.slice(-3);
+  if (stepCount <= 1) {
+    return `[${recent.join("; ")}]`;
+  }
+  const prefix = `${stepCount} tool steps`;
+  return recent.length > 0 ? `[${prefix}; latest: ${recent.join("; ")}]` : `[${prefix}]`;
 }
 
 export function formatCompactMessages(
   messages: readonly SessionMessageInfo[],
   maxMessageChars: number,
   limit?: number,
+  options: FormatCompactMessagesOptions = {},
 ): CompactMessage[] {
-  const compact: CompactMessage[] = [];
+  const secrets = options.secrets ?? [];
+  const collapseToolSteps = options.collapseToolSteps ?? true;
+  const entries: InternalCompactEntry[] = [];
 
   for (const msg of messages) {
     if (msg.type === "user") {
-      const { text, truncated } = truncateText(msg.text.trim(), maxMessageChars);
-      compact.push({
-        id: msg.id,
-        role: "user",
-        text,
-        truncated,
-        created_at: toIsoTimestamp(msg.time.created),
+      const { text, truncated } = truncateText(
+        redactSecrets(msg.text.trim(), secrets),
+        maxMessageChars,
+      );
+      entries.push({
+        message: {
+          id: msg.id,
+          role: "user",
+          text,
+          truncated,
+          created_at: toIsoTimestamp(msg.time.created),
+        },
+        isPureToolStep: false,
+        toolStepCount: 0,
+        toolStepSummaries: [],
+        isErroredDraft: false,
+        isCompletedSuccessAssistant: false,
       });
     } else if (msg.type === "assistant") {
-      const { text: rawText, toolsUsed } = extractAssistantContent(msg);
-      const fallbackText =
-        rawText.length > 0
-          ? rawText
-          : msg.error
-            ? `[error: ${msg.error.message}]`
-            : toolsUsed.length > 0
-              ? `[executed tools: ${toolsUsed.join(", ")}]`
-              : "[empty assistant response]";
-      const { text, truncated } = truncateText(fallbackText, maxMessageChars);
+      const { text: rawText, toolsUsed, toolSummaries } = extractAssistantContent(msg, secrets);
+      const isInProgress = msg.time.completed === undefined;
+      const isPureToolStep =
+        rawText.length === 0 && msg.error === undefined && toolsUsed.length > 0;
+      const safeError =
+        msg.error !== undefined ? redactSecrets(msg.error.message, secrets) : undefined;
+
+      if (collapseToolSteps && isPureToolStep) {
+        const prev = entries[entries.length - 1];
+        if (prev && prev.isPureToolStep) {
+          const mergedTools = [...new Set([...(prev.message.tools_used ?? []), ...toolsUsed])];
+          prev.toolStepCount += 1;
+          prev.toolStepSummaries.push(...toolSummaries);
+          const mergedRaw = formatCollapsedToolSteps(prev.toolStepSummaries, prev.toolStepCount);
+          const { text, truncated } = truncateText(mergedRaw, maxMessageChars);
+          const model = formatModelRef(msg.model) ?? prev.message.model;
+          prev.message = {
+            id: msg.id,
+            role: "assistant",
+            text,
+            truncated,
+            ...(model !== undefined ? { model } : {}),
+            agent: msg.agent,
+            ...(msg.finish !== undefined ? { finish: msg.finish } : {}),
+            ...(mergedTools.length > 0 ? { tools_used: mergedTools } : {}),
+            created_at: toIsoTimestamp(msg.time.created),
+          };
+          continue;
+        }
+      }
+
+      let composedText: string;
+      if (safeError !== undefined) {
+        composedText =
+          rawText.length > 0
+            ? `[aborted with error: ${safeError}]\n\n${redactSecrets(rawText, secrets)}`
+            : `[error: ${safeError}]`;
+      } else if (rawText.length > 0) {
+        composedText = redactSecrets(rawText, secrets);
+      } else if (toolSummaries.length > 0) {
+        composedText = formatCollapsedToolSteps(toolSummaries, 1);
+      } else if (isInProgress) {
+        composedText = "[thinking / streaming…]";
+      } else {
+        composedText = "[empty assistant response]";
+      }
+
+      const { text, truncated } = truncateText(composedText, maxMessageChars);
       const model = formatModelRef(msg.model);
-      compact.push({
-        id: msg.id,
-        role: "assistant",
-        text,
-        truncated,
-        ...(model !== undefined ? { model } : {}),
-        agent: msg.agent,
-        ...(msg.finish !== undefined ? { finish: msg.finish } : {}),
-        ...(msg.error !== undefined ? { error: msg.error.message } : {}),
-        ...(toolsUsed.length > 0 ? { tools_used: toolsUsed } : {}),
-        created_at: toIsoTimestamp(msg.time.created),
+      entries.push({
+        message: {
+          id: msg.id,
+          role: "assistant",
+          text,
+          truncated,
+          ...(model !== undefined ? { model } : {}),
+          agent: msg.agent,
+          ...(msg.finish !== undefined ? { finish: msg.finish } : {}),
+          ...(safeError !== undefined ? { error: safeError } : {}),
+          ...(toolsUsed.length > 0 ? { tools_used: toolsUsed } : {}),
+          created_at: toIsoTimestamp(msg.time.created),
+        },
+        isPureToolStep,
+        toolStepCount: isPureToolStep ? 1 : 0,
+        toolStepSummaries: isPureToolStep ? [...toolSummaries] : [],
+        isErroredDraft: safeError !== undefined,
+        isCompletedSuccessAssistant:
+          safeError === undefined && !isInProgress && rawText.length > 0,
       });
     } else if (msg.type === "shell") {
-      const raw = `$ ${msg.command} (status: ${msg.status}${msg.exit !== undefined ? `, exit: ${msg.exit}` : ""})`;
+      const raw = `$ ${redactSecrets(msg.command, secrets)} (status: ${msg.status}${msg.exit !== undefined ? `, exit: ${msg.exit}` : ""})`;
       const { text, truncated } = truncateText(raw, maxMessageChars);
-      compact.push({
-        id: msg.id,
-        role: "shell",
-        text,
-        truncated,
-        created_at: toIsoTimestamp(msg.time.created),
+      entries.push({
+        message: {
+          id: msg.id,
+          role: "shell",
+          text,
+          truncated,
+          created_at: toIsoTimestamp(msg.time.created),
+        },
+        isPureToolStep: false,
+        toolStepCount: 0,
+        toolStepSummaries: [],
+        isErroredDraft: false,
+        isCompletedSuccessAssistant: false,
       });
     } else if (msg.type === "compaction") {
-      compact.push({
-        id: msg.id,
-        role: "compaction",
-        text: `[compaction: ${msg.status}]`,
-        truncated: false,
-        created_at: toIsoTimestamp(msg.time.created),
+      entries.push({
+        message: {
+          id: msg.id,
+          role: "compaction",
+          text: `[compaction: ${msg.status}]`,
+          truncated: false,
+          created_at: toIsoTimestamp(msg.time.created),
+        },
+        isPureToolStep: false,
+        toolStepCount: 0,
+        toolStepSummaries: [],
+        isErroredDraft: false,
+        isCompletedSuccessAssistant: false,
       });
     }
   }
 
-  if (limit !== undefined && compact.length > limit) {
-    return compact.slice(compact.length - limit);
+  const sliced =
+    limit !== undefined && entries.length > limit ? entries.slice(entries.length - limit) : entries;
+
+  if (options.maxTotalChars === undefined || sliced.length === 0) {
+    return sliced.map((e) => e.message);
   }
-  return compact;
+
+  const maxTotal = options.maxTotalChars;
+  const totalLen = sliced.reduce((sum, e) => sum + e.message.text.length, 0);
+  if (totalLen <= maxTotal) {
+    return sliced.map((e) => e.message);
+  }
+
+  // Prioritize the newest completed non-error assistant message so the final answer stays intact
+  let primaryIdx = -1;
+  for (let i = sliced.length - 1; i >= 0; i--) {
+    if (sliced[i]?.isCompletedSuccessAssistant) {
+      primaryIdx = i;
+      break;
+    }
+  }
+  if (primaryIdx === -1) {
+    primaryIdx = sliced.length - 1;
+  }
+
+  const primaryEntry = sliced[primaryIdx];
+  const primaryCap = Math.min(maxMessageChars, Math.max(500, Math.floor(maxTotal * 0.72)));
+  const primaryLen = Math.min(primaryEntry ? primaryEntry.message.text.length : 0, primaryCap);
+  let remainingBudget = Math.max(0, maxTotal - primaryLen);
+  const otherCount = Math.max(1, sliced.length - 1);
+
+  return sliced.map((entry, idx) => {
+    if (idx === primaryIdx) {
+      const { text, truncated } = truncateText(entry.message.text, primaryCap);
+      return truncated ? { ...entry.message, text, truncated: true } : entry.message;
+    }
+    const baseCap = entry.isErroredDraft
+      ? Math.min(450, Math.floor(remainingBudget / otherCount))
+      : Math.max(180, Math.floor(remainingBudget / otherCount));
+    const cap = Math.min(baseCap, remainingBudget);
+    const { text, truncated } = truncateText(entry.message.text, Math.max(80, cap));
+    remainingBudget = Math.max(0, remainingBudget - text.length);
+    return truncated ? { ...entry.message, text, truncated: true } : entry.message;
+  });
 }
 
 export function formatCompactDiff(

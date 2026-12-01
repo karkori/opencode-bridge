@@ -120,6 +120,134 @@ describe("formatters", () => {
         false,
       ),
     ).toBe("idle");
+    expect(
+      deriveSessionState(
+        { ...base, time: { created: 100, updated: 250, busy: 200, idle: 250 }, outcome: "succeeded" },
+        false,
+        true,
+      ),
+    ).toBe("running");
+  });
+
+  it("collapses consecutive tool-only steps with redacted previews, marks streaming, and surfaces partial errors", () => {
+    const messages = formatCompactMessages(
+      [
+        {
+          id: "msg_u1",
+          type: "user",
+          text: "Run unit tests",
+          time: { created: 1_700_000_000_000 },
+        },
+        {
+          id: "msg_t1",
+          type: "assistant",
+          agent: "build",
+          model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+          time: { created: 1_700_000_001_000, completed: 1_700_000_002_000 },
+          content: [
+            {
+              type: "tool",
+              id: "call_1",
+              name: "subagent",
+              state: {
+                status: "completed",
+                input: { agent: "runner", description: "Build with unit tests" },
+                content: [{ type: "text", text: "launched" }],
+              },
+              time: { created: 1_700_000_001_100 },
+            },
+          ],
+          finish: "tool-calls",
+        },
+        {
+          id: "msg_t2",
+          type: "assistant",
+          agent: "build",
+          model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+          time: { created: 1_700_000_003_000, completed: 1_700_000_004_000 },
+          content: [
+            {
+              type: "tool",
+              id: "call_2",
+              name: "shell",
+              state: {
+                status: "completed",
+                input: { command: "curl -H 'Authorization: Bearer top-secret-tok' http://local" },
+                content: [{ type: "text", text: "ok" }],
+              },
+              time: { created: 1_700_000_003_100 },
+            },
+          ],
+          finish: "tool-calls",
+        },
+        {
+          id: "msg_err",
+          type: "assistant",
+          agent: "build",
+          model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+          time: { created: 1_700_000_005_000, completed: 1_700_000_006_000 },
+          content: [{ type: "text", text: "Partial draft before timeout" }],
+          finish: "error",
+          error: { type: "provider.transport", message: "Timed out waiting for response data" },
+        },
+        {
+          id: "msg_stream",
+          type: "assistant",
+          agent: "build",
+          model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+          time: { created: 1_700_000_007_000 },
+          content: [],
+        },
+      ],
+      1_000,
+      10,
+      { secrets: ["top-secret-tok"] },
+    );
+
+    expect(messages).toHaveLength(4);
+    expect(messages[1]?.text).toContain("2 tool steps");
+    expect(messages[1]?.text).toContain('subagent: runner — "Build with unit tests"');
+    expect(messages[1]?.text).not.toContain("top-secret-tok");
+    expect(messages[1]?.text).toContain("[REDACTED]");
+    expect(messages[1]?.tools_used).toEqual(["subagent", "shell"]);
+    expect(messages[2]?.text).toContain("Partial draft before timeout");
+    expect(messages[2]?.text).toContain("[aborted with error: Timed out waiting for response data]");
+    expect(messages[3]?.text).toBe("[thinking / streaming…]");
+  });
+
+  it("enforces maxTotalChars while keeping the newest completed assistant answer intact", () => {
+    const messages = formatCompactMessages(
+      [
+        {
+          id: "msg_err",
+          type: "assistant",
+          agent: "build",
+          model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+          time: { created: 1_700_000_001_000, completed: 1_700_000_002_000 },
+          content: [{ type: "text", text: "X".repeat(2_000) }],
+          finish: "error",
+          error: { type: "provider.transport", message: "Timed out" },
+        },
+        {
+          id: "msg_final",
+          type: "assistant",
+          agent: "build",
+          model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+          time: { created: 1_700_000_003_000, completed: 1_700_000_004_000 },
+          content: [{ type: "text", text: `FINAL:${"Y".repeat(900)}` }],
+          finish: "stop",
+        },
+      ],
+      4_000,
+      4,
+      { maxTotalChars: 1_500 },
+    );
+
+    expect(messages).toHaveLength(2);
+    expect(messages[0]?.truncated).toBe(true);
+    expect(messages[0]!.text.length).toBeLessThanOrEqual(450);
+    expect(messages[1]?.text).toBe(`FINAL:${"Y".repeat(900)}`);
+    expect(messages[1]?.truncated).toBe(false);
   });
 
   it("truncates long strings with marker", () => {

@@ -3,6 +3,7 @@ import { z } from "zod";
 import { renderDiffMarkdown } from "../formatters.js";
 import {
   type ToolDeps,
+  activeBackgroundJobSchema,
   compactDiffSummarySchema,
   toToolError,
   toToolSuccess,
@@ -59,6 +60,7 @@ const outputSchema = z.object({
       }),
     )
     .optional(),
+  active_background_jobs: z.array(activeBackgroundJobSchema).optional(),
   diff: compactDiffSummarySchema.optional(),
   note: z.string().optional(),
 });
@@ -124,6 +126,16 @@ export function registerPromptTool(server: McpServer, deps: ToolDeps): void {
         if (result.response) {
           lines.push("", result.response);
         }
+        if (result.active_background_jobs && result.active_background_jobs.length > 0) {
+          lines.push(
+            "",
+            `Active background jobs (${result.active_background_jobs.length}):`,
+            ...result.active_background_jobs.map(
+              (j) =>
+                `- [${j.kind}] ${j.label}${j.child_session_id ? ` (${j.child_session_id})` : ""}`,
+            ),
+          );
+        }
         if (result.note) {
           lines.push("", `Note: ${result.note}`);
         }
@@ -158,6 +170,9 @@ export function registerPromptTool(server: McpServer, deps: ToolDeps): void {
                   resources: [...p.resources],
                 })),
               }
+            : {}),
+          ...(result.active_background_jobs !== undefined
+            ? { active_background_jobs: result.active_background_jobs.map((j) => ({ ...j })) }
             : {}),
           ...(result.diff !== undefined
             ? {

@@ -18,6 +18,14 @@ export const compactDiffFileSchema = z.object({
   truncated: z.boolean().optional(),
 });
 
+export const activeBackgroundJobSchema = z.object({
+  id: z.string(),
+  kind: z.string(),
+  status: z.string(),
+  label: z.string(),
+  child_session_id: z.string().optional(),
+});
+
 export const compactDiffSummarySchema = z.object({
   files_changed: z.number(),
   total_additions: z.number(),
