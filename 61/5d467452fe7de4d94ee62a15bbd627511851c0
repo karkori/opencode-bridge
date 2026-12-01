@@ -1,0 +1,84 @@
+.env.example
+  h_cf5ef453a1a9ed 1-49
+.gitignore
+  h_cf5ef453a1a9ed 1-22
+LICENSE
+  h_cf5ef453a1a9ed 1-21
+README.md
+  h_cf5ef453a1a9ed 1-136
+eslint.config.mjs
+  h_cf5ef453a1a9ed 1-43
+package-lock.json
+  h_cf5ef453a1a9ed 1-3269
+package.json
+  h_cf5ef453a1a9ed 1-37
+plugin/assets/logo.svg
+  h_cf5ef453a1a9ed 1-7
+plugin/mcp_config.json
+  h_cf5ef453a1a9ed 1-9
+plugin/plugin.json
+  h_cf5ef453a1a9ed 1-12
+plugin/skills/opencode/SKILL.md
+  h_cf5ef453a1a9ed 1-44
+scripts/build-plugin.mjs
+  h_cf5ef453a1a9ed 1-42
+src/config.ts
+  h_cf5ef453a1a9ed 1-163
+src/discovery.ts
+  h_cf5ef453a1a9ed 1-215
+src/formatters.ts
+  h_cf5ef453a1a9ed 1-269
+src/index.ts
+  h_cf5ef453a1a9ed 1-75
+src/logger.ts
+  h_cf5ef453a1a9ed 1-81
+src/opencode-client.ts
+  h_cf5ef453a1a9ed 1-900
+src/security.ts
+  h_cf5ef453a1a9ed 1-266
+src/server.ts
+  h_cf5ef453a1a9ed 1-35
+src/tools/abort.ts
+  h_cf5ef453a1a9ed 1-47
+src/tools/create-session.ts
+  h_cf5ef453a1a9ed 1-90
+src/tools/fork-session.ts
+  h_cf5ef453a1a9ed 1-70
+src/tools/helpers.ts
+  h_cf5ef453a1a9ed 1-51
+src/tools/index.ts
+  h_cf5ef453a1a9ed 1-19
+src/tools/list-models.ts
+  h_cf5ef453a1a9ed 1-107
+src/tools/list-sessions.ts
+  h_cf5ef453a1a9ed 1-83
+src/tools/prompt.ts
+  h_cf5ef453a1a9ed 1-177
+src/tools/session-status.ts
+  h_cf5ef453a1a9ed 1-142
+tests/e2e/opencode-live.test.ts
+  h_cf5ef453a1a9ed 1-111
+tests/unit/config-and-logger.test.ts
+  h_cf5ef453a1a9ed 1-89
+tests/unit/discovery-and-formatters.test.ts
+  h_cf5ef453a1a9ed 1-175
+tests/unit/mcp-server.test.ts
+  h_cf5ef453a1a9ed 1-276
+tests/unit/security.test.ts
+  h_cf5ef453a1a9ed 1-128
+tsconfig.json
+  h_cf5ef453a1a9ed 1-23
+vitest.config.ts
+  h_cf5ef453a1a9ed 1-10
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "615d467452fe7de4d94ee62a15bbd627511851c0",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
