@@ -7,6 +7,7 @@ import { registerListModelsTool } from "./list-models.js";
 import { registerListSessionsTool } from "./list-sessions.js";
 import { registerPromptTool } from "./prompt.js";
 import { registerSessionStatusTool } from "./session-status.js";
+import { registerSetDefaultsTool } from "./set-defaults.js";
 
 export function registerBridgeTools(server: McpServer, deps: ToolDeps): void {
   registerListModelsTool(server, deps);
@@ -16,4 +17,6 @@ export function registerBridgeTools(server: McpServer, deps: ToolDeps): void {
   registerSessionStatusTool(server, deps);
   registerForkSessionTool(server, deps);
   registerAbortTool(server, deps);
+  // App-only tool (hidden from the model via visibility: ["app"])
+  registerSetDefaultsTool(server, deps);
 }

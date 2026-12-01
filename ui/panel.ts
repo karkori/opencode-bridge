@@ -57,6 +57,13 @@ interface SessionStatusData {
   diff?: CompactDiffSummary;
 }
 
+interface BridgeDefaults {
+  default_model?: string;
+  default_agent?: string;
+  default_permission_mode?: "safe" | "readonly";
+  updated_at?: string;
+}
+
 interface ModelItem {
   model: string;
   provider: string;
@@ -67,13 +74,21 @@ interface ModelItem {
   output_limit: number;
 }
 
+interface AgentItem {
+  id: string;
+  name: string;
+  mode: string;
+  description?: string;
+}
+
 interface ModelsData {
   cwd: string;
   default_model?: string;
+  bridge_defaults?: BridgeDefaults;
   providers: Array<{ id: string; name: string; activation: string }>;
   models: ModelItem[];
   filtered_out_count: number;
-  agents?: Array<{ id: string; name: string; mode: string; description?: string }>;
+  agents?: AgentItem[];
 }
 
 interface SessionsData {
@@ -81,7 +96,15 @@ interface SessionsData {
   sessions: SessionSummary[];
 }
 
+interface ModelSelection {
+  provider: string;
+  model: string;
+  variant: string;
+  agent: string;
+}
+
 type ActiveTab = "sessions" | "models" | "new";
+type StatusFilter = "all" | "running" | "idle" | "failed";
 
 interface UiState {
   tab: ActiveTab;
@@ -91,20 +114,37 @@ interface UiState {
   sessions: SessionSummary[];
   activeCount: number;
   searchQuery: string;
+  workspaceFilter: string;
+  statusFilter: StatusFilter;
+  groupByWorkspace: boolean;
   selectedSessionId: string | null;
   sessionDetail: SessionStatusData | null;
   promptDraft: string;
-  promptModel: string;
+  promptSel: ModelSelection;
   sendingPrompt: boolean;
   modelsData: ModelsData | null;
+  bridgeDefaults: BridgeDefaults;
+  defaultsDraft: ModelSelection & { permissionMode: "safe" | "readonly" };
+  savingDefaults: boolean;
   providerFilter: string;
   modelSearch: string;
+  cardVariantSelection: Record<string, string>;
+  newWorkspaceMode: "recent" | "custom";
   newCwd: string;
   newTitle: string;
-  newModel: string;
+  newPrompt: string;
+  newSel: ModelSelection;
   newPermissionMode: "safe" | "readonly";
   canMessageHost: boolean;
+  canUpdateContext: boolean;
 }
+
+const emptySelection = (): ModelSelection => ({
+  provider: "",
+  model: "",
+  variant: "",
+  agent: "",
+});
 
 const state: UiState = {
   tab: "sessions",
@@ -114,19 +154,29 @@ const state: UiState = {
   sessions: [],
   activeCount: 0,
   searchQuery: "",
+  workspaceFilter: "",
+  statusFilter: "all",
+  groupByWorkspace: true,
   selectedSessionId: null,
   sessionDetail: null,
   promptDraft: "",
-  promptModel: "",
+  promptSel: emptySelection(),
   sendingPrompt: false,
   modelsData: null,
+  bridgeDefaults: {},
+  defaultsDraft: { ...emptySelection(), permissionMode: "safe" },
+  savingDefaults: false,
   providerFilter: "",
   modelSearch: "",
+  cardVariantSelection: {},
+  newWorkspaceMode: "recent",
   newCwd: "",
   newTitle: "",
-  newModel: "",
+  newPrompt: "",
+  newSel: emptySelection(),
   newPermissionMode: "safe",
   canMessageHost: false,
+  canUpdateContext: false,
 };
 
 const app = new App({ name: "OpenCode Bridge", version: "0.1.0" }, {});
@@ -142,6 +192,18 @@ function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+function shortWorkspaceName(cwd: string): string {
+  const normalized = cwd.replace(/\/+$/, "");
+  const parts = normalized.split("/");
+  return parts[parts.length - 1] || normalized || "/";
+}
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k`;
+  return String(n);
+}
+
 function formatRelativeTime(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;
@@ -154,10 +216,79 @@ function formatRelativeTime(iso: string): string {
   return `${Math.round(diffHr / 24)}d ago`;
 }
 
-function extractError(result: { isError?: boolean; content?: Array<{ type: string; text?: string }> }): string | null {
+function parseModelString(raw: string | undefined): {
+  provider: string;
+  model: string;
+  variant: string;
+} {
+  if (!raw) return { provider: "", model: "", variant: "" };
+  const trimmed = raw.trim();
+  const hashIdx = trimmed.indexOf("#");
+  const base = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+  const variant = hashIdx >= 0 ? trimmed.slice(hashIdx + 1) : "";
+  const slashIdx = base.indexOf("/");
+  const provider = slashIdx > 0 ? base.slice(0, slashIdx) : "";
+  return { provider, model: base, variant };
+}
+
+function composeModelString(sel: Pick<ModelSelection, "model" | "variant">): string {
+  if (!sel.model) return "";
+  return sel.variant ? `${sel.model}#${sel.variant}` : sel.model;
+}
+
+function selectionFromSpec(spec: string | undefined, agent?: string): ModelSelection {
+  const parsed = parseModelString(spec);
+  return {
+    provider: parsed.provider,
+    model: parsed.model,
+    variant: parsed.variant,
+    agent: agent ?? "",
+  };
+}
+
+function getKnownWorkspaces(): Array<{ cwd: string; label: string; count: number }> {
+  const counts = new Map<string, number>();
+  for (const s of state.sessions) {
+    counts.set(s.cwd, (counts.get(s.cwd) ?? 0) + 1);
+  }
+  if (state.modelsData?.cwd && !counts.has(state.modelsData.cwd)) {
+    counts.set(state.modelsData.cwd, 0);
+  }
+  return [...counts.entries()]
+    .map(([cwd, count]) => ({ cwd, label: shortWorkspaceName(cwd), count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+}
+
+function extractError(result: {
+  isError?: boolean;
+  content?: Array<{ type: string; text?: string }>;
+}): string | null {
   if (!result.isError) return null;
   const text = result.content?.find((c) => c.type === "text" && c.text)?.text;
   return text ?? "Tool call failed";
+}
+
+function applySessionsPayload(payload: SessionsData): void {
+  state.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
+  state.activeCount = typeof payload.active_count === "number" ? payload.active_count : 0;
+  if (!state.newCwd && state.sessions[0]?.cwd) {
+    state.newCwd = state.sessions[0].cwd;
+  }
+}
+
+function syncDraftsFromDefaults(): void {
+  const d = state.bridgeDefaults;
+  const parsed = selectionFromSpec(d.default_model, d.default_agent);
+  state.defaultsDraft = {
+    ...parsed,
+    permissionMode: d.default_permission_mode ?? "safe",
+  };
+  if (!state.newSel.model && parsed.model) {
+    state.newSel = { ...parsed };
+  }
+  if (d.default_permission_mode) {
+    state.newPermissionMode = d.default_permission_mode;
+  }
 }
 
 async function refreshSessions(): Promise<void> {
@@ -168,7 +299,8 @@ async function refreshSessions(): Promise<void> {
     const res = await app.callServerTool({
       name: "opencode_list_sessions",
       arguments: {
-        limit: 20,
+        limit: 40,
+        ...(state.workspaceFilter ? { cwd: state.workspaceFilter } : {}),
         ...(state.searchQuery.trim() ? { search: state.searchQuery.trim() } : {}),
       },
     });
@@ -186,11 +318,66 @@ async function refreshSessions(): Promise<void> {
   }
 }
 
-function applySessionsPayload(payload: SessionsData): void {
-  state.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
-  state.activeCount = typeof payload.active_count === "number" ? payload.active_count : 0;
-  if (!state.newCwd && state.sessions[0]?.cwd) {
-    state.newCwd = state.sessions[0].cwd;
+async function loadModels(silent = false): Promise<void> {
+  if (!silent) {
+    state.loading = true;
+    state.error = null;
+    render();
+  }
+  try {
+    const args: Record<string, unknown> = { include_agents: true };
+    if (state.newCwd.trim()) args["cwd"] = state.newCwd.trim();
+    const res = await app.callServerTool({ name: "opencode_list_models", arguments: args });
+    const err = extractError(res);
+    if (err && !silent) {
+      state.error = err;
+    } else if (res.structuredContent) {
+      const data = res.structuredContent as unknown as ModelsData;
+      state.modelsData = data;
+      state.bridgeDefaults = data.bridge_defaults ?? {};
+      syncDraftsFromDefaults();
+      if (!state.newCwd && data.cwd) {
+        state.newCwd = data.cwd;
+      }
+    }
+  } catch (error) {
+    if (!silent) {
+      state.error = error instanceof Error ? error.message : String(error);
+    }
+  } finally {
+    if (!silent) state.loading = false;
+    render();
+  }
+}
+
+async function saveBridgeDefaults(patch: {
+  default_model?: string | null;
+  default_agent?: string | null;
+  default_permission_mode?: "safe" | "readonly" | null;
+}): Promise<void> {
+  state.savingDefaults = true;
+  state.error = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_set_defaults",
+      arguments: patch,
+    });
+    const err = extractError(res);
+    if (err) {
+      state.error = err;
+    } else if (res.structuredContent) {
+      state.bridgeDefaults = res.structuredContent;
+      syncDraftsFromDefaults();
+      state.notice = state.bridgeDefaults.default_model
+        ? `Pinned default for new Antigravity sessions: ${state.bridgeDefaults.default_model}`
+        : "Cleared pinned default model (using OpenCode native default).";
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+  } finally {
+    state.savingDefaults = false;
+    render();
   }
 }
 
@@ -209,35 +396,9 @@ async function openSessionDetail(sessionId: string): Promise<void> {
     if (err) {
       state.error = err;
     } else if (res.structuredContent) {
-      state.sessionDetail = res.structuredContent as unknown as SessionStatusData;
-      if (!state.promptModel && state.sessionDetail.model) {
-        state.promptModel = state.sessionDetail.model;
-      }
-    }
-  } catch (error) {
-    state.error = error instanceof Error ? error.message : String(error);
-  } finally {
-    state.loading = false;
-    render();
-  }
-}
-
-async function loadModels(): Promise<void> {
-  state.loading = true;
-  state.error = null;
-  render();
-  try {
-    const args: Record<string, unknown> = { include_agents: true };
-    if (state.newCwd.trim()) args["cwd"] = state.newCwd.trim();
-    const res = await app.callServerTool({ name: "opencode_list_models", arguments: args });
-    const err = extractError(res);
-    if (err) {
-      state.error = err;
-    } else if (res.structuredContent) {
-      state.modelsData = res.structuredContent as unknown as ModelsData;
-      if (!state.newCwd && state.modelsData.cwd) {
-        state.newCwd = state.modelsData.cwd;
-      }
+      const detail = res.structuredContent as unknown as SessionStatusData;
+      state.sessionDetail = detail;
+      state.promptSel = selectionFromSpec(detail.model, detail.agent);
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
@@ -254,14 +415,15 @@ async function handleSendPrompt(): Promise<void> {
   state.notice = "Sending prompt to OpenCode…";
   render();
   try {
+    const chosenModel = composeModelString(state.promptSel);
     const args: Record<string, unknown> = {
       session_id: state.selectedSessionId,
       prompt: state.promptDraft.trim(),
       include_diff: true,
     };
-    if (state.promptModel.trim()) {
-      args["model"] = state.promptModel.trim();
-    }
+    if (chosenModel) args["model"] = chosenModel;
+    if (state.promptSel.agent) args["agent"] = state.promptSel.agent;
+
     const res = await app.callServerTool({ name: "opencode_prompt", arguments: args });
     const err = extractError(res);
     if (err) {
@@ -335,86 +497,375 @@ async function handleAbortSession(sessionId: string): Promise<void> {
   render();
 }
 
-async function handleCreateSession(): Promise<void> {
-  if (!state.newCwd.trim() || !state.newTitle.trim()) {
-    state.error = "Workspace directory (cwd) and title are required.";
+async function handleCreateSession(sendInitialPrompt: boolean): Promise<void> {
+  const cwd = state.newCwd.trim();
+  const initialPrompt = state.newPrompt.trim();
+  let title = state.newTitle.trim();
+  if (!title && initialPrompt) {
+    title = initialPrompt.slice(0, 55).replace(/\s+/g, " ");
+  }
+  if (!cwd) {
+    state.error = "Select or enter a workspace directory (cwd).";
     render();
     return;
   }
+  if (!title) {
+    state.error = "Enter a session title (or write an initial prompt to auto-title it).";
+    render();
+    return;
+  }
+  if (sendInitialPrompt && !initialPrompt) {
+    state.error = "Write an initial prompt first, or click 'Create Empty Session'.";
+    render();
+    return;
+  }
+
   state.loading = true;
   state.error = null;
+  state.notice = sendInitialPrompt ? "Creating session and sending prompt…" : "Creating session…";
   render();
+
   try {
-    const args: Record<string, unknown> = {
-      cwd: state.newCwd.trim(),
-      title: state.newTitle.trim(),
+    const chosenModel = composeModelString(state.newSel);
+    const createArgs: Record<string, unknown> = {
+      cwd,
+      title,
       permission_mode: state.newPermissionMode,
     };
-    if (state.newModel.trim()) args["model"] = state.newModel.trim();
-    const res = await app.callServerTool({ name: "opencode_create_session", arguments: args });
-    const err = extractError(res);
+    if (chosenModel) createArgs["model"] = chosenModel;
+    if (state.newSel.agent) createArgs["agent"] = state.newSel.agent;
+
+    const createRes = await app.callServerTool({
+      name: "opencode_create_session",
+      arguments: createArgs,
+    });
+    const err = extractError(createRes);
     if (err) {
       state.error = err;
-    } else {
-      const payload = res.structuredContent as Record<string, unknown> | undefined;
-      const createdId = typeof payload?.["session_id"] === "string" ? payload["session_id"] : null;
-      state.newTitle = "";
-      state.tab = "sessions";
-      await refreshSessions();
-      if (createdId) {
-        state.notice = `Created session ${createdId}`;
-        await openSessionDetail(createdId);
+      state.notice = null;
+      return;
+    }
+
+    const payload = createRes.structuredContent as Record<string, unknown> | undefined;
+    const createdId = typeof payload?.["session_id"] === "string" ? payload["session_id"] : null;
+    if (!createdId) {
+      state.error = "Session created but no session_id was returned.";
+      return;
+    }
+
+    if (sendInitialPrompt) {
+      const promptRes = await app.callServerTool({
+        name: "opencode_prompt",
+        arguments: {
+          session_id: createdId,
+          prompt: initialPrompt,
+          include_diff: true,
+        },
+      });
+      const promptErr = extractError(promptRes);
+      if (promptErr) {
+        state.error = promptErr;
       }
     }
+
+    state.newTitle = "";
+    state.newPrompt = "";
+    state.tab = "sessions";
+    await refreshSessions();
+    state.notice = sendInitialPrompt
+      ? `Created ${createdId} and sent initial prompt.`
+      : `Created session ${createdId}.`;
+    await openSessionDetail(createdId);
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
+    state.notice = null;
   } finally {
     state.loading = false;
     render();
   }
 }
 
+/**
+ * Reusable cascading Provider -> Model -> Effort/Variant -> Agent selector grid.
+ */
+function buildModelSelectorGrid(
+  sel: ModelSelection,
+  onChange: (next: ModelSelection) => void,
+  options: { readonly allowInherit?: boolean; readonly inheritLabel?: string } = {},
+): HTMLElement {
+  const grid = el("div", "selector-grid");
+  const models = state.modelsData?.models ?? [];
+  const providers = state.modelsData?.providers ?? [];
+  const agents = state.modelsData?.agents ?? [];
+
+  // 1. Provider select
+  const provLabel = el("label", "field-label", "Provider");
+  const provSelect = el("select", "select select-full");
+  const allProvOpt = el("option", undefined, options.allowInherit ? "All / Auto" : "All providers");
+  allProvOpt.value = "";
+  provSelect.append(allProvOpt);
+  for (const p of providers) {
+    const opt = el("option", undefined, p.id);
+    opt.value = p.id;
+    provSelect.append(opt);
+  }
+  provSelect.value = sel.provider;
+  provSelect.addEventListener("change", () => {
+    const nextProvider = provSelect.value;
+    const filtered = nextProvider ? models.filter((m) => m.provider === nextProvider) : models;
+    const keepModel = filtered.some((m) => m.model === sel.model);
+    const nextModelItem = keepModel ? filtered.find((m) => m.model === sel.model) : filtered[0];
+    onChange({
+      ...sel,
+      provider: nextProvider,
+      model: nextModelItem?.model ?? "",
+      variant: nextModelItem?.variants.includes(sel.variant) ? sel.variant : "",
+    });
+  });
+  provLabel.append(provSelect);
+
+  // 2. Model select
+  const filteredModels = sel.provider ? models.filter((m) => m.provider === sel.provider) : models;
+  const modelLabel = el("label", "field-label", "Model");
+  const modelSelect = el("select", "select select-full");
+
+  if (options.allowInherit) {
+    const inheritOpt = el(
+      "option",
+      undefined,
+      options.inheritLabel ?? "(Use Bridge / OpenCode default)",
+    );
+    inheritOpt.value = "";
+    modelSelect.append(inheritOpt);
+  }
+
+  // Ensure current session's model appears even if filtered out or unknown
+  if (sel.model && !filteredModels.some((m) => m.model === sel.model)) {
+    const currentOpt = el("option", undefined, `${sel.model} (current)`);
+    currentOpt.value = sel.model;
+    modelSelect.append(currentOpt);
+  }
+
+  for (const m of filteredModels) {
+    const shortId = m.model.startsWith(`${m.provider}/`)
+      ? m.model.slice(m.provider.length + 1)
+      : m.model;
+    const label = sel.provider ? `${shortId}` : `${m.provider} / ${shortId}`;
+    const opt = el("option", undefined, label);
+    opt.value = m.model;
+    modelSelect.append(opt);
+  }
+  modelSelect.value = sel.model;
+  modelSelect.addEventListener("change", () => {
+    const nextModel = modelSelect.value;
+    const found = models.find((m) => m.model === nextModel);
+    onChange({
+      ...sel,
+      provider: found?.provider ?? sel.provider,
+      model: nextModel,
+      variant: found?.variants.includes(sel.variant) ? sel.variant : "",
+    });
+  });
+  modelLabel.append(modelSelect);
+
+  // 3. Effort / Variant select
+  const selectedModelObj = models.find((m) => m.model === sel.model);
+  const variants = selectedModelObj?.variants ?? [];
+  const varLabel = el("label", "field-label", "Effort / Variant");
+  const varSelect = el("select", "select select-full");
+  const defVarOpt = el(
+    "option",
+    undefined,
+    variants.length > 0 ? "(default effort)" : "(no variants)",
+  );
+  defVarOpt.value = "";
+  varSelect.append(defVarOpt);
+
+  if (sel.variant && !variants.includes(sel.variant)) {
+    const curVarOpt = el("option", undefined, sel.variant);
+    curVarOpt.value = sel.variant;
+    varSelect.append(curVarOpt);
+  }
+  for (const v of variants) {
+    const opt = el("option", undefined, v);
+    opt.value = v;
+    varSelect.append(opt);
+  }
+  varSelect.value = sel.variant;
+  varSelect.disabled = !sel.model || (variants.length === 0 && !sel.variant);
+  varSelect.addEventListener("change", () => {
+    onChange({ ...sel, variant: varSelect.value });
+  });
+  varLabel.append(varSelect);
+
+  // 4. Agent select
+  const agentLabel = el("label", "field-label", "Agent");
+  const agentSelect = el("select", "select select-full");
+  const defAgentOpt = el("option", undefined, "(default agent)");
+  defAgentOpt.value = "";
+  agentSelect.append(defAgentOpt);
+  if (sel.agent && !agents.some((a) => a.id === sel.agent)) {
+    const curAgentOpt = el("option", undefined, sel.agent);
+    curAgentOpt.value = sel.agent;
+    agentSelect.append(curAgentOpt);
+  }
+  for (const a of agents) {
+    const opt = el("option", undefined, a.id);
+    opt.value = a.id;
+    agentSelect.append(opt);
+  }
+  agentSelect.value = sel.agent;
+  agentSelect.addEventListener("change", () => {
+    onChange({ ...sel, agent: agentSelect.value });
+  });
+  agentLabel.append(agentSelect);
+
+  grid.append(provLabel, modelLabel, varLabel, agentLabel);
+  return grid;
+}
+
+function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElement {
+  const card = el("div", "card card-clickable");
+  card.addEventListener("click", () => void openSessionDetail(s.session_id));
+
+  const header = el("div", "row");
+  header.append(el("span", "title-text", s.title));
+  header.append(el("span", `pill pill-${s.status}`, s.status));
+
+  const meta = el("div", "meta-line");
+  meta.append(el("span", "mono", s.session_id));
+  if (s.model) meta.append(el("span", undefined, `• ${s.model}`));
+  if (s.agent) meta.append(el("span", undefined, `• ${s.agent}`));
+  meta.append(el("span", undefined, `• ${formatRelativeTime(s.updated_at)}`));
+
+  card.append(header, meta);
+  if (showCwd) {
+    card.append(el("div", "muted mono", s.cwd));
+  }
+  return card;
+}
+
 function renderSessionsList(container: HTMLElement): void {
+  const workspaces = getKnownWorkspaces();
+
+  // Filter row 1: search + workspace select
   const toolbar = el("div", "toolbar");
   const searchInput = el("input", "input input-grow");
   searchInput.type = "search";
-  searchInput.placeholder = "Filter sessions by title…";
+  searchInput.placeholder = "Filter by title, model, session ID…";
   searchInput.value = state.searchQuery;
   searchInput.addEventListener("input", () => {
     state.searchQuery = searchInput.value;
+    render();
   });
   searchInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") void refreshSessions();
   });
 
-  const searchBtn = el("button", "btn", "Search");
-  searchBtn.addEventListener("click", () => void refreshSessions());
+  const wsSelect = el("select", "select");
+  const allWsOpt = el("option", undefined, `All workspaces (${state.sessions.length})`);
+  allWsOpt.value = "";
+  wsSelect.append(allWsOpt);
+  for (const ws of workspaces) {
+    if (ws.count === 0) continue;
+    const opt = el("option", undefined, `${ws.label} (${ws.count})`);
+    opt.value = ws.cwd;
+    wsSelect.append(opt);
+  }
+  wsSelect.value = state.workspaceFilter;
+  wsSelect.addEventListener("change", () => {
+    state.workspaceFilter = wsSelect.value;
+    render();
+  });
 
-  toolbar.append(searchInput, searchBtn);
+  toolbar.append(searchInput, wsSelect);
   container.append(toolbar);
 
-  if (state.sessions.length === 0 && !state.loading) {
-    container.append(el("div", "empty-state", "No OpenCode sessions found. Create one to start."));
+  // Filter row 2: status chips + group toggle
+  const filterBar = el("div", "row");
+  const statusChips = el("div", "chip-row");
+  const statuses: Array<{ id: StatusFilter; label: string }> = [
+    { id: "all", label: "All" },
+    { id: "running", label: "Running" },
+    { id: "idle", label: "Idle" },
+    { id: "failed", label: "Failed" },
+  ];
+  for (const st of statuses) {
+    const chip = el("button", `chip${state.statusFilter === st.id ? " active" : ""}`, st.label);
+    chip.addEventListener("click", () => {
+      state.statusFilter = st.id;
+      render();
+    });
+    statusChips.append(chip);
+  }
+
+  const groupToggle = el("label", "toggle-label");
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = state.groupByWorkspace;
+  checkbox.addEventListener("change", () => {
+    state.groupByWorkspace = checkbox.checked;
+    render();
+  });
+  groupToggle.append(checkbox, document.createTextNode("Group by workspace"));
+
+  filterBar.append(statusChips, groupToggle);
+  container.append(filterBar);
+
+  // Client-side filtering
+  const q = state.searchQuery.trim().toLowerCase();
+  const filtered = state.sessions.filter((s) => {
+    if (state.workspaceFilter && s.cwd !== state.workspaceFilter) return false;
+    if (state.statusFilter === "failed") {
+      if (s.status !== "failed" && s.status !== "interrupted") return false;
+    } else if (state.statusFilter !== "all" && s.status !== state.statusFilter) {
+      return false;
+    }
+    if (q) {
+      const hay = `${s.title} ${s.session_id} ${s.model ?? ""} ${s.cwd}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  if (filtered.length === 0 && !state.loading) {
+    container.append(el("div", "empty-state", "No matching OpenCode sessions."));
     return;
   }
 
-  for (const s of state.sessions) {
-    const card = el("div", "card card-clickable");
-    card.addEventListener("click", () => void openSessionDetail(s.session_id));
+  if (state.groupByWorkspace && !state.workspaceFilter) {
+    const groups = new Map<string, SessionSummary[]>();
+    for (const s of filtered) {
+      const list = groups.get(s.cwd);
+      if (list) list.push(s);
+      else groups.set(s.cwd, [s]);
+    }
 
-    const header = el("div", "row");
-    header.append(el("span", "title-text", s.title));
-    header.append(el("span", `pill pill-${s.status}`, s.status));
+    for (const [cwd, items] of groups.entries()) {
+      const details = document.createElement("details");
+      details.className = "workspace-group";
+      details.open = true;
 
-    const meta = el("div", "meta-line");
-    meta.append(el("span", "mono", s.session_id));
-    if (s.model) meta.append(el("span", undefined, `• ${s.model}`));
-    if (s.agent) meta.append(el("span", undefined, `• ${s.agent}`));
-    meta.append(el("span", undefined, `• ${formatRelativeTime(s.updated_at)}`));
+      const summary = document.createElement("summary");
+      summary.className = "workspace-summary";
+      const left = el("div");
+      left.append(el("span", "workspace-name", shortWorkspaceName(cwd)));
+      left.append(el("div", "muted mono", cwd));
+      const right = el("span", "pill", `${items.length}`);
+      summary.append(left, right);
 
-    const cwdLine = el("div", "muted mono", s.cwd);
-    card.append(header, meta, cwdLine);
-    container.append(card);
+      const cardsWrap = el("div", "workspace-cards");
+      for (const s of items) {
+        cardsWrap.append(renderSessionCard(s, false));
+      }
+
+      details.append(summary, cardsWrap);
+      container.append(details);
+    }
+  } else {
+    for (const s of filtered) {
+      container.append(renderSessionCard(s, true));
+    }
   }
 }
 
@@ -435,29 +886,55 @@ function renderSessionDetail(container: HTMLElement): void {
   });
 
   const actions = el("div", "topbar-actions");
-  const refreshBtn = el("button", "btn", "Refresh");
-  refreshBtn.addEventListener("click", () => void openSessionDetail(detail.session_id));
-
-  const forkBtn = el("button", "btn", "Fork");
+  const forkBtn = el("button", "btn btn-sm", "Fork");
   forkBtn.addEventListener("click", () => void handleForkSession(detail.session_id));
-
-  actions.append(refreshBtn, forkBtn);
+  actions.append(forkBtn);
 
   if (detail.status === "running") {
-    const abortBtn = el("button", "btn btn-danger", "Abort");
+    const abortBtn = el("button", "btn btn-sm btn-danger", "Abort");
     abortBtn.addEventListener("click", () => void handleAbortSession(detail.session_id));
     actions.append(abortBtn);
   }
 
+  if (state.canUpdateContext) {
+    const attachBtn = el("button", "btn btn-sm", "Attach to Chat");
+    attachBtn.title =
+      "Attaches this OpenCode session_id to your next message in Antigravity so your next prompt continues this exact OpenCode session.";
+    attachBtn.addEventListener("click", () => {
+      void app
+        .updateModelContext({
+          content: [
+            {
+              type: "text",
+              text:
+                `Active OpenCode session selected by user in the OpenCode panel:\n` +
+                `- session_id: ${detail.session_id}\n` +
+                `- title: ${detail.title}\n` +
+                `- cwd: ${detail.cwd}\n` +
+                `- model: ${detail.model ?? "(default)"}\n` +
+                `When the user delegates to OpenCode in their next message, reuse this exact session_id via opencode_prompt (do not create a new session unless asked).`,
+            },
+          ],
+        })
+        .then(() => {
+          state.notice = `Attached ${detail.session_id} to your next Antigravity message.`;
+          render();
+        });
+    });
+    actions.append(attachBtn);
+  }
+
   if (state.canMessageHost) {
-    const chatBtn = el("button", "btn btn-primary", "Continue in Chat");
+    const chatBtn = el("button", "btn btn-sm btn-primary", "Resume in OpenCode");
+    chatBtn.title =
+      "Tells Antigravity to continue working inside this exact OpenCode session (context stays in OpenCode; does not dump raw history into Antigravity).";
     chatBtn.addEventListener("click", () => {
       void app.sendMessage({
         role: "user",
         content: [
           {
             type: "text",
-            text: `/opencode Continue session ${detail.session_id} (${detail.title}) in ${detail.cwd} and summarize its current status.`,
+            text: `/opencode Inspect and stay bound to existing OpenCode session ${detail.session_id} ("${detail.title}" in ${detail.cwd}) using opencode_session_status so we can continue working in that same OpenCode session.`,
           },
         ],
       });
@@ -482,32 +959,36 @@ function renderSessionDetail(container: HTMLElement): void {
   summaryCard.append(hRow, meta, el("div", "muted mono", detail.cwd));
   container.append(summaryCard);
 
-  // Prompt composer
+  // Prompt composer with Pro Cascading Selectors
   const composer = el("div", "card");
-  composer.append(el("div", "title-text", "Send prompt to this session"));
+  composer.append(el("div", "title-text", "Send prompt to this OpenCode session"));
 
-  const modelInput = el("input", "input");
-  modelInput.placeholder = "Optional model override (provider/model[#variant])";
-  modelInput.value = state.promptModel;
-  modelInput.addEventListener("input", () => {
-    state.promptModel = modelInput.value;
-  });
+  composer.append(
+    buildModelSelectorGrid(
+      state.promptSel,
+      (next) => {
+        state.promptSel = next;
+        render();
+      },
+      { allowInherit: true, inheritLabel: "(Keep session model)" },
+    ),
+  );
 
   const textarea = el("textarea", "textarea");
-  textarea.placeholder = "Ask OpenCode to analyze, implement, or follow up on this session…";
+  textarea.placeholder = "Write a follow-up prompt for OpenCode…";
   textarea.value = state.promptDraft;
   textarea.addEventListener("input", () => {
     state.promptDraft = textarea.value;
   });
 
   const sendRow = el("div", "row");
-  sendRow.append(el("span", "muted mono", `Target: ${detail.session_id}`));
+  sendRow.append(el("span", "muted mono", `Session: ${detail.session_id}`));
   const sendBtn = el("button", "btn btn-primary", state.sendingPrompt ? "Running…" : "Send Prompt");
   sendBtn.disabled = state.sendingPrompt;
   sendBtn.addEventListener("click", () => void handleSendPrompt());
   sendRow.append(sendBtn);
 
-  composer.append(modelInput, textarea, sendRow);
+  composer.append(textarea, sendRow);
   container.append(composer);
 
   // Diff summary
@@ -565,10 +1046,85 @@ function renderModelsView(container: HTMLElement): void {
     return;
   }
 
+  // 1. Pinned Bridge Defaults Configuration Card
+  const defCard = el("div", "card card-highlight");
+  const defHeader = el("div", "row");
+  defHeader.append(el("span", "title-text", "★ Default for New Antigravity Sessions"));
+  defHeader.append(
+    el(
+      "span",
+      "pill pill-idle",
+      state.bridgeDefaults.default_model ?? `Native (${data.default_model ?? "auto"})`,
+    ),
+  );
+  defCard.append(
+    defHeader,
+    el(
+      "div",
+      "muted",
+      "Pin the default model, effort level, agent, and permission profile Antigravity uses automatically whenever it creates a new OpenCode session.",
+    ),
+  );
+
+  defCard.append(
+    buildModelSelectorGrid(
+      state.defaultsDraft,
+      (next) => {
+        state.defaultsDraft = { ...state.defaultsDraft, ...next };
+        render();
+      },
+      { allowInherit: true, inheritLabel: `(OpenCode native: ${data.default_model ?? "auto"})` },
+    ),
+  );
+
+  const permRow = el("div", "row");
+  const permSelect = el("select", "select");
+  for (const mode of ["safe", "readonly"] as const) {
+    const opt = el(
+      "option",
+      undefined,
+      mode === "safe" ? "Permission: safe (workspace edits allowed)" : "Permission: readonly (reviews only)",
+    );
+    opt.value = mode;
+    permSelect.append(opt);
+  }
+  permSelect.value = state.defaultsDraft.permissionMode;
+  permSelect.addEventListener("change", () => {
+    state.defaultsDraft.permissionMode = permSelect.value === "readonly" ? "readonly" : "safe";
+  });
+
+  const btnGroup = el("div", "topbar-actions");
+  const clearBtn = el("button", "btn btn-sm", "Reset Native");
+  clearBtn.disabled = state.savingDefaults;
+  clearBtn.addEventListener("click", () => {
+    void saveBridgeDefaults({
+      default_model: null,
+      default_agent: null,
+      default_permission_mode: null,
+    });
+  });
+
+  const saveBtn = el("button", "btn btn-sm btn-primary", state.savingDefaults ? "Saving…" : "Save Default");
+  saveBtn.disabled = state.savingDefaults;
+  saveBtn.addEventListener("click", () => {
+    const modelSpec = composeModelString(state.defaultsDraft);
+    void saveBridgeDefaults({
+      default_model: modelSpec || null,
+      default_agent: state.defaultsDraft.agent || null,
+      default_permission_mode: state.defaultsDraft.permissionMode,
+    });
+  });
+
+  btnGroup.append(clearBtn, saveBtn);
+  permRow.append(permSelect, btnGroup);
+  defCard.append(permRow);
+  container.append(defCard);
+
+  // 2. Filterable Catalog with 1-Click Effort & Pin / Start Session
   const toolbar = el("div", "toolbar");
   const search = el("input", "input input-grow");
   search.type = "search";
-  search.placeholder = "Filter models…";
+  search.placeholder = "Search models…";
   search.value = state.modelSearch;
   search.addEventListener("input", () => {
     state.modelSearch = search.value;
@@ -593,10 +1149,6 @@ function renderModelsView(container: HTMLElement): void {
   toolbar.append(search, providerSelect);
   container.append(toolbar);
 
-  const meta = el("div", "muted");
-  meta.textContent = `Default: ${data.default_model ?? "(none)"} • Agents: ${data.agents?.map((a) => a.id).join(", ") ?? "(none)"}`;
-  container.append(meta);
-
   const q = state.modelSearch.trim().toLowerCase();
   const filtered = data.models.filter((m) => {
     if (state.providerFilter && m.provider !== state.providerFilter) return false;
@@ -604,73 +1156,215 @@ function renderModelsView(container: HTMLElement): void {
     return true;
   });
 
+  const pinnedParsed = parseModelString(state.bridgeDefaults.default_model);
+
   for (const m of filtered) {
-    const card = el("div", "card");
+    const chosenVariant =
+      state.cardVariantSelection[m.model] ??
+      (pinnedParsed.model === m.model ? pinnedParsed.variant : "");
+    const candidateSpec = chosenVariant ? `${m.model}#${chosenVariant}` : m.model;
+    const isPinnedExact = state.bridgeDefaults.default_model === candidateSpec;
+
+    const card = el("div", isPinnedExact ? "card card-highlight" : "card");
     const header = el("div", "row");
-    header.append(el("span", "title-text mono", m.model));
-    if (m.model === data.default_model) {
-      header.append(el("span", "pill pill-idle", "default"));
+    const titleWrap = el("div");
+    titleWrap.append(el("span", "title-text mono", m.model));
+    const badges = el("div", "chip-row");
+    if (isPinnedExact) {
+      badges.append(el("span", "pill pill-idle", "★ Active Default"));
+    } else if (m.model === data.default_model) {
+      badges.append(el("span", "pill", "OpenCode native"));
     }
+    header.append(titleWrap, badges);
+
     const line = el("div", "meta-line");
-    line.append(el("span", undefined, m.name));
-    if (m.variants.length > 0) {
-      line.append(el("span", undefined, `• variants: ${m.variants.join(", ")}`));
-    }
-    line.append(el("span", undefined, `• ctx: ${m.context_limit.toLocaleString()}`));
+    line.append(
+      el(
+        "span",
+        undefined,
+        `${m.name} • ctx ${formatCompactTokens(m.context_limit)} / out ${formatCompactTokens(m.output_limit)}`,
+      ),
+    );
     card.append(header, line);
+
+    // Clickable effort / variant chips right on the card
+    if (m.variants.length > 0) {
+      const chipRow = el("div", "chip-row");
+      chipRow.append(el("span", "muted", "Effort:"));
+      const defChip = el("button", `chip${chosenVariant === "" ? " active" : ""}`, "default");
+      defChip.addEventListener("click", () => {
+        state.cardVariantSelection[m.model] = "";
+        render();
+      });
+      chipRow.append(defChip);
+
+      for (const v of m.variants) {
+        const chip = el("button", `chip${chosenVariant === v ? " active" : ""}`, v);
+        chip.addEventListener("click", () => {
+          state.cardVariantSelection[m.model] = v;
+          render();
+        });
+        chipRow.append(chip);
+      }
+      card.append(chipRow);
+    }
+
+    const actions = el("div", "row");
+    const pinBtn = el(
+      "button",
+      isPinnedExact ? "btn btn-sm btn-success" : "btn btn-sm",
+      isPinnedExact ? "★ Pinned as Default" : "Pin as Default",
+    );
+    pinBtn.disabled = state.savingDefaults || isPinnedExact;
+    pinBtn.addEventListener("click", () => {
+      void saveBridgeDefaults({ default_model: candidateSpec });
+    });
+
+    const startBtn = el("button", "btn btn-sm btn-primary", "New Session →");
+    startBtn.addEventListener("click", () => {
+      state.newSel = {
+        provider: m.provider,
+        model: m.model,
+        variant: chosenVariant,
+        agent: state.bridgeDefaults.default_agent ?? "",
+      };
+      state.tab = "new";
+      render();
+    });
+
+    actions.append(pinBtn, startBtn);
+    card.append(actions);
     container.append(card);
   }
 }
 
 function renderNewSessionView(container: HTMLElement): void {
+  const workspaces = getKnownWorkspaces();
   const card = el("div", "card form-grid");
-  card.append(el("div", "title-text", "Create Persistent OpenCode Session"));
+  card.append(el("div", "title-text", "New Persistent OpenCode Session"));
 
-  const cwdLabel = el("label", "field-label", "Workspace directory (cwd)");
-  const cwdInput = el("input", "input mono");
-  cwdInput.placeholder = "/path/to/workspace";
-  cwdInput.value = state.newCwd;
-  cwdInput.addEventListener("input", () => {
-    state.newCwd = cwdInput.value;
+  // Workspace selector (recent workspaces + custom path option)
+  const wsLabel = el("label", "field-label", "Workspace");
+  const wsSelect = el("select", "select select-full");
+  for (const ws of workspaces) {
+    const opt = el("option", undefined, `${ws.label} — ${ws.cwd}`);
+    opt.value = ws.cwd;
+    wsSelect.append(opt);
+  }
+  const customOpt = el("option", undefined, "Custom directory path…");
+  customOpt.value = "__custom__";
+  wsSelect.append(customOpt);
+
+  const isKnown = workspaces.some((w) => w.cwd === state.newCwd);
+  if (!isKnown && state.newCwd) {
+    state.newWorkspaceMode = "custom";
+  }
+  wsSelect.value = state.newWorkspaceMode === "custom" ? "__custom__" : state.newCwd;
+  wsSelect.addEventListener("change", () => {
+    if (wsSelect.value === "__custom__") {
+      state.newWorkspaceMode = "custom";
+    } else {
+      state.newWorkspaceMode = "recent";
+      state.newCwd = wsSelect.value;
+    }
+    render();
   });
-  cwdLabel.append(cwdInput);
+  wsLabel.append(wsSelect);
+  card.append(wsLabel);
 
-  const titleLabel = el("label", "field-label", "Session title");
+  if (state.newWorkspaceMode === "custom" || workspaces.length === 0) {
+    const cwdInput = el("input", "input mono");
+    cwdInput.placeholder = "/absolute/path/to/repository";
+    cwdInput.value = state.newCwd;
+    cwdInput.addEventListener("input", () => {
+      state.newCwd = cwdInput.value;
+    });
+    card.append(cwdInput);
+  }
+
+  // Pro Cascading Model / Effort / Agent Selectors
+  const defaultHint = state.bridgeDefaults.default_model
+    ? `(Bridge default: ${state.bridgeDefaults.default_model})`
+    : `(OpenCode default: ${state.modelsData?.default_model ?? "auto"})`;
+
+  card.append(
+    buildModelSelectorGrid(
+      state.newSel,
+      (next) => {
+        state.newSel = next;
+        render();
+      },
+      { allowInherit: true, inheritLabel: defaultHint },
+    ),
+  );
+
+  // Segmented Permission Mode selector
+  const permLabel = el("div", "field-label", "Permission profile");
+  const seg = el("div", "segmented");
+
+  const safeBtn = el("button", `seg-btn${state.newPermissionMode === "safe" ? " active" : ""}`);
+  safeBtn.type = "button";
+  safeBtn.append(
+    el("span", "seg-title", "Safe (default)"),
+    el("span", "seg-desc", "Edits & tools in workspace; blocks secrets & hangs"),
+  );
+  safeBtn.addEventListener("click", () => {
+    state.newPermissionMode = "safe";
+    render();
+  });
+
+  const roBtn = el("button", `seg-btn${state.newPermissionMode === "readonly" ? " active" : ""}`);
+  roBtn.type = "button";
+  roBtn.append(
+    el("span", "seg-title", "Read-only"),
+    el("span", "seg-desc", "Code reviews & analysis only; no edits or shell"),
+  );
+  roBtn.addEventListener("click", () => {
+    state.newPermissionMode = "readonly";
+    render();
+  });
+
+  seg.append(safeBtn, roBtn);
+  permLabel.append(seg);
+  card.append(permLabel);
+
+  // Title (optional when initial prompt provided)
+  const titleLabel = el("label", "field-label", "Session title (optional if writing a prompt below)");
   const titleInput = el("input", "input");
-  titleInput.placeholder = "e.g. Review auth middleware";
+  titleInput.placeholder = "e.g. Review auth token refresh";
   titleInput.value = state.newTitle;
   titleInput.addEventListener("input", () => {
     state.newTitle = titleInput.value;
   });
   titleLabel.append(titleInput);
+  card.append(titleLabel);
 
-  const modelLabel = el("label", "field-label", "Model (optional)");
-  const modelInput = el("input", "input mono");
-  modelInput.placeholder = "provider/model or provider/model#variant";
-  modelInput.value = state.newModel;
-  modelInput.addEventListener("input", () => {
-    state.newModel = modelInput.value;
+  // Optional Initial Prompt
+  const promptLabel = el("label", "field-label", "Initial prompt (optional)");
+  const promptArea = el("textarea", "textarea");
+  promptArea.placeholder = "Optionally start Turn 1 right away…";
+  promptArea.value = state.newPrompt;
+  promptArea.addEventListener("input", () => {
+    state.newPrompt = promptArea.value;
   });
-  modelLabel.append(modelInput);
+  promptLabel.append(promptArea);
+  card.append(promptLabel);
 
-  const permLabel = el("label", "field-label", "Permission mode");
-  const permSelect = el("select", "select");
-  for (const mode of ["safe", "readonly"] as const) {
-    const opt = el("option", undefined, mode === "safe" ? "safe (default)" : "readonly (no edits/shell)");
-    opt.value = mode;
-    permSelect.append(opt);
-  }
-  permSelect.value = state.newPermissionMode;
-  permSelect.addEventListener("change", () => {
-    state.newPermissionMode = permSelect.value === "readonly" ? "readonly" : "safe";
-  });
-  permLabel.append(permSelect);
+  const actions = el("div", "row");
+  const createEmptyBtn = el("button", "btn", "Create Empty Session");
+  createEmptyBtn.disabled = state.loading;
+  createEmptyBtn.addEventListener("click", () => void handleCreateSession(false));
 
-  const submitBtn = el("button", "btn btn-primary", state.loading ? "Creating…" : "Create Session");
-  submitBtn.disabled = state.loading;
-  submitBtn.addEventListener("click", () => void handleCreateSession());
+  const createAndSendBtn = el(
+    "button",
+    "btn btn-primary",
+    state.loading ? "Working…" : "Create & Send Prompt",
+  );
+  createAndSendBtn.disabled = state.loading;
+  createAndSendBtn.addEventListener("click", () => void handleCreateSession(true));
 
-  card.append(cwdLabel, titleLabel, modelLabel, permLabel, submitBtn);
+  actions.append(createEmptyBtn, createAndSendBtn);
+  card.append(actions);
   container.append(card);
 }
 
@@ -691,21 +1385,33 @@ function render(): void {
   }
 
   const topActions = el("div", "topbar-actions");
-  const refreshBtn = el("button", "btn", state.loading ? "…" : "Refresh");
+  const defaultLabel = state.bridgeDefaults.default_model
+    ? `★ ${state.bridgeDefaults.default_model}`
+    : "Default: OpenCode native";
+  const defaultChip = el("button", "default-chip", defaultLabel);
+  defaultChip.title = "Click to change default model & effort level for new Antigravity sessions";
+  defaultChip.addEventListener("click", () => {
+    state.tab = "models";
+    if (!state.modelsData) void loadModels();
+    render();
+  });
+
+  const refreshBtn = el("button", "btn btn-sm", state.loading ? "…" : "Refresh");
   refreshBtn.disabled = state.loading;
   refreshBtn.addEventListener("click", () => {
     if (state.tab === "models") void loadModels();
     else if (state.selectedSessionId) void openSessionDetail(state.selectedSessionId);
     else void refreshSessions();
   });
-  topActions.append(refreshBtn);
+
+  topActions.append(defaultChip, refreshBtn);
   topbar.append(brand, topActions);
 
   // Tabs
   const tabs = el("nav", "tabs");
   const tabDefs: Array<{ id: ActiveTab; label: string }> = [
     { id: "sessions", label: `Sessions (${state.sessions.length})` },
-    { id: "models", label: "Models" },
+    { id: "models", label: "Models & Defaults" },
     { id: "new", label: "+ New Session" },
   ];
   for (const t of tabDefs) {
@@ -715,7 +1421,7 @@ function render(): void {
       state.error = null;
       if (t.id === "sessions") {
         state.selectedSessionId = null;
-      } else if (t.id === "models" && !state.modelsData) {
+      } else if (!state.modelsData) {
         void loadModels();
       }
       render();
@@ -728,7 +1434,7 @@ function render(): void {
     content.append(el("div", "banner banner-error", state.error));
   }
   if (state.notice) {
-    content.append(el("div", "banner", state.notice));
+    content.append(el("div", "banner banner-info", state.notice));
   }
 
   if (state.tab === "sessions") {
@@ -780,13 +1486,15 @@ async function boot(): Promise<void> {
 
   const caps = app.getHostCapabilities();
   state.canMessageHost = Boolean(caps?.message);
+  state.canUpdateContext = Boolean(caps?.updateModelContext);
 
-  // If no tool result arrived yet (e.g. direct open), load sessions immediately.
+  // Preload models & bridge defaults silently in background so selects are ready immediately
+  const tasks: Array<Promise<void>> = [loadModels(true)];
   if (state.sessions.length === 0 && !state.error) {
-    await refreshSessions();
-  } else {
-    render();
+    tasks.push(refreshSessions());
   }
+  await Promise.all(tasks);
+  render();
 }
 
 void boot();

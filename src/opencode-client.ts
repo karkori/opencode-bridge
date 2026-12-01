@@ -15,6 +15,11 @@ import {
   truncateText,
 } from "./formatters.js";
 import type { Logger } from "./logger.js";
+import type {
+  BridgeDefaults,
+  PreferencesStore,
+  UpdateBridgeDefaultsInput,
+} from "./preferences.js";
 import {
   type ParsedModelRef,
   assertModelAllowed,
@@ -60,6 +65,7 @@ export interface CompactAgentInfo {
 export interface ListModelsResult {
   readonly cwd: string;
   readonly default_model?: string;
+  readonly bridge_defaults?: BridgeDefaults;
   readonly providers: readonly CompactProviderInfo[];
   readonly models: readonly CompactModelInfo[];
   readonly filtered_out_count: number;
@@ -187,6 +193,8 @@ export interface BridgeBackend {
   getSessionStatus(params: SessionStatusParams): Promise<SessionStatusResult>;
   forkSession(params: ForkSessionParams): Promise<ForkSessionResult>;
   abortSession(params: AbortSessionParams): Promise<AbortSessionResult>;
+  getBridgeDefaults(): Promise<BridgeDefaults>;
+  updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults>;
   getActiveSecrets(): readonly (string | undefined)[];
   close(): void;
 }
@@ -216,10 +224,23 @@ export class OpenCodeBridgeService implements BridgeBackend {
   constructor(
     private readonly config: BridgeConfig,
     private readonly logger: Logger,
+    private readonly preferences?: PreferencesStore,
   ) {
     if (config.password) {
       this.knownSecrets.add(config.password);
     }
+  }
+
+  async getBridgeDefaults(): Promise<BridgeDefaults> {
+    if (!this.preferences) return {};
+    return this.preferences.load();
+  }
+
+  async updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults> {
+    if (!this.preferences) {
+      throw new Error("Persistent preferences store is not configured.");
+    }
+    return this.preferences.update(patch, this.config);
   }
 
   getActiveSecrets(): readonly (string | undefined)[] {
@@ -331,9 +352,16 @@ export class OpenCodeBridgeService implements BridgeBackend {
             }))
         : undefined;
 
+      const bridgeDefaults = await this.getBridgeDefaults();
+      const hasBridgeDefaults =
+        bridgeDefaults.default_model !== undefined ||
+        bridgeDefaults.default_agent !== undefined ||
+        bridgeDefaults.default_permission_mode !== undefined;
+
       return {
         cwd: modelsRes.location.directory,
         ...(visibleDefault !== undefined ? { default_model: visibleDefault } : {}),
+        ...(hasBridgeDefaults ? { bridge_defaults: bridgeDefaults } : {}),
         providers,
         models,
         filtered_out_count: filteredOutCount,
@@ -377,16 +405,31 @@ export class OpenCodeBridgeService implements BridgeBackend {
       throw new Error("title must be a non-empty string.");
     }
 
+    const defaults = await this.getBridgeDefaults();
+    const defaultPermMode = this.preferences?.resolveDefaultPermissionMode(
+      this.config.permissionMode,
+      defaults,
+    );
     const effectiveMode = resolveEffectivePermissionMode(
       this.config.permissionMode,
-      params.permission_mode,
+      params.permission_mode ?? defaultPermMode,
     );
 
+    const requestedModel =
+      params.model !== undefined && params.model.trim().length > 0
+        ? params.model
+        : defaults.default_model;
+
     let parsedModel: ParsedModelRef | undefined;
-    if (params.model !== undefined && params.model.trim().length > 0) {
-      parsedModel = parseModelSpec(params.model);
-      assertModelAllowed(formatModelRef(parsedModel) ?? params.model, this.config);
+    if (requestedModel !== undefined && requestedModel.trim().length > 0) {
+      parsedModel = parseModelSpec(requestedModel);
+      assertModelAllowed(formatModelRef(parsedModel) ?? requestedModel, this.config);
     }
+
+    const effectiveAgent =
+      params.agent !== undefined && params.agent.trim().length > 0
+        ? params.agent.trim()
+        : defaults.default_agent;
 
     const permissions = buildSessionPermissions(effectiveMode);
 
@@ -396,9 +439,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
         location: { directory: cwd },
         permissions,
         ...(parsedModel !== undefined ? { model: parsedModel } : {}),
-        ...(params.agent !== undefined && params.agent.trim().length > 0
-          ? { agent: params.agent.trim() }
-          : {}),
+        ...(effectiveAgent !== undefined ? { agent: effectiveAgent } : {}),
       });
 
       this.sessionModes.set(created.id, effectiveMode);

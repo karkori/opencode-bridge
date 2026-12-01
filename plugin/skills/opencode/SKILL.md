@@ -18,8 +18,9 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
    * **Do NOT** run `opencode ...` commands via `run_command` / terminal as a substitute. If the `opencode_*` MCP tools are not yet listed in `<mcp_servers>`, tell the user that the `opencode-bridge` MCP server is still initializing (retry on the next turn) or needs a refresh in **MCP Servers**.
 2. **Always pass the active workspace `cwd`:**
    Pass the absolute path of the current workspace when calling `opencode_list_models`, `opencode_list_sessions`, or `opencode_create_session` so OpenCode loads the right repository and `AGENTS.md`.
-3. **Never guess exact model IDs:**
-   If the user did not specify an exact `provider/model` (or `provider/model#variant`), call `opencode_list_models` first and pick a valid allowed model (or let OpenCode use its default).
+3. **Respect the user's pinned Bridge Default & never guess exact model IDs:**
+   * If the user did **not** specify a model, **omit `model`** when calling `opencode_create_session` so OpenCode Bridge automatically applies the user's pinned default model and effort level (configured in the OpenCode panel) or falls back to OpenCode's native default.
+   * If the user asks for a specific model family or wants to pick a model, call `opencode_list_models` first to inspect exact `provider/model` IDs, available `#variant` effort levels, and any pinned `bridge_defaults`.
 4. **Strict multi-turn continuity (`session_id`):**
    * Start a new task with `opencode_create_session` (giving a concise descriptive `title`) and save the returned `session_id` (`ses_...`).
    * For all follow-up turns on the same task, **reuse that exact `session_id`** in `opencode_prompt`. Never create a brand-new session for every follow-up turn unless the user asks for a fresh session.

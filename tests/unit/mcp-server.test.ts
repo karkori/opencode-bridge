@@ -95,6 +95,16 @@ function createStubBackend(): BridgeBackend {
         session_id: params.session_id,
         interrupted: true,
       }),
+    getBridgeDefaults: () => Promise.resolve({}),
+    updateBridgeDefaults: (patch) =>
+      Promise.resolve({
+        ...(patch.default_model ? { default_model: patch.default_model } : {}),
+        ...(patch.default_agent ? { default_agent: patch.default_agent } : {}),
+        ...(patch.default_permission_mode
+          ? { default_permission_mode: patch.default_permission_mode }
+          : {}),
+        updated_at: "2026-12-01T19:00:00.000Z",
+      }),
     getActiveSecrets: () => ["super-secret-token-xyz"],
     close: () => undefined,
   };
@@ -166,7 +176,25 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
       "opencode_list_sessions",
       "opencode_prompt",
       "opencode_session_status",
+      "opencode_set_defaults",
     ]);
+
+    const setDefaultsTool = tools.find((t) => t.name === "opencode_set_defaults");
+    expect(setDefaultsTool?._meta).toMatchObject({
+      ui: { visibility: ["app"] },
+    });
+
+    const defaultsRes = await rpcCall(clientTransport, 22, "tools/call", {
+      name: "opencode_set_defaults",
+      arguments: {
+        default_model: "github-copilot/gemini-4-neon#high",
+        default_agent: "build",
+        default_permission_mode: "readonly",
+      },
+    });
+    expect(
+      (defaultsRes.result?.["structuredContent"] as Record<string, unknown>)["default_model"],
+    ).toBe("github-copilot/gemini-4-neon#high");
 
     const listSessionsTool = tools.find((t) => t.name === "opencode_list_sessions");
     expect(listSessionsTool?._meta).toMatchObject({

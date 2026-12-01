@@ -20,6 +20,14 @@ const inputSchema = z.object({
 const outputSchema = z.object({
   cwd: z.string(),
   default_model: z.string().optional(),
+  bridge_defaults: z
+    .object({
+      default_model: z.string().optional(),
+      default_agent: z.string().optional(),
+      default_permission_mode: z.enum(["safe", "readonly"]).optional(),
+      updated_at: z.string().optional(),
+    })
+    .optional(),
   providers: z.array(
     z.object({
       id: z.string(),
@@ -77,7 +85,13 @@ export function registerListModelsTool(server: McpServer, deps: ToolDeps): void 
 
         const lines: string[] = [
           `Workspace: ${result.cwd}`,
-          `Default model: ${result.default_model ?? "(none)"}`,
+          `OpenCode default model: ${result.default_model ?? "(none)"}`,
+          ...(result.bridge_defaults?.default_model
+            ? [`Pinned bridge default model: ${result.bridge_defaults.default_model}`]
+            : []),
+          ...(result.bridge_defaults?.default_agent
+            ? [`Pinned bridge default agent: ${result.bridge_defaults.default_agent}`]
+            : []),
           `Providers (${result.providers.length}): ${result.providers.map((p) => `${p.id} [${p.activation}]`).join(", ") || "(none)"}`,
           `Models (${result.models.length}${result.filtered_out_count > 0 ? `, ${result.filtered_out_count} filtered by policy` : ""}):`,
         ];
@@ -94,6 +108,9 @@ export function registerListModelsTool(server: McpServer, deps: ToolDeps): void 
         return toToolSuccess(lines.join("\n"), {
           cwd: result.cwd,
           ...(result.default_model !== undefined ? { default_model: result.default_model } : {}),
+          ...(result.bridge_defaults !== undefined
+            ? { bridge_defaults: { ...result.bridge_defaults } }
+            : {}),
           providers: [...result.providers],
           models: result.models.map((m) => ({ ...m, variants: [...m.variants] })),
           filtered_out_count: result.filtered_out_count,

@@ -1,0 +1,88 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { loadConfig } from "../../src/config.js";
+import { createLogger } from "../../src/logger.js";
+import { PreferencesStore, resolveDefaultDataDir } from "../../src/preferences.js";
+
+const silentLogger = createLogger({ level: "error", write: () => undefined });
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
+});
+
+describe("PreferencesStore", () => {
+  it("resolves data dir from CLI arg, env override, or XDG fallback", () => {
+    expect(resolveDefaultDataDir({}, "/custom/cli")).toBe("/custom/cli");
+    expect(resolveDefaultDataDir({ OPENCODE_BRIDGE_DATA_DIR: "/custom/env" })).toBe("/custom/env");
+    expect(resolveDefaultDataDir({ XDG_STATE_HOME: "/xdg/state" })).toBe(
+      "/xdg/state/opencode-bridge",
+    );
+  });
+
+  it("persists and reloads pinned model, effort variant, agent, and permission mode", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "oc-bridge-prefs-"));
+    tempDirs.push(dir);
+
+    const cfg = loadConfig({
+      OPENCODE_ALLOWED_MODELS: "github-copilot/*",
+      OPENCODE_PERMISSION_MODE: "safe",
+    });
+
+    const store1 = new PreferencesStore(dir, silentLogger);
+    expect(await store1.load()).toEqual({});
+
+    const updated = await store1.update(
+      {
+        default_model: "github-copilot/gemini-4-neon#high",
+        default_agent: "build",
+        default_permission_mode: "readonly",
+      },
+      cfg,
+    );
+
+    expect(updated.default_model).toBe("github-copilot/gemini-4-neon#high");
+    expect(updated.default_agent).toBe("build");
+    expect(updated.default_permission_mode).toBe("readonly");
+
+    // Reload from disk in a fresh store instance
+    const store2 = new PreferencesStore(dir, silentLogger);
+    const reloaded = await store2.load();
+    expect(reloaded.default_model).toBe("github-copilot/gemini-4-neon#high");
+    expect(reloaded.default_agent).toBe("build");
+    expect(reloaded.default_permission_mode).toBe("readonly");
+
+    // Clear with null
+    const cleared = await store2.update(
+      { default_model: null, default_agent: null, default_permission_mode: null },
+      cfg,
+    );
+    expect(cleared.default_model).toBeUndefined();
+    expect(cleared.default_agent).toBeUndefined();
+    expect(cleared.default_permission_mode).toBeUndefined();
+  });
+
+  it("rejects blocked models and permission escalation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "oc-bridge-prefs-"));
+    tempDirs.push(dir);
+
+    const cfg = loadConfig({
+      OPENCODE_BLOCKED_MODELS: "github-copilot/gpt-4*",
+      OPENCODE_PERMISSION_MODE: "readonly",
+    });
+
+    const store = new PreferencesStore(dir, silentLogger);
+    await expect(
+      store.update({ default_model: "github-copilot/gpt-4o" }, cfg),
+    ).rejects.toThrow(/not permitted/);
+
+    await expect(
+      store.update({ default_permission_mode: "safe" }, cfg),
+    ).rejects.toThrow(/exceeds server/);
+  });
+});

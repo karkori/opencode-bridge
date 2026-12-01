@@ -3,10 +3,26 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { loadConfig, redactSecrets } from "./config.js";
 import { createLogger } from "./logger.js";
 import { OpenCodeBridgeService } from "./opencode-client.js";
+import { PreferencesStore, resolveDefaultDataDir } from "./preferences.js";
 import { SERVER_NAME, SERVER_VERSION, createBridgeServer } from "./server.js";
+
+function parseCliDataDir(argv: readonly string[]): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg) continue;
+    if (arg.startsWith("--data-dir=")) {
+      return arg.slice("--data-dir=".length);
+    }
+    if (arg === "--data-dir" && argv[i + 1]) {
+      return argv[i + 1];
+    }
+  }
+  return undefined;
+}
 
 function main(): void {
   const config = loadConfig(process.env);
+  const dataDir = resolveDefaultDataDir(process.env, parseCliDataDir(process.argv.slice(2)));
   const backendRef: { current?: OpenCodeBridgeService } = {};
 
   const logger = createLogger({
@@ -15,7 +31,8 @@ function main(): void {
       backendRef.current?.getActiveSecrets() ?? (config.password ? [config.password] : []),
   });
 
-  const activeBackend = new OpenCodeBridgeService(config, logger);
+  const preferences = new PreferencesStore(dataDir, logger);
+  const activeBackend = new OpenCodeBridgeService(config, logger, preferences);
   backendRef.current = activeBackend;
 
   const handle = serveStdio(
