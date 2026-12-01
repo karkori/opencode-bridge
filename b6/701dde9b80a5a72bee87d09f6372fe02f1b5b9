@@ -1,0 +1,36 @@
+README.md
+  h_cf5ef453a1a9ed 28
+eslint.config.mjs
+  h_cf5ef453a1a9ed 30-48
+package-lock.json
+  h_cf5ef453a1a9ed 18,696-715,721,729-763,769,2009-2031,2250-2259,2811-2820,3365
+package.json
+  h_cf5ef453a1a9ed 14-15,30
+scripts/build-plugin.mjs
+  h_cf5ef453a1a9ed 1,11-49,55-72,76-79
+src/server.ts
+  h_cf5ef453a1a9ed 5,24,31
+src/tools/list-sessions.ts
+  h_cf5ef453a1a9ed 3,55-65
+src/ui-resource.ts
+  h_cf5ef453a1a9ed 1-72
+tests/unit/mcp-server.test.ts
+  h_cf5ef453a1a9ed 158-160,171-199
+tsconfig.ui.json
+  h_cf5ef453a1a9ed 1-15
+ui/panel.css
+  h_cf5ef453a1a9ed 1-323
+ui/panel.ts
+  h_cf5ef453a1a9ed 1-792
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "b6701dde9b80a5a72bee87d09f6372fe02f1b5b9",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
