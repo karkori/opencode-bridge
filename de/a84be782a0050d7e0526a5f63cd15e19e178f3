@@ -1,0 +1,20 @@
+src/opencode-client.ts
+  h_cf5ef453a1a9ed 88,403-404,436,453
+src/tools/create-session.ts
+  h_cf5ef453a1a9ed 13-16,62-64
+tests/unit/mcp-server.test.ts
+  h_cf5ef453a1a9ed 49,230,234
+ui/panel.ts
+  h_cf5ef453a1a9ed 138-139,180-181,283,290,292,373-374,376,503-571,575-576,599,813-870,873,883-884,903,922-925,936,941-942,973,975,993,997-1008,1126-1221,1229,1237-1239,1247,1256-1261,1273-1275,1282-1284,1297,1301-1302,1310,1325,1329-1330,1423-1424,1426,1516-1518
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "dea84be782a0050d7e0526a5f63cd15e19e178f3",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
