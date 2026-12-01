@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import type { Logger } from "./logger.js";
 import type { BridgeBackend } from "./opencode-client.js";
 import { registerBridgeTools } from "./tools/index.js";
+import { registerPanelResource } from "./ui-resource.js";
 
 export const SERVER_NAME = "opencode-bridge";
 export const SERVER_VERSION = "0.1.0";
@@ -20,12 +21,14 @@ export function createBridgeServer(options: CreateBridgeServerOptions): McpServe
     {
       capabilities: {
         tools: {},
+        resources: {},
       },
       instructions:
         "Bridge to a local OpenCode 2.x daemon. Always pass an explicit session_id (ses_...) to opencode_prompt and reuse the same session_id across multi-turn tasks.",
     },
   );
 
+  registerPanelResource(server);
   registerBridgeTools(server, {
     backend: options.backend,
     logger: options.logger,

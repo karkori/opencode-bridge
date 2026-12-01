@@ -155,7 +155,9 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
     await clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
     const toolsList = await rpcCall(clientTransport, 2, "tools/list", {});
-    const tools = (toolsList.result?.["tools"] as Array<{ name: string }>) ?? [];
+    const tools =
+      (toolsList.result?.["tools"] as Array<{ name: string; _meta?: Record<string, unknown> }>) ??
+      [];
     expect(tools.map((t) => t.name).sort()).toEqual([
       "opencode_abort",
       "opencode_create_session",
@@ -165,6 +167,35 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
       "opencode_prompt",
       "opencode_session_status",
     ]);
+
+    const listSessionsTool = tools.find((t) => t.name === "opencode_list_sessions");
+    expect(listSessionsTool?._meta).toMatchObject({
+      ui: { resourceUri: "ui://opencode-bridge/panel.html" },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "OpenCode" },
+          { type: "global", title: "OpenCode" },
+        ],
+      },
+    });
+
+    const resourcesList = await rpcCall(clientTransport, 20, "resources/list", {});
+    const resources =
+      (resourcesList.result?.["resources"] as Array<{ uri: string; mimeType?: string }>) ?? [];
+    expect(resources).toContainEqual(
+      expect.objectContaining({
+        uri: "ui://opencode-bridge/panel.html",
+        mimeType: "text/html;profile=mcp-app",
+      }),
+    );
+
+    const panelRead = await rpcCall(clientTransport, 21, "resources/read", {
+      uri: "ui://opencode-bridge/panel.html",
+    });
+    const contents =
+      (panelRead.result?.["contents"] as Array<{ mimeType?: string; text?: string }>) ?? [];
+    expect(contents[0]?.mimeType).toBe("text/html;profile=mcp-app");
+    expect(contents[0]?.text).toContain("<!doctype html>");
 
     const createRes = await rpcCall(clientTransport, 3, "tools/call", {
       name: "opencode_create_session",

@@ -25,6 +25,7 @@ Google Antigravity (Chat / Agent)
 * **Workspace-agnostic:** passes the active `cwd` dynamically per operation/session so OpenCode loads the right repository and `AGENTS.md`.
 * **Long-task resilient:** uses OpenCode 2.x SSE events (`session.idle`, `session.execution.*`, `permission.asked`) with periodic MCP progress notifications and polling fallback. If a task exceeds `timeout_ms`, OpenCode is **not** aborted — the tool returns `status: "running"` so you can check `opencode_session_status` or stop it with `opencode_abort`.
 * **Context-efficient:** returns compact summaries (final assistant response, `session_id`, model/agent, tools used, and bounded file diffs) instead of dumping raw tool traces into Antigravity's context window.
+* **Built-in Antigravity MCP App UI:** exposes an interactive side-pane and sidebar panel (`OpenCode`, `ui://opencode-bridge/panel.html`) to browse sessions, inspect messages/diffs, send prompts, fork/abort sessions, and explore available models directly from the UI.
 * **Official v2 stack:** TypeScript (`strict: true`), ESM, Node.js >= 20, `@modelcontextprotocol/server`, `@opencode/client`, and `zod`.
 
 ---

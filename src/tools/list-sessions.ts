@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { OPENCODE_PANEL_URI } from "../ui-resource.js";
 import { type ToolDeps, toToolError, toToolSuccess } from "./helpers.js";
 
 const inputSchema = z.object({
@@ -50,6 +51,17 @@ export function registerListSessionsTool(server: McpServer, deps: ToolDeps): voi
         destructiveHint: false,
         idempotentHint: true,
         openWorldHint: false,
+      },
+      _meta: {
+        ui: {
+          resourceUri: OPENCODE_PANEL_URI,
+        },
+        "com.google.antigravity/ui": {
+          entrypoints: [
+            { type: "aux_pane", title: "OpenCode" },
+            { type: "global", title: "OpenCode" },
+          ],
+        },
       },
     },
     async (args) => {

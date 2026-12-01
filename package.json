@@ -11,8 +11,8 @@
   "scripts": {
     "build": "node scripts/build-plugin.mjs",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
-    "typecheck": "tsc --noEmit",
-    "lint": "eslint src scripts tests",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
+    "lint": "eslint src scripts tests ui",
     "test": "vitest run tests/unit",
     "test:watch": "vitest tests/unit",
     "test:e2e": "vitest run tests/e2e",
@@ -27,6 +27,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.39.1",
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
     "@types/node": "^22.19.0",
     "esbuild": "^0.27.0",
     "eslint": "^9.39.1",
