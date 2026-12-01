@@ -95,6 +95,16 @@ function createStubBackend(): BridgeBackend {
         session_id: params.session_id,
         interrupted: true,
       }),
+    summarizeSession: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        title: "Code review",
+        cwd: "/workspace/demo",
+        model: "opencode-go/deepseek-v4.1-flash",
+        agent: "build",
+        summary: "1. Goal: review module\n2. Decisions: keep MCP v2",
+        generated_by_model: true,
+      }),
     getBridgeDefaults: () => Promise.resolve({}),
     updateBridgeDefaults: (patch) =>
       Promise.resolve({
@@ -177,12 +187,28 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
       "opencode_prompt",
       "opencode_session_status",
       "opencode_set_defaults",
+      "opencode_summarize_session",
     ]);
 
     const setDefaultsTool = tools.find((t) => t.name === "opencode_set_defaults");
     expect(setDefaultsTool?._meta).toMatchObject({
       ui: { visibility: ["app"] },
     });
+
+    const summarizeTool = tools.find((t) => t.name === "opencode_summarize_session");
+    expect(summarizeTool?._meta).toMatchObject({
+      ui: { visibility: ["app"] },
+    });
+
+    const summarizeRes = await rpcCall(clientTransport, 23, "tools/call", {
+      name: "opencode_summarize_session",
+      arguments: { session_id: "ses_created999" },
+    });
+    expect(
+      (summarizeRes.result?.["structuredContent"] as Record<string, unknown>)[
+        "generated_by_model"
+      ],
+    ).toBe(true);
 
     const defaultsRes = await rpcCall(clientTransport, 22, "tools/call", {
       name: "opencode_set_defaults",

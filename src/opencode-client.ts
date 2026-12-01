@@ -182,6 +182,22 @@ export interface AbortSessionResult {
   readonly interrupted: boolean;
 }
 
+export interface SummarizeSessionParams {
+  readonly session_id: string;
+  readonly focus?: string;
+}
+
+export interface SummarizeSessionResult {
+  readonly session_id: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly model?: string;
+  readonly agent?: string;
+  readonly summary: string;
+  readonly generated_by_model: boolean;
+  readonly diff?: CompactDiffSummary;
+}
+
 export interface BridgeBackend {
   listModels(params: ListModelsParams): Promise<ListModelsResult>;
   listSessions(params: ListSessionsParams): Promise<ListSessionsResult>;
@@ -193,6 +209,7 @@ export interface BridgeBackend {
   getSessionStatus(params: SessionStatusParams): Promise<SessionStatusResult>;
   forkSession(params: ForkSessionParams): Promise<ForkSessionResult>;
   abortSession(params: AbortSessionParams): Promise<AbortSessionResult>;
+  summarizeSession(params: SummarizeSessionParams): Promise<SummarizeSessionResult>;
   getBridgeDefaults(): Promise<BridgeDefaults>;
   updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults>;
   getActiveSecrets(): readonly (string | undefined)[];
@@ -915,6 +932,91 @@ export class OpenCodeBridgeService implements BridgeBackend {
       return {
         session_id: sessionID,
         interrupted: result.interrupted,
+      };
+    });
+  }
+
+  /**
+   * Produces a custom, non-mutating handoff brief of an OpenCode session for
+   * Antigravity orchestration using OpenCode's out-of-band `session.generate` API
+   * (does NOT compact or alter the session's message history).
+   */
+  async summarizeSession(params: SummarizeSessionParams): Promise<SummarizeSessionResult> {
+    const sessionID = assertValidSessionId(params.session_id);
+    const focus = params.focus?.trim();
+
+    const handoffPrompt = [
+      "You are producing a concise, high-signal engineering handoff brief of this OpenCode session for an external orchestrator agent (Google Antigravity).",
+      "Do NOT invoke any tools. Base your brief strictly on this session's actual conversation and work.",
+      focus ? `Special focus requested by the user: ${focus}` : "",
+      "Structure the brief with these exact Markdown sections (keep it dense, factual, and under ~700 words):",
+      "1. **Goal & Current Status** (what was asked and what is completed vs still pending)",
+      "2. **Key Decisions & Findings** (architecture, root causes, constraints, trade-offs)",
+      "3. **Files Inspected or Modified** (exact relative paths and what changed/matters)",
+      "4. **Open Questions / Risks / Blockers** (if any)",
+      "5. **Recommended Next Steps** (actionable steps for the orchestrator)",
+    ]
+      .filter((line) => line.length > 0)
+      .join("\n");
+
+    return this.withClient(async (client) => {
+      const [sessionInfo, diffRaw] = await Promise.all([
+        client.session.get({ sessionID }),
+        client.session.diff({ sessionID }).catch(() => []),
+      ]);
+
+      const diffSummary = formatCompactDiff(diffRaw, this.config.maxDiffChars);
+      const modelStr = formatModelRef(sessionInfo.model);
+
+      let summaryText = "";
+      let generatedByModel = false;
+
+      try {
+        const generated = await client.session.generate({
+          sessionID,
+          prompt: handoffPrompt,
+        });
+        if (generated.text.trim().length > 0) {
+          summaryText = truncateText(generated.text.trim(), this.config.maxMessageChars).text;
+          generatedByModel = true;
+        }
+      } catch (error) {
+        this.logger.warn("session.generate failed; falling back to compact message excerpt", {
+          session_id: sessionID,
+          error: formatSafeError(error, this.getActiveSecrets()),
+        });
+      }
+
+      if (!generatedByModel) {
+        const messagesRes = await client.message.list({
+          sessionID,
+          limit: 20,
+          order: "desc",
+        });
+        const chronological = [...messagesRes.data].reverse();
+        const compact = formatCompactMessages(chronological, 1_500, 12);
+        const fallbackLines = compact.map((m) => {
+          const tools =
+            m.tools_used && m.tools_used.length > 0 ? ` [tools: ${m.tools_used.join(", ")}]` : "";
+          return `- [${m.role}${tools}] ${m.text}`;
+        });
+        summaryText = truncateText(
+          fallbackLines.length > 0
+            ? fallbackLines.join("\n")
+            : "(This OpenCode session has no messages yet.)",
+          this.config.maxMessageChars,
+        ).text;
+      }
+
+      return {
+        session_id: sessionInfo.id,
+        title: sessionInfo.title?.trim() || "(untitled)",
+        cwd: sessionInfo.location.directory,
+        ...(modelStr !== undefined ? { model: modelStr } : {}),
+        ...(sessionInfo.agent !== undefined ? { agent: sessionInfo.agent } : {}),
+        summary: summaryText,
+        generated_by_model: generatedByModel,
+        ...(diffSummary.files_changed > 0 ? { diff: diffSummary } : {}),
       };
     });
   }

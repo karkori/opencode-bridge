@@ -185,6 +185,55 @@ const state: UiState = {
 
 const app = new App({ name: "OpenCode Bridge", version: "0.1.0" }, {});
 
+let sessionPollTimer: ReturnType<typeof setInterval> | null = null;
+let pollInFlight = false;
+
+function stopSessionPolling(): void {
+  if (sessionPollTimer !== null) {
+    clearInterval(sessionPollTimer);
+    sessionPollTimer = null;
+  }
+  pollInFlight = false;
+}
+
+function startSessionPolling(sessionId: string): void {
+  stopSessionPolling();
+  sessionPollTimer = setInterval(() => {
+    if (pollInFlight) return;
+    if (state.tab !== "sessions" || state.selectedSessionId !== sessionId) {
+      stopSessionPolling();
+      return;
+    }
+    pollInFlight = true;
+    void app
+      .callServerTool({
+        name: "opencode_session_status",
+        arguments: { session_id: sessionId, messages_limit: 8, include_diff: true },
+      })
+      .then((res) => {
+        if (state.selectedSessionId !== sessionId) return;
+        const err = extractError(res);
+        if (!err && res.structuredContent) {
+          const detail = res.structuredContent as unknown as SessionStatusData;
+          state.sessionDetail = detail;
+          if (detail.status !== "running") {
+            stopSessionPolling();
+            state.notice =
+              detail.status === "idle"
+                ? "OpenCode finished processing."
+                : `OpenCode session ended (${detail.status}).`;
+            void refreshSessions();
+          }
+          render();
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        pollInFlight = false;
+      });
+  }, 2_500);
+}
+
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
   className?: string,
@@ -385,10 +434,10 @@ async function saveBridgeDefaults(patch: {
 }
 
 async function openSessionDetail(sessionId: string): Promise<void> {
+  stopSessionPolling();
   state.selectedSessionId = sessionId;
   state.loading = true;
   state.error = null;
-  state.notice = null;
   render();
   try {
     const res = await app.callServerTool({
@@ -402,6 +451,10 @@ async function openSessionDetail(sessionId: string): Promise<void> {
       const detail = res.structuredContent as unknown as SessionStatusData;
       state.sessionDetail = detail;
       state.promptSel = selectionFromSpec(detail.model, detail.agent);
+      if (detail.status === "running") {
+        state.notice = "OpenCode is running in the background (auto-refreshing every 2.5s)…";
+        startSessionPolling(sessionId);
+      }
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
@@ -413,16 +466,17 @@ async function openSessionDetail(sessionId: string): Promise<void> {
 
 async function handleSendPrompt(): Promise<void> {
   if (!state.selectedSessionId || !state.promptDraft.trim() || state.sendingPrompt) return;
+  const targetSessionId = state.selectedSessionId;
   state.sendingPrompt = true;
   state.error = null;
-  state.notice = "Sending prompt to OpenCode…";
+  state.notice = "Enqueuing prompt in OpenCode…";
   render();
   try {
     const chosenModel = composeModelString(state.promptSel);
     const args: Record<string, unknown> = {
-      session_id: state.selectedSessionId,
+      session_id: targetSessionId,
       prompt: state.promptDraft.trim(),
-      include_diff: true,
+      wait: false,
     };
     if (chosenModel) args["model"] = chosenModel;
     if (state.promptSel.agent) args["agent"] = state.promptSel.agent;
@@ -433,14 +487,12 @@ async function handleSendPrompt(): Promise<void> {
       state.error = err;
       state.notice = null;
     } else {
-      const payload = res.structuredContent as Record<string, unknown> | undefined;
-      const status = typeof payload?.["status"] === "string" ? payload["status"] : "completed";
       state.promptDraft = "";
-      state.notice =
-        status === "running"
-          ? "OpenCode is still processing in the background. Click Refresh to check progress."
-          : `Prompt finished (${status}).`;
-      await openSessionDetail(state.selectedSessionId);
+      state.notice = "Prompt running in OpenCode (auto-refreshing every 2.5s)…";
+      await openSessionDetail(targetSessionId);
+      if (state.sessionDetail?.status === "running") {
+        startSessionPolling(targetSessionId);
+      }
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
@@ -504,44 +556,51 @@ async function handleImportContext(sessionId: string): Promise<void> {
   if (state.importingContext) return;
   state.importingContext = true;
   state.error = null;
-  state.notice = `Importing clean context from ${sessionId} into Antigravity…`;
+  state.notice = `Generating non-mutating AI handoff summary via OpenCode for ${sessionId}…`;
   render();
   try {
-    const res = await app.callServerTool({
-      name: "opencode_session_status",
-      arguments: { session_id: sessionId, messages_limit: 20, include_diff: true },
-    });
+    const res = await app.callServerTool(
+      {
+        name: "opencode_summarize_session",
+        arguments: { session_id: sessionId },
+      },
+      { timeout: 120_000 },
+    );
     const err = extractError(res);
     if (err || !res.structuredContent) {
-      state.error = err ?? "Failed to read OpenCode session context.";
+      state.error = err ?? "Failed to generate OpenCode session handoff summary.";
       state.notice = null;
       return;
     }
 
-    const full = res.structuredContent as unknown as SessionStatusData;
+    const data = res.structuredContent as {
+      session_id: string;
+      title: string;
+      cwd: string;
+      model?: string;
+      agent?: string;
+      summary: string;
+      generated_by_model: boolean;
+      diff?: CompactDiffSummary;
+    };
+
     const sections: string[] = [
-      `## Imported OpenCode Session Context (${full.session_id})`,
-      `- Title: ${full.title}`,
-      `- Workspace: ${full.cwd}`,
-      `- Status: ${full.status} | Model: ${full.model ?? "(default)"} | Agent: ${full.agent ?? "(default)"}`,
-      `- Instructions: Use this OpenCode context to orchestrate next steps in Antigravity, or continue delegating to OpenCode with explicit session_id="${full.session_id}".`,
+      `## OpenCode Session Handoff (${data.session_id})`,
+      `- Title: ${data.title}`,
+      `- Workspace: ${data.cwd}`,
+      `- Model: ${data.model ?? "(default)"} | Agent: ${data.agent ?? "(default)"}`,
+      `- Generated via: ${data.generated_by_model ? "OpenCode AI summary (non-mutating)" : "Compact transcript fallback"}`,
+      `- Orchestration note: Use this handoff context in Antigravity, or delegate follow-up work back to OpenCode with explicit session_id="${data.session_id}".`,
+      "",
+      data.summary,
     ];
 
-    if (full.recent_messages.length > 0) {
-      sections.push("", `### Conversation Summary (${full.recent_messages.length} recent turns)`);
-      for (const m of full.recent_messages) {
-        const tools =
-          m.tools_used && m.tools_used.length > 0 ? ` [tools: ${m.tools_used.join(", ")}]` : "";
-        sections.push(`[${m.role}${tools}] ${m.text}`);
-      }
-    }
-
-    if (full.diff && full.diff.files_changed > 0) {
+    if (data.diff && data.diff.files_changed > 0) {
       sections.push(
         "",
-        `### Modified Files (${full.diff.files_changed}, +${full.diff.total_additions}/-${full.diff.total_deletions})`,
+        `### Modified Files (${data.diff.files_changed}, +${data.diff.total_additions}/-${data.diff.total_deletions})`,
       );
-      for (const f of full.diff.files) {
+      for (const f of data.diff.files) {
         sections.push(`- [${f.status}] ${f.file} (+${f.additions}/-${f.deletions})`);
         if (f.patch) {
           sections.push("```diff", f.patch, "```");
@@ -552,14 +611,16 @@ async function handleImportContext(sessionId: string): Promise<void> {
     const MAX_IMPORT_CHARS = 16_000;
     let payloadText = sections.join("\n");
     if (payloadText.length > MAX_IMPORT_CHARS) {
-      payloadText = `${payloadText.slice(0, MAX_IMPORT_CHARS - 40).trimEnd()}\n…[context truncated to fit Antigravity budget]`;
+      payloadText = `${payloadText.slice(0, MAX_IMPORT_CHARS - 45).trimEnd()}\n…[handoff truncated to fit Antigravity budget]`;
     }
 
     await app.updateModelContext({
       content: [{ type: "text", text: payloadText }],
     });
 
-    state.notice = `Imported ${full.recent_messages.length} messages${full.diff && full.diff.files_changed > 0 ? ` + ${full.diff.files_changed} changed files` : ""} from ${full.session_id} into your next Antigravity message.`;
+    state.notice = data.generated_by_model
+      ? `AI handoff summary for ${data.session_id} attached to your next Antigravity message (OpenCode session untouched).`
+      : `Compact handoff excerpt for ${data.session_id} attached to your next Antigravity message.`;
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
     state.notice = null;
@@ -624,7 +685,7 @@ async function handleCreateSession(sendInitialPrompt: boolean): Promise<void> {
         arguments: {
           session_id: createdId,
           prompt: initialPrompt,
-          include_diff: true,
+          wait: false,
         },
       });
       const promptErr = extractError(promptRes);
@@ -638,9 +699,12 @@ async function handleCreateSession(sendInitialPrompt: boolean): Promise<void> {
     state.tab = "sessions";
     await refreshSessions();
     state.notice = sendInitialPrompt
-      ? `Created ${createdId} and sent initial prompt.`
+      ? `Created ${createdId} — OpenCode is running your prompt (auto-refreshing every 2.5s)…`
       : `Created session ${createdId}.`;
     await openSessionDetail(createdId);
+    if (sendInitialPrompt) {
+      startSessionPolling(createdId);
+    }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
     state.notice = null;
@@ -952,6 +1016,7 @@ function renderSessionDetail(container: HTMLElement): void {
   const nav = el("div", "row");
   const backBtn = el("button", "btn", "← Sessions");
   backBtn.addEventListener("click", () => {
+    stopSessionPolling();
     state.selectedSessionId = null;
     state.sessionDetail = null;
     state.notice = null;
@@ -998,11 +1063,11 @@ function renderSessionDetail(container: HTMLElement): void {
     const importBtn = el(
       "button",
       "btn btn-sm btn-success",
-      state.importingContext ? "Importing…" : "Import Context",
+      state.importingContext ? "Summarizing…" : "AI Summary → Chat",
     );
     importBtn.disabled = state.importingContext;
     importBtn.title =
-      "Imports a compact structured handoff of this OpenCode session (up to 20 clean turns + modified file diffs) into your next Antigravity message so Antigravity can orchestrate or take over.";
+      "Uses OpenCode's own model (non-mutating, without /compact) to distill this session into a concise engineering handoff brief and attach it to your next Antigravity message.";
     importBtn.addEventListener("click", () => void handleImportContext(detail.session_id));
 
     actions.append(attachBtn, importBtn);
@@ -1509,6 +1574,7 @@ function render(): void {
   for (const t of tabDefs) {
     const btn = el("button", `tab-btn${state.tab === t.id ? " active" : ""}`, t.label);
     btn.addEventListener("click", () => {
+      stopSessionPolling();
       state.tab = t.id;
       state.error = null;
       if (t.id === "sessions") {
