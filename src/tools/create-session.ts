@@ -9,9 +9,11 @@ const inputSchema = z.object({
     .describe("Absolute workspace directory path where OpenCode should operate."),
   title: z
     .string()
-    .min(1)
     .max(200)
-    .describe("Short descriptive title for the persistent OpenCode session."),
+    .optional()
+    .describe(
+      "Optional short descriptive title. Omit to let OpenCode auto-generate the title from the first prompt.",
+    ),
   model: z
     .string()
     .optional()
@@ -57,7 +59,9 @@ export function registerCreateSessionTool(server: McpServer, deps: ToolDeps): vo
       try {
         const result = await deps.backend.createSession({
           cwd: args.cwd,
-          title: args.title,
+          ...(args.title !== undefined && args.title.trim().length > 0
+            ? { title: args.title.trim() }
+            : {}),
           ...(args.model !== undefined ? { model: args.model } : {}),
           ...(args.agent !== undefined ? { agent: args.agent } : {}),
           ...(args.permission_mode !== undefined

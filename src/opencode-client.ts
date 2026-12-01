@@ -85,7 +85,7 @@ export interface ListSessionsResult {
 
 export interface CreateSessionParams {
   readonly cwd: string;
-  readonly title: string;
+  readonly title?: string;
   readonly model?: string;
   readonly agent?: string;
   readonly permission_mode?: "safe" | "readonly";
@@ -400,10 +400,8 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
   async createSession(params: CreateSessionParams): Promise<CreateSessionResult> {
     const cwd = await resolveAndValidateCwd(params.cwd);
-    const title = params.title.trim();
-    if (title.length === 0) {
-      throw new Error("title must be a non-empty string.");
-    }
+    const title = params.title?.trim();
+    const explicitTitle = title && title.length > 0 ? title : undefined;
 
     const defaults = await this.getBridgeDefaults();
     const defaultPermMode = this.preferences?.resolveDefaultPermissionMode(
@@ -435,7 +433,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
     return this.withClient(async (client) => {
       const created = await client.session.create({
-        title,
+        ...(explicitTitle !== undefined ? { title: explicitTitle } : {}),
         location: { directory: cwd },
         permissions,
         ...(parsedModel !== undefined ? { model: parsedModel } : {}),
@@ -452,7 +450,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
       const modelStr = formatModelRef(created.model);
       return {
         session_id: created.id,
-        title: created.title ?? title,
+        title: created.title ?? explicitTitle ?? "(auto-titled)",
         cwd: created.location.directory,
         ...(modelStr !== undefined ? { model: modelStr } : {}),
         ...(created.agent !== undefined ? { agent: created.agent } : {}),

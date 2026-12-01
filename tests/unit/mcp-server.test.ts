@@ -46,7 +46,7 @@ function createStubBackend(): BridgeBackend {
     createSession: (params) =>
       Promise.resolve({
         session_id: "ses_created999",
-        title: params.title,
+        title: params.title ?? "(auto-titled)",
         cwd: params.cwd,
         model: params.model ?? "opencode-go/deepseek-v4.1-flash",
         agent: params.agent ?? "build",
@@ -227,10 +227,11 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
 
     const createRes = await rpcCall(clientTransport, 3, "tools/call", {
       name: "opencode_create_session",
-      arguments: { cwd: "/workspace/demo", title: "My task" },
+      arguments: { cwd: "/workspace/demo" },
     });
     const createdStructured = createRes.result?.["structuredContent"] as Record<string, unknown>;
     expect(createdStructured["session_id"]).toBe("ses_created999");
+    expect(createdStructured["title"]).toBe("(auto-titled)");
 
     const promptRes = await rpcCall(clientTransport, 4, "tools/call", {
       name: "opencode_prompt",

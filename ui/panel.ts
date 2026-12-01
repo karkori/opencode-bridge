@@ -135,6 +135,8 @@ interface UiState {
   newPrompt: string;
   newSel: ModelSelection;
   newPermissionMode: "safe" | "readonly";
+  newSelFromCard: boolean;
+  importingContext: boolean;
   canMessageHost: boolean;
   canUpdateContext: boolean;
 }
@@ -175,6 +177,8 @@ const state: UiState = {
   newPrompt: "",
   newSel: emptySelection(),
   newPermissionMode: "safe",
+  newSelFromCard: false,
+  importingContext: false,
   canMessageHost: false,
   canUpdateContext: false,
 };
@@ -276,18 +280,16 @@ function applySessionsPayload(payload: SessionsData): void {
   }
 }
 
-function syncDraftsFromDefaults(): void {
+function syncDraftsFromDefaults(forceNewSessionSync = false): void {
   const d = state.bridgeDefaults;
   const parsed = selectionFromSpec(d.default_model, d.default_agent);
   state.defaultsDraft = {
     ...parsed,
     permissionMode: d.default_permission_mode ?? "safe",
   };
-  if (!state.newSel.model && parsed.model) {
+  if (forceNewSessionSync || !state.newSelFromCard) {
     state.newSel = { ...parsed };
-  }
-  if (d.default_permission_mode) {
-    state.newPermissionMode = d.default_permission_mode;
+    state.newPermissionMode = d.default_permission_mode ?? "safe";
   }
 }
 
@@ -368,9 +370,10 @@ async function saveBridgeDefaults(patch: {
       state.error = err;
     } else if (res.structuredContent) {
       state.bridgeDefaults = res.structuredContent;
-      syncDraftsFromDefaults();
+      state.newSelFromCard = false;
+      syncDraftsFromDefaults(true);
       state.notice = state.bridgeDefaults.default_model
-        ? `Pinned default for new Antigravity sessions: ${state.bridgeDefaults.default_model}`
+        ? `Saved default for Antigravity & New Session: ${state.bridgeDefaults.default_model}`
         : "Cleared pinned default model (using OpenCode native default).";
     }
   } catch (error) {
@@ -497,20 +500,82 @@ async function handleAbortSession(sessionId: string): Promise<void> {
   render();
 }
 
+async function handleImportContext(sessionId: string): Promise<void> {
+  if (state.importingContext) return;
+  state.importingContext = true;
+  state.error = null;
+  state.notice = `Importing clean context from ${sessionId} into Antigravity…`;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_session_status",
+      arguments: { session_id: sessionId, messages_limit: 20, include_diff: true },
+    });
+    const err = extractError(res);
+    if (err || !res.structuredContent) {
+      state.error = err ?? "Failed to read OpenCode session context.";
+      state.notice = null;
+      return;
+    }
+
+    const full = res.structuredContent as unknown as SessionStatusData;
+    const sections: string[] = [
+      `## Imported OpenCode Session Context (${full.session_id})`,
+      `- Title: ${full.title}`,
+      `- Workspace: ${full.cwd}`,
+      `- Status: ${full.status} | Model: ${full.model ?? "(default)"} | Agent: ${full.agent ?? "(default)"}`,
+      `- Instructions: Use this OpenCode context to orchestrate next steps in Antigravity, or continue delegating to OpenCode with explicit session_id="${full.session_id}".`,
+    ];
+
+    if (full.recent_messages.length > 0) {
+      sections.push("", `### Conversation Summary (${full.recent_messages.length} recent turns)`);
+      for (const m of full.recent_messages) {
+        const tools =
+          m.tools_used && m.tools_used.length > 0 ? ` [tools: ${m.tools_used.join(", ")}]` : "";
+        sections.push(`[${m.role}${tools}] ${m.text}`);
+      }
+    }
+
+    if (full.diff && full.diff.files_changed > 0) {
+      sections.push(
+        "",
+        `### Modified Files (${full.diff.files_changed}, +${full.diff.total_additions}/-${full.diff.total_deletions})`,
+      );
+      for (const f of full.diff.files) {
+        sections.push(`- [${f.status}] ${f.file} (+${f.additions}/-${f.deletions})`);
+        if (f.patch) {
+          sections.push("```diff", f.patch, "```");
+        }
+      }
+    }
+
+    const MAX_IMPORT_CHARS = 16_000;
+    let payloadText = sections.join("\n");
+    if (payloadText.length > MAX_IMPORT_CHARS) {
+      payloadText = `${payloadText.slice(0, MAX_IMPORT_CHARS - 40).trimEnd()}\n…[context truncated to fit Antigravity budget]`;
+    }
+
+    await app.updateModelContext({
+      content: [{ type: "text", text: payloadText }],
+    });
+
+    state.notice = `Imported ${full.recent_messages.length} messages${full.diff && full.diff.files_changed > 0 ? ` + ${full.diff.files_changed} changed files` : ""} from ${full.session_id} into your next Antigravity message.`;
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+    state.notice = null;
+  } finally {
+    state.importingContext = false;
+    render();
+  }
+}
+
 async function handleCreateSession(sendInitialPrompt: boolean): Promise<void> {
   const cwd = state.newCwd.trim();
   const initialPrompt = state.newPrompt.trim();
-  let title = state.newTitle.trim();
-  if (!title && initialPrompt) {
-    title = initialPrompt.slice(0, 55).replace(/\s+/g, " ");
-  }
+  const explicitTitle = state.newTitle.trim();
+
   if (!cwd) {
     state.error = "Select or enter a workspace directory (cwd).";
-    render();
-    return;
-  }
-  if (!title) {
-    state.error = "Enter a session title (or write an initial prompt to auto-title it).";
     render();
     return;
   }
@@ -529,9 +594,9 @@ async function handleCreateSession(sendInitialPrompt: boolean): Promise<void> {
     const chosenModel = composeModelString(state.newSel);
     const createArgs: Record<string, unknown> = {
       cwd,
-      title,
       permission_mode: state.newPermissionMode,
     };
+    if (explicitTitle) createArgs["title"] = explicitTitle;
     if (chosenModel) createArgs["model"] = chosenModel;
     if (state.newSel.agent) createArgs["agent"] = state.newSel.agent;
 
@@ -745,74 +810,8 @@ function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElement {
   return card;
 }
 
-function renderSessionsList(container: HTMLElement): void {
-  const workspaces = getKnownWorkspaces();
-
-  // Filter row 1: search + workspace select
-  const toolbar = el("div", "toolbar");
-  const searchInput = el("input", "input input-grow");
-  searchInput.type = "search";
-  searchInput.placeholder = "Filter by title, model, session ID…";
-  searchInput.value = state.searchQuery;
-  searchInput.addEventListener("input", () => {
-    state.searchQuery = searchInput.value;
-    render();
-  });
-  searchInput.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") void refreshSessions();
-  });
-
-  const wsSelect = el("select", "select");
-  const allWsOpt = el("option", undefined, `All workspaces (${state.sessions.length})`);
-  allWsOpt.value = "";
-  wsSelect.append(allWsOpt);
-  for (const ws of workspaces) {
-    if (ws.count === 0) continue;
-    const opt = el("option", undefined, `${ws.label} (${ws.count})`);
-    opt.value = ws.cwd;
-    wsSelect.append(opt);
-  }
-  wsSelect.value = state.workspaceFilter;
-  wsSelect.addEventListener("change", () => {
-    state.workspaceFilter = wsSelect.value;
-    render();
-  });
-
-  toolbar.append(searchInput, wsSelect);
-  container.append(toolbar);
-
-  // Filter row 2: status chips + group toggle
-  const filterBar = el("div", "row");
-  const statusChips = el("div", "chip-row");
-  const statuses: Array<{ id: StatusFilter; label: string }> = [
-    { id: "all", label: "All" },
-    { id: "running", label: "Running" },
-    { id: "idle", label: "Idle" },
-    { id: "failed", label: "Failed" },
-  ];
-  for (const st of statuses) {
-    const chip = el("button", `chip${state.statusFilter === st.id ? " active" : ""}`, st.label);
-    chip.addEventListener("click", () => {
-      state.statusFilter = st.id;
-      render();
-    });
-    statusChips.append(chip);
-  }
-
-  const groupToggle = el("label", "toggle-label");
-  const checkbox = document.createElement("input");
-  checkbox.type = "checkbox";
-  checkbox.checked = state.groupByWorkspace;
-  checkbox.addEventListener("change", () => {
-    state.groupByWorkspace = checkbox.checked;
-    render();
-  });
-  groupToggle.append(checkbox, document.createTextNode("Group by workspace"));
-
-  filterBar.append(statusChips, groupToggle);
-  container.append(filterBar);
-
-  // Client-side filtering
+function renderSessionCardsInto(resultsContainer: HTMLElement): void {
+  resultsContainer.replaceChildren();
   const q = state.searchQuery.trim().toLowerCase();
   const filtered = state.sessions.filter((s) => {
     if (state.workspaceFilter && s.cwd !== state.workspaceFilter) return false;
@@ -829,7 +828,7 @@ function renderSessionsList(container: HTMLElement): void {
   });
 
   if (filtered.length === 0 && !state.loading) {
-    container.append(el("div", "empty-state", "No matching OpenCode sessions."));
+    resultsContainer.append(el("div", "empty-state", "No matching OpenCode sessions."));
     return;
   }
 
@@ -860,13 +859,87 @@ function renderSessionsList(container: HTMLElement): void {
       }
 
       details.append(summary, cardsWrap);
-      container.append(details);
+      resultsContainer.append(details);
     }
   } else {
     for (const s of filtered) {
-      container.append(renderSessionCard(s, true));
+      resultsContainer.append(renderSessionCard(s, true));
     }
   }
+}
+
+function renderSessionsList(container: HTMLElement): void {
+  const workspaces = getKnownWorkspaces();
+  const resultsContainer = el("div", "workspace-cards");
+
+  // Filter row 1: search + workspace select
+  const toolbar = el("div", "toolbar");
+  const searchInput = el("input", "input input-grow");
+  searchInput.type = "search";
+  searchInput.placeholder = "Filter by title, model, session ID…";
+  searchInput.value = state.searchQuery;
+  searchInput.addEventListener("input", () => {
+    state.searchQuery = searchInput.value;
+    // Update only the list container so the search input never loses focus
+    renderSessionCardsInto(resultsContainer);
+  });
+  searchInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") void refreshSessions();
+  });
+
+  const wsSelect = el("select", "select");
+  const allWsOpt = el("option", undefined, `All workspaces (${state.sessions.length})`);
+  allWsOpt.value = "";
+  wsSelect.append(allWsOpt);
+  for (const ws of workspaces) {
+    if (ws.count === 0) continue;
+    const opt = el("option", undefined, `${ws.label} (${ws.count})`);
+    opt.value = ws.cwd;
+    wsSelect.append(opt);
+  }
+  wsSelect.value = state.workspaceFilter;
+  wsSelect.addEventListener("change", () => {
+    state.workspaceFilter = wsSelect.value;
+    renderSessionCardsInto(resultsContainer);
+  });
+
+  toolbar.append(searchInput, wsSelect);
+  container.append(toolbar);
+
+  // Filter row 2: status chips + group toggle
+  const filterBar = el("div", "row");
+  const statusChips = el("div", "chip-row");
+  const statuses: Array<{ id: StatusFilter; label: string }> = [
+    { id: "all", label: "All" },
+    { id: "running", label: "Running" },
+    { id: "idle", label: "Idle" },
+    { id: "failed", label: "Failed" },
+  ];
+  for (const st of statuses) {
+    const chip = el("button", `chip${state.statusFilter === st.id ? " active" : ""}`, st.label);
+    chip.addEventListener("click", () => {
+      state.statusFilter = st.id;
+      for (const sibling of statusChips.children) {
+        sibling.classList.toggle("active", sibling === chip);
+      }
+      renderSessionCardsInto(resultsContainer);
+    });
+    statusChips.append(chip);
+  }
+
+  const groupToggle = el("label", "toggle-label");
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.checked = state.groupByWorkspace;
+  checkbox.addEventListener("change", () => {
+    state.groupByWorkspace = checkbox.checked;
+    renderSessionCardsInto(resultsContainer);
+  });
+  groupToggle.append(checkbox, document.createTextNode("Group by workspace"));
+
+  filterBar.append(statusChips, groupToggle);
+  container.append(filterBar, resultsContainer);
+  renderSessionCardsInto(resultsContainer);
 }
 
 function renderSessionDetail(container: HTMLElement): void {
@@ -897,9 +970,9 @@ function renderSessionDetail(container: HTMLElement): void {
   }
 
   if (state.canUpdateContext) {
-    const attachBtn = el("button", "btn btn-sm", "Attach to Chat");
+    const attachBtn = el("button", "btn btn-sm", "Attach ID");
     attachBtn.title =
-      "Attaches this OpenCode session_id to your next message in Antigravity so your next prompt continues this exact OpenCode session.";
+      "Lightweight: attaches only this OpenCode session_id to your next Antigravity message so Antigravity keeps delegating to this session.";
     attachBtn.addEventListener("click", () => {
       void app
         .updateModelContext({
@@ -917,11 +990,22 @@ function renderSessionDetail(container: HTMLElement): void {
           ],
         })
         .then(() => {
-          state.notice = `Attached ${detail.session_id} to your next Antigravity message.`;
+          state.notice = `Attached session_id ${detail.session_id} to your next Antigravity message.`;
           render();
         });
     });
-    actions.append(attachBtn);
+
+    const importBtn = el(
+      "button",
+      "btn btn-sm btn-success",
+      state.importingContext ? "Importing…" : "Import Context",
+    );
+    importBtn.disabled = state.importingContext;
+    importBtn.title =
+      "Imports a compact structured handoff of this OpenCode session (up to 20 clean turns + modified file diffs) into your next Antigravity message so Antigravity can orchestrate or take over.";
+    importBtn.addEventListener("click", () => void handleImportContext(detail.session_id));
+
+    actions.append(attachBtn, importBtn);
   }
 
   if (state.canMessageHost) {
@@ -1039,122 +1123,19 @@ function renderSessionDetail(container: HTMLElement): void {
   container.append(msgsCard);
 }
 
-function renderModelsView(container: HTMLElement): void {
-  const data = state.modelsData;
-  if (!data) {
-    container.append(el("div", "empty-state", state.loading ? "Loading models…" : "No model data."));
-    return;
-  }
-
-  // 1. Pinned Bridge Defaults Configuration Card
-  const defCard = el("div", "card card-highlight");
-  const defHeader = el("div", "row");
-  defHeader.append(el("span", "title-text", "★ Default for New Antigravity Sessions"));
-  defHeader.append(
-    el(
-      "span",
-      "pill pill-idle",
-      state.bridgeDefaults.default_model ?? `Native (${data.default_model ?? "auto"})`,
-    ),
-  );
-  defCard.append(
-    defHeader,
-    el(
-      "div",
-      "muted",
-      "Pin the default model, effort level, agent, and permission profile Antigravity uses automatically whenever it creates a new OpenCode session.",
-    ),
-  );
-
-  defCard.append(
-    buildModelSelectorGrid(
-      state.defaultsDraft,
-      (next) => {
-        state.defaultsDraft = { ...state.defaultsDraft, ...next };
-        render();
-      },
-      { allowInherit: true, inheritLabel: `(OpenCode native: ${data.default_model ?? "auto"})` },
-    ),
-  );
-
-  const permRow = el("div", "row");
-  const permSelect = el("select", "select");
-  for (const mode of ["safe", "readonly"] as const) {
-    const opt = el(
-      "option",
-      undefined,
-      mode === "safe" ? "Permission: safe (workspace edits allowed)" : "Permission: readonly (reviews only)",
-    );
-    opt.value = mode;
-    permSelect.append(opt);
-  }
-  permSelect.value = state.defaultsDraft.permissionMode;
-  permSelect.addEventListener("change", () => {
-    state.defaultsDraft.permissionMode = permSelect.value === "readonly" ? "readonly" : "safe";
-  });
-
-  const btnGroup = el("div", "topbar-actions");
-  const clearBtn = el("button", "btn btn-sm", "Reset Native");
-  clearBtn.disabled = state.savingDefaults;
-  clearBtn.addEventListener("click", () => {
-    void saveBridgeDefaults({
-      default_model: null,
-      default_agent: null,
-      default_permission_mode: null,
-    });
-  });
-
-  const saveBtn = el("button", "btn btn-sm btn-primary", state.savingDefaults ? "Saving…" : "Save Default");
-  saveBtn.disabled = state.savingDefaults;
-  saveBtn.addEventListener("click", () => {
-    const modelSpec = composeModelString(state.defaultsDraft);
-    void saveBridgeDefaults({
-      default_model: modelSpec || null,
-      default_agent: state.defaultsDraft.agent || null,
-      default_permission_mode: state.defaultsDraft.permissionMode,
-    });
-  });
-
-  btnGroup.append(clearBtn, saveBtn);
-  permRow.append(permSelect, btnGroup);
-  defCard.append(permRow);
-  container.append(defCard);
-
-  // 2. Filterable Catalog with 1-Click Effort & Pin / Start Session
-  const toolbar = el("div", "toolbar");
-  const search = el("input", "input input-grow");
-  search.type = "search";
-  search.placeholder = "Search models…";
-  search.value = state.modelSearch;
-  search.addEventListener("input", () => {
-    state.modelSearch = search.value;
-    render();
-  });
-
-  const providerSelect = el("select", "select");
-  const allOpt = el("option", undefined, `All providers (${data.providers.length})`);
-  allOpt.value = "";
-  providerSelect.append(allOpt);
-  for (const p of data.providers) {
-    const opt = el("option", undefined, `${p.id} (${p.activation})`);
-    opt.value = p.id;
-    providerSelect.append(opt);
-  }
-  providerSelect.value = state.providerFilter;
-  providerSelect.addEventListener("change", () => {
-    state.providerFilter = providerSelect.value;
-    render();
-  });
-
-  toolbar.append(search, providerSelect);
-  container.append(toolbar);
-
+function renderModelCardsInto(listContainer: HTMLElement, data: ModelsData): void {
+  listContainer.replaceChildren();
   const q = state.modelSearch.trim().toLowerCase();
   const filtered = data.models.filter((m) => {
     if (state.providerFilter && m.provider !== state.providerFilter) return false;
     if (q && !m.model.toLowerCase().includes(q) && !m.name.toLowerCase().includes(q)) return false;
     return true;
   });
+
+  if (filtered.length === 0) {
+    listContainer.append(el("div", "empty-state", "No models match your filter."));
+    return;
+  }
 
   const pinnedParsed = parseModelString(state.bridgeDefaults.default_model);
 
@@ -1187,14 +1168,13 @@ function renderModelsView(container: HTMLElement): void {
     );
     card.append(header, line);
 
-    // Clickable effort / variant chips right on the card
     if (m.variants.length > 0) {
       const chipRow = el("div", "chip-row");
       chipRow.append(el("span", "muted", "Effort:"));
       const defChip = el("button", `chip${chosenVariant === "" ? " active" : ""}`, "default");
       defChip.addEventListener("click", () => {
         state.cardVariantSelection[m.model] = "";
-        render();
+        renderModelCardsInto(listContainer, data);
       });
       chipRow.append(defChip);
 
@@ -1202,7 +1182,7 @@ function renderModelsView(container: HTMLElement): void {
         const chip = el("button", `chip${chosenVariant === v ? " active" : ""}`, v);
         chip.addEventListener("click", () => {
           state.cardVariantSelection[m.model] = v;
-          render();
+          renderModelCardsInto(listContainer, data);
         });
         chipRow.append(chip);
       }
@@ -1228,14 +1208,126 @@ function renderModelsView(container: HTMLElement): void {
         variant: chosenVariant,
         agent: state.bridgeDefaults.default_agent ?? "",
       };
+      state.newSelFromCard = true;
       state.tab = "new";
       render();
     });
 
     actions.append(pinBtn, startBtn);
     card.append(actions);
-    container.append(card);
+    listContainer.append(card);
   }
+}
+
+function renderModelsView(container: HTMLElement): void {
+  const data = state.modelsData;
+  if (!data) {
+    container.append(el("div", "empty-state", state.loading ? "Loading models…" : "No model data."));
+    return;
+  }
+
+  // 1. Pinned Bridge Defaults Configuration Card (auto-saves on change & syncs to New Session)
+  const defCard = el("div", "card card-highlight");
+  const defHeader = el("div", "row");
+  defHeader.append(el("span", "title-text", "★ Default for New Antigravity Sessions"));
+  defHeader.append(
+    el(
+      "span",
+      "pill pill-idle",
+      state.savingDefaults
+        ? "Saving…"
+        : (state.bridgeDefaults.default_model ?? `Native (${data.default_model ?? "auto"})`),
+    ),
+  );
+  defCard.append(
+    defHeader,
+    el(
+      "div",
+      "muted",
+      "Changes auto-save immediately and pre-fill New Session & new Antigravity delegations.",
+    ),
+  );
+
+  defCard.append(
+    buildModelSelectorGrid(
+      state.defaultsDraft,
+      (next) => {
+        state.defaultsDraft = { ...state.defaultsDraft, ...next };
+        const modelSpec = composeModelString(state.defaultsDraft);
+        void saveBridgeDefaults({
+          default_model: modelSpec || null,
+          default_agent: state.defaultsDraft.agent || null,
+          default_permission_mode: state.defaultsDraft.permissionMode,
+        });
+      },
+      { allowInherit: true, inheritLabel: `(OpenCode native: ${data.default_model ?? "auto"})` },
+    ),
+  );
+
+  const permRow = el("div", "row");
+  const permSelect = el("select", "select");
+  for (const mode of ["safe", "readonly"] as const) {
+    const opt = el(
+      "option",
+      undefined,
+      mode === "safe"
+        ? "Permission: safe (workspace edits allowed)"
+        : "Permission: readonly (reviews only)",
+    );
+    opt.value = mode;
+    permSelect.append(opt);
+  }
+  permSelect.value = state.defaultsDraft.permissionMode;
+  permSelect.addEventListener("change", () => {
+    const nextPerm = permSelect.value === "readonly" ? "readonly" : "safe";
+    state.defaultsDraft.permissionMode = nextPerm;
+    void saveBridgeDefaults({ default_permission_mode: nextPerm });
+  });
+
+  const clearBtn = el("button", "btn btn-sm", "Reset Native");
+  clearBtn.disabled = state.savingDefaults;
+  clearBtn.addEventListener("click", () => {
+    void saveBridgeDefaults({
+      default_model: null,
+      default_agent: null,
+      default_permission_mode: null,
+    });
+  });
+
+  permRow.append(permSelect, clearBtn);
+  defCard.append(permRow);
+  container.append(defCard);
+
+  // 2. Filterable Catalog (focus-safe search container)
+  const modelListContainer = el("div", "workspace-cards");
+  const toolbar = el("div", "toolbar");
+  const search = el("input", "input input-grow");
+  search.type = "search";
+  search.placeholder = "Search models…";
+  search.value = state.modelSearch;
+  search.addEventListener("input", () => {
+    state.modelSearch = search.value;
+    renderModelCardsInto(modelListContainer, data);
+  });
+
+  const providerSelect = el("select", "select");
+  const allOpt = el("option", undefined, `All providers (${data.providers.length})`);
+  allOpt.value = "";
+  providerSelect.append(allOpt);
+  for (const p of data.providers) {
+    const opt = el("option", undefined, `${p.id} (${p.activation})`);
+    opt.value = p.id;
+    providerSelect.append(opt);
+  }
+  providerSelect.value = state.providerFilter;
+  providerSelect.addEventListener("change", () => {
+    state.providerFilter = providerSelect.value;
+    renderModelCardsInto(modelListContainer, data);
+  });
+
+  toolbar.append(search, providerSelect);
+  container.append(toolbar, modelListContainer);
+  renderModelCardsInto(modelListContainer, data);
 }
 
 function renderNewSessionView(container: HTMLElement): void {
@@ -1328,10 +1420,10 @@ function renderNewSessionView(container: HTMLElement): void {
   permLabel.append(seg);
   card.append(permLabel);
 
-  // Title (optional when initial prompt provided)
-  const titleLabel = el("label", "field-label", "Session title (optional if writing a prompt below)");
+  // Title (optional — OpenCode auto-generates it from the first prompt)
+  const titleLabel = el("label", "field-label", "Session title (optional — OpenCode auto-generates it)");
   const titleInput = el("input", "input");
-  titleInput.placeholder = "e.g. Review auth token refresh";
+  titleInput.placeholder = "Leave empty for automatic title…";
   titleInput.value = state.newTitle;
   titleInput.addEventListener("input", () => {
     state.newTitle = titleInput.value;
@@ -1421,6 +1513,9 @@ function render(): void {
       state.error = null;
       if (t.id === "sessions") {
         state.selectedSessionId = null;
+      } else if (t.id === "new") {
+        if (!state.modelsData) void loadModels();
+        else if (!state.newSelFromCard) syncDraftsFromDefaults(true);
       } else if (!state.modelsData) {
         void loadModels();
       }
