@@ -1,0 +1,14 @@
+plugin/skills/opencode/SKILL.md
+  h_cf5ef453a1a9ed 12,16-19,21,23,28,31,34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "9e63a36ef978ae56ea85c06a609f187728cd0f5c",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
