@@ -1,0 +1,142 @@
+import type { McpServer } from "@modelcontextprotocol/server";
+import { z } from "zod";
+import { renderDiffMarkdown } from "../formatters.js";
+import {
+  type ToolDeps,
+  compactDiffSummarySchema,
+  toToolError,
+  toToolSuccess,
+} from "./helpers.js";
+
+const inputSchema = z.object({
+  session_id: z
+    .string()
+    .regex(/^ses_[A-Za-z0-9_-]{4,128}$/, "Must be an explicit OpenCode session ID (ses_...)")
+    .describe("Explicit OpenCode session ID (ses_...) to inspect."),
+  messages_limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(20)
+    .optional()
+    .describe("Number of most recent clean messages to include (default: 4, max: 20)."),
+  include_diff: z
+    .boolean()
+    .optional()
+    .describe("Include compact diff of modified files (default: true)."),
+});
+
+const outputSchema = z.object({
+  session_id: z.string(),
+  title: z.string(),
+  cwd: z.string(),
+  status: z.enum(["running", "idle", "failed", "interrupted"]),
+  model: z.string().optional(),
+  agent: z.string().optional(),
+  updated_at: z.string(),
+  pending_permissions: z.array(
+    z.object({
+      id: z.string(),
+      action: z.string(),
+      resources: z.array(z.string()),
+    }),
+  ),
+  recent_messages: z.array(
+    z.object({
+      id: z.string(),
+      role: z.enum(["user", "assistant", "shell", "compaction"]),
+      text: z.string(),
+      truncated: z.boolean(),
+      model: z.string().optional(),
+      agent: z.string().optional(),
+      finish: z.string().optional(),
+      error: z.string().optional(),
+      tools_used: z.array(z.string()).optional(),
+      created_at: z.string(),
+    }),
+  ),
+  diff: compactDiffSummarySchema.optional(),
+});
+
+export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): void {
+  server.registerTool(
+    "opencode_session_status",
+    {
+      title: "Get OpenCode Session Status",
+      description:
+        "Inspect the status, latest clean messages, pending permissions, and compact file diff for an explicit OpenCode session (ses_...).",
+      inputSchema,
+      outputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        const result = await deps.backend.getSessionStatus({
+          session_id: args.session_id,
+          ...(args.messages_limit !== undefined ? { messages_limit: args.messages_limit } : {}),
+          ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
+        });
+
+        const lines: string[] = [
+          `Session: ${result.session_id} ("${result.title}")`,
+          `Status: ${result.status} | Model: ${result.model ?? "(default)"} | Agent: ${result.agent ?? "(default)"}`,
+          `Workspace: ${result.cwd} | Updated: ${result.updated_at}`,
+        ];
+
+        if (result.pending_permissions.length > 0) {
+          lines.push(
+            `Pending permissions (${result.pending_permissions.length}): ${result.pending_permissions.map((p) => `${p.action}(${p.resources.join(",")})`).join("; ")}`,
+          );
+        }
+
+        if (result.recent_messages.length > 0) {
+          lines.push("", `Recent messages (${result.recent_messages.length}):`);
+          for (const m of result.recent_messages) {
+            const tools =
+              m.tools_used && m.tools_used.length > 0
+                ? ` [tools: ${m.tools_used.join(", ")}]`
+                : "";
+            lines.push(`[${m.role}${tools}] ${m.text}`);
+          }
+        }
+
+        if (result.diff) {
+          lines.push("", renderDiffMarkdown(result.diff));
+        }
+
+        return toToolSuccess(lines.join("\n"), {
+          session_id: result.session_id,
+          title: result.title,
+          cwd: result.cwd,
+          status: result.status,
+          ...(result.model !== undefined ? { model: result.model } : {}),
+          ...(result.agent !== undefined ? { agent: result.agent } : {}),
+          updated_at: result.updated_at,
+          pending_permissions: result.pending_permissions.map((p) => ({
+            ...p,
+            resources: [...p.resources],
+          })),
+          recent_messages: result.recent_messages.map((m) => ({
+            ...m,
+            ...(m.tools_used !== undefined ? { tools_used: [...m.tools_used] } : {}),
+          })),
+          ...(result.diff !== undefined
+            ? {
+                diff: {
+                  ...result.diff,
+                  files: [...result.diff.files],
+                },
+              }
+            : {}),
+        });
+      } catch (error) {
+        return toToolError("opencode_session_status", error, deps);
+      }
+    },
+  );
+}

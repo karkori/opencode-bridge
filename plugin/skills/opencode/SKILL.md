@@ -1,0 +1,44 @@
+---
+name: opencode
+description: >-
+  Delegate tasks, second opinions, and multi-turn coding sessions to local OpenCode 2.x models
+  and providers via the opencode-bridge MCP server. Use when the user invokes /opencode or asks
+  to run a prompt, review, or task through OpenCode, list OpenCode models, or manage OpenCode
+  sessions.
+---
+
+# OpenCode Bridge (`/opencode`)
+
+Use the `opencode-bridge` MCP tools to delegate work to the user's local OpenCode 2.x daemon while preserving explicit multi-turn session context.
+
+## Core Rules
+
+1. **Always pass the active workspace `cwd`:**
+   Pass the absolute path of the current workspace when calling `opencode_list_models`, `opencode_list_sessions`, or `opencode_create_session` so OpenCode loads the right repository and `AGENTS.md`.
+2. **Never guess exact model IDs:**
+   If the user did not specify an exact `provider/model` (or `provider/model#variant`), call `opencode_list_models` first and pick a valid allowed model (or let OpenCode use its default).
+3. **Strict multi-turn continuity (`session_id`):**
+   * Start a new task with `opencode_create_session` (giving a concise descriptive `title`) and save the returned `session_id` (`ses_...`).
+   * For all follow-up turns on the same task, **reuse that exact `session_id`** in `opencode_prompt`. Never create a brand-new session for every follow-up turn unless the user asks for a fresh session.
+   * To resume an existing conversation, call `opencode_list_sessions` with `cwd` first to confirm the exact `session_id`.
+   * To test an alternative approach without polluting the current session, call `opencode_fork_session` and continue on the forked `session_id`.
+4. **Choose the right permission profile:**
+   * For code reviews, analysis, questions, or second opinions that should not modify files, pass `permission_mode: "readonly"` to `opencode_create_session`.
+   * For implementation tasks, omit `permission_mode` (uses the server's default `safe` headless policy).
+5. **Handle long-running tasks gracefully:**
+   * If `opencode_prompt` returns `status: "running"`, OpenCode is still working in the background (it was NOT aborted).
+   * Call `opencode_session_status` with the same `session_id` to check progress, recent messages, and file diffs, or call `opencode_abort` if the user wants to stop it.
+6. **Report clearly to the user:**
+   After every delegation turn, summarize:
+   * `session_id` (`ses_...`)
+   * Model and agent used
+   * Key result/answer from OpenCode
+   * Modified files summary (if any) and any denied headless permissions (if any)
+
+## Typical Workflow
+
+1. Optional discovery: `opencode_list_models({ cwd })` or `opencode_list_sessions({ cwd })`.
+2. Create or pick session: `opencode_create_session({ cwd, title, model?, agent?, permission_mode? })` -> `ses_...`.
+3. Send turn 1: `opencode_prompt({ session_id, prompt })`.
+4. Follow-up turn N: `opencode_prompt({ session_id, prompt })` (same `session_id`; pass `model` or `agent` only if switching).
+5. Inspect or branch: `opencode_session_status({ session_id })` / `opencode_fork_session({ session_id })` / `opencode_abort({ session_id })`.

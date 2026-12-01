@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Build & plugin bundle artifacts
+dist/
+coverage/
+
+# Local environment overrides
+.env
+.env.*
+!.env.example
+
+# Local OpenCode runtime/plugin artifacts
+.opencode/
+
+# Local workspace-installed Antigravity plugin bundle (built from dist/plugin)
+.agents/plugins/
+
+# Logs & OS noise
+*.log
+.DS_Store
+Thumbs.db

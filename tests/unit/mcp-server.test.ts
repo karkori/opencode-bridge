@@ -1,0 +1,276 @@
+import { spawn } from "node:child_process";
+import { resolve } from "node:path";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
+import { describe, expect, it } from "vitest";
+import { createLogger } from "../../src/logger.js";
+import type { BridgeBackend } from "../../src/opencode-client.js";
+import { createBridgeServer } from "../../src/server.js";
+
+function createStubBackend(): BridgeBackend {
+  return {
+    listModels: () =>
+      Promise.resolve({
+        cwd: "/workspace/demo",
+        default_model: "opencode-go/deepseek-v4.1-flash",
+        providers: [{ id: "opencode-go", name: "OpenCode Go", activation: "auto" }],
+        models: [
+          {
+            model: "opencode-go/deepseek-v4.1-flash",
+            provider: "opencode-go",
+            name: "DeepSeek V4.1 Flash",
+            status: "active",
+            variants: ["default"],
+            context_limit: 128_000,
+            output_limit: 8_192,
+          },
+        ],
+        filtered_out_count: 1,
+        agents: [{ id: "build", name: "Build", mode: "primary" }],
+      }),
+    listSessions: () =>
+      Promise.resolve({
+        active_count: 0,
+        sessions: [
+          {
+            session_id: "ses_demo1234",
+            title: "Code review",
+            status: "idle",
+            cwd: "/workspace/demo",
+            model: "opencode-go/deepseek-v4.1-flash",
+            agent: "build",
+            updated_at: "2026-12-01T10:00:00.000Z",
+            created_at: "2026-12-01T09:50:00.000Z",
+          },
+        ],
+      }),
+    createSession: (params) =>
+      Promise.resolve({
+        session_id: "ses_created999",
+        title: params.title,
+        cwd: params.cwd,
+        model: params.model ?? "opencode-go/deepseek-v4.1-flash",
+        agent: params.agent ?? "build",
+        permission_mode: params.permission_mode ?? "safe",
+      }),
+    promptSession: (params) => {
+      if (params.prompt.includes("TRIGGER_SECRET_ERR")) {
+        return Promise.reject(new Error("Upstream failure with super-secret-token-xyz"));
+      }
+      return Promise.resolve({
+        session_id: params.session_id,
+        status: params.wait === false ? "running" : "completed",
+        model: params.model ?? "opencode-go/deepseek-v4.1-flash",
+        agent: params.agent ?? "build",
+        ...(params.wait === false ? {} : { response: `Echo: ${params.prompt}` }),
+        diff: {
+          files_changed: 0,
+          total_additions: 0,
+          total_deletions: 0,
+          truncated: false,
+          files: [],
+        },
+      });
+    },
+    getSessionStatus: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        title: "Code review",
+        cwd: "/workspace/demo",
+        status: "idle",
+        model: "opencode-go/deepseek-v4.1-flash",
+        agent: "build",
+        updated_at: "2026-12-01T10:00:00.000Z",
+        pending_permissions: [],
+        recent_messages: [],
+      }),
+    forkSession: (params) =>
+      Promise.resolve({
+        session_id: "ses_forked777",
+        parent_session_id: params.session_id,
+        title: "Code review (fork)",
+        cwd: "/workspace/demo",
+      }),
+    abortSession: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        interrupted: true,
+      }),
+    getActiveSecrets: () => ["super-secret-token-xyz"],
+    close: () => undefined,
+  };
+}
+
+interface JsonRpcResponseMessage {
+  jsonrpc: "2.0";
+  id: number;
+  result?: Record<string, unknown>;
+  error?: { code: number; message: string };
+}
+
+async function rpcCall(
+  clientTransport: InMemoryTransport,
+  id: number,
+  method: string,
+  params?: Record<string, unknown>,
+): Promise<JsonRpcResponseMessage> {
+  return new Promise((resolvePromise, reject) => {
+    const timer = setTimeout(() => reject(new Error(`RPC timeout for ${method}`)), 5_000);
+    const prevHandler = clientTransport.onmessage;
+    clientTransport.onmessage = (message) => {
+      if ("id" in message && message.id === id) {
+        clearTimeout(timer);
+        if (prevHandler !== undefined) {
+          clientTransport.onmessage = prevHandler;
+        } else {
+          delete clientTransport.onmessage;
+        }
+        resolvePromise(message as unknown as JsonRpcResponseMessage);
+      }
+    };
+    void clientTransport.send({
+      jsonrpc: "2.0",
+      id,
+      method,
+      ...(params !== undefined ? { params } : {}),
+    });
+  });
+}
+
+describe("MCP v2 server integration (InMemoryTransport)", () => {
+  it("registers all 7 tools, executes them cleanly, validates session_id, and redacts errors", async () => {
+    const logger = createLogger({ level: "error", write: () => undefined });
+    const server = createBridgeServer({ backend: createStubBackend(), logger });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await server.connect(serverTransport);
+    await clientTransport.start();
+
+    const init = await rpcCall(clientTransport, 1, "initialize", {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "vitest-client", version: "1.0.0" },
+    });
+    expect(init.error).toBeUndefined();
+
+    await clientTransport.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+    const toolsList = await rpcCall(clientTransport, 2, "tools/list", {});
+    const tools = (toolsList.result?.["tools"] as Array<{ name: string }>) ?? [];
+    expect(tools.map((t) => t.name).sort()).toEqual([
+      "opencode_abort",
+      "opencode_create_session",
+      "opencode_fork_session",
+      "opencode_list_models",
+      "opencode_list_sessions",
+      "opencode_prompt",
+      "opencode_session_status",
+    ]);
+
+    const createRes = await rpcCall(clientTransport, 3, "tools/call", {
+      name: "opencode_create_session",
+      arguments: { cwd: "/workspace/demo", title: "My task" },
+    });
+    const createdStructured = createRes.result?.["structuredContent"] as Record<string, unknown>;
+    expect(createdStructured["session_id"]).toBe("ses_created999");
+
+    const promptRes = await rpcCall(clientTransport, 4, "tools/call", {
+      name: "opencode_prompt",
+      arguments: { session_id: "ses_created999", prompt: "Hello OpenCode" },
+    });
+    const promptStructured = promptRes.result?.["structuredContent"] as Record<string, unknown>;
+    expect(promptStructured["status"]).toBe("completed");
+    expect(promptStructured["response"]).toBe("Echo: Hello OpenCode");
+
+    // Rejects invalid session_id at schema validation
+    const invalidRes = await rpcCall(clientTransport, 5, "tools/call", {
+      name: "opencode_prompt",
+      arguments: { session_id: "not-a-session", prompt: "Hi" },
+    });
+    expect(invalidRes.error !== undefined || invalidRes.result?.["isError"] === true).toBe(true);
+
+    // Redacts secrets in tool error output
+    const secretErrRes = await rpcCall(clientTransport, 6, "tools/call", {
+      name: "opencode_prompt",
+      arguments: { session_id: "ses_created999", prompt: "TRIGGER_SECRET_ERR" },
+    });
+    expect(secretErrRes.result?.["isError"]).toBe(true);
+    const errContent = JSON.stringify(secretErrRes.result?.["content"]);
+    expect(errContent).not.toContain("super-secret-token-xyz");
+    expect(errContent).toContain("[REDACTED]");
+
+    const forkRes = await rpcCall(clientTransport, 7, "tools/call", {
+      name: "opencode_fork_session",
+      arguments: { session_id: "ses_created999" },
+    });
+    expect((forkRes.result?.["structuredContent"] as Record<string, unknown>)["session_id"]).toBe(
+      "ses_forked777",
+    );
+
+    const abortRes = await rpcCall(clientTransport, 8, "tools/call", {
+      name: "opencode_abort",
+      arguments: { session_id: "ses_created999" },
+    });
+    expect((abortRes.result?.["structuredContent"] as Record<string, unknown>)["interrupted"]).toBe(
+      true,
+    );
+
+    await server.close();
+  });
+});
+
+describe("Bundled stdio binary smoke test", () => {
+  it("speaks clean JSON-RPC on stdout, logs only to stderr, and exits cleanly on SIGTERM", async () => {
+    const bundlePath = resolve(process.cwd(), "dist", "plugin", "dist", "server.mjs");
+    const child = spawn(process.execPath, [bundlePath], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, OPENCODE_LOG_LEVEL: "info" },
+    });
+
+    let stdoutBuffer = "";
+    let stderrBuffer = "";
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderrBuffer += chunk;
+    });
+
+    const response = await new Promise<JsonRpcResponseMessage>((resolvePromise, reject) => {
+      const timer = setTimeout(() => reject(new Error("Stdio server timed out")), 8_000);
+      child.stdout.on("data", (chunk: string) => {
+        stdoutBuffer += chunk;
+        const lines = stdoutBuffer.split("\n").filter((l) => l.trim().length > 0);
+        for (const line of lines) {
+          const parsed = JSON.parse(line) as JsonRpcResponseMessage;
+          if (parsed.id === 1) {
+            clearTimeout(timer);
+            resolvePromise(parsed);
+            return;
+          }
+        }
+      });
+      child.once("error", reject);
+
+      const req = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-11-25",
+          capabilities: {},
+          clientInfo: { name: "stdio-smoke", version: "1.0.0" },
+        },
+      });
+      child.stdin.write(`${req}\n`);
+    });
+
+    expect(response.error).toBeUndefined();
+    expect(stderrBuffer).toContain("[opencode-bridge]");
+
+    const exitCode = await new Promise<number | null>((resolveExit) => {
+      child.once("exit", (code) => resolveExit(code));
+      child.kill("SIGTERM");
+    });
+    expect(exitCode).toBe(0);
+  });
+});

@@ -1,0 +1,107 @@
+import type { McpServer } from "@modelcontextprotocol/server";
+import { z } from "zod";
+import { type ToolDeps, toToolError, toToolSuccess } from "./helpers.js";
+
+const inputSchema = z.object({
+  cwd: z
+    .string()
+    .optional()
+    .describe("Absolute workspace directory path to resolve OpenCode models/config for."),
+  provider: z
+    .string()
+    .optional()
+    .describe("Optional provider ID filter (e.g. 'github-copilot', 'opencode-go')."),
+  include_agents: z
+    .boolean()
+    .optional()
+    .describe("Include available primary OpenCode agents (default: true)."),
+});
+
+const outputSchema = z.object({
+  cwd: z.string(),
+  default_model: z.string().optional(),
+  providers: z.array(
+    z.object({
+      id: z.string(),
+      name: z.string(),
+      activation: z.string(),
+    }),
+  ),
+  models: z.array(
+    z.object({
+      model: z.string(),
+      provider: z.string(),
+      name: z.string(),
+      status: z.string(),
+      variants: z.array(z.string()),
+      context_limit: z.number(),
+      output_limit: z.number(),
+    }),
+  ),
+  filtered_out_count: z.number(),
+  agents: z
+    .array(
+      z.object({
+        id: z.string(),
+        name: z.string(),
+        mode: z.string(),
+        description: z.string().optional(),
+      }),
+    )
+    .optional(),
+});
+
+export function registerListModelsTool(server: McpServer, deps: ToolDeps): void {
+  server.registerTool(
+    "opencode_list_models",
+    {
+      title: "List OpenCode Models",
+      description:
+        "List available OpenCode 2.x providers, models (provider/model), default model, and primary agents for a workspace directory, respecting allow/block filters.",
+      inputSchema,
+      outputSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) => {
+      try {
+        const result = await deps.backend.listModels({
+          ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+          ...(args.provider !== undefined ? { provider: args.provider } : {}),
+          ...(args.include_agents !== undefined ? { include_agents: args.include_agents } : {}),
+        });
+
+        const lines: string[] = [
+          `Workspace: ${result.cwd}`,
+          `Default model: ${result.default_model ?? "(none)"}`,
+          `Providers (${result.providers.length}): ${result.providers.map((p) => `${p.id} [${p.activation}]`).join(", ") || "(none)"}`,
+          `Models (${result.models.length}${result.filtered_out_count > 0 ? `, ${result.filtered_out_count} filtered by policy` : ""}):`,
+        ];
+
+        for (const m of result.models) {
+          const variants = m.variants.length > 0 ? ` (variants: ${m.variants.join(", ")})` : "";
+          lines.push(`- ${m.model}${variants}`);
+        }
+
+        if (result.agents && result.agents.length > 0) {
+          lines.push(`Agents: ${result.agents.map((a) => a.id).join(", ")}`);
+        }
+
+        return toToolSuccess(lines.join("\n"), {
+          cwd: result.cwd,
+          ...(result.default_model !== undefined ? { default_model: result.default_model } : {}),
+          providers: [...result.providers],
+          models: result.models.map((m) => ({ ...m, variants: [...m.variants] })),
+          filtered_out_count: result.filtered_out_count,
+          ...(result.agents !== undefined ? { agents: [...result.agents] } : {}),
+        });
+      } catch (error) {
+        return toToolError("opencode_list_models", error, deps);
+      }
+    },
+  );
+}
