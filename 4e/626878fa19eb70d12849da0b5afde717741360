@@ -1,0 +1,18 @@
+src/formatters.ts
+  h_cf5ef453a1a9ed 84-87
+tests/unit/discovery-and-formatters.test.ts
+  h_cf5ef453a1a9ed 9,100-124
+ui/panel.ts
+  h_cf5ef453a1a9ed 190-192,202-267,269-274,293-323,325-332,451-456,467,473-475,477-478,581-582,606-611,822-825,1057,1127,1144,1700
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "4e626878fa19eb70d12849da0b5afde717741360",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
