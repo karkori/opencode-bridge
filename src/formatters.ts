@@ -81,7 +81,10 @@ export function deriveSessionState(
   session: SessionInfo,
   isActive: boolean,
 ): SessionRunState {
-  if (isActive) return "running";
+  const busyWithoutIdle =
+    session.time.busy !== undefined &&
+    (session.time.idle === undefined || session.time.busy > session.time.idle);
+  if (isActive || busyWithoutIdle) return "running";
   if (session.outcome === "failed") return "failed";
   if (session.outcome === "interrupted") return "interrupted";
   return "idle";

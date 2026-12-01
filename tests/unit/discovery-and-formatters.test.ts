@@ -6,6 +6,7 @@ import {
   normalizeLoopbackUrl,
 } from "../../src/discovery.js";
 import {
+  deriveSessionState,
   formatCompactDiff,
   formatCompactMessages,
   renderDiffMarkdown,
@@ -96,6 +97,31 @@ describe("discovery", () => {
 });
 
 describe("formatters", () => {
+  it("detects running state from active map or busy > idle timestamps", () => {
+    const base = {
+      id: "ses_test1",
+      projectID: "proj_1",
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      location: { directory: "/tmp" },
+    };
+    expect(
+      deriveSessionState({ ...base, time: { created: 100, updated: 100, busy: 150 } }, false),
+    ).toBe("running");
+    expect(
+      deriveSessionState(
+        { ...base, time: { created: 100, updated: 200, busy: 200, idle: 150 } },
+        false,
+      ),
+    ).toBe("running");
+    expect(
+      deriveSessionState(
+        { ...base, time: { created: 100, updated: 250, busy: 200, idle: 250 }, outcome: "succeeded" },
+        false,
+      ),
+    ).toBe("idle");
+  });
+
   it("truncates long strings with marker", () => {
     const res = truncateText("a".repeat(100), 30);
     expect(res.truncated).toBe(true);

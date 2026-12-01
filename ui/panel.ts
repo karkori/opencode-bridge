@@ -187,6 +187,9 @@ const app = new App({ name: "OpenCode Bridge", version: "0.1.0" }, {});
 
 let sessionPollTimer: ReturnType<typeof setInterval> | null = null;
 let pollInFlight = false;
+let sessionsListPollTimer: ReturnType<typeof setInterval> | null = null;
+let sessionsListPollInFlight = false;
+let activeSessionsListContainer: HTMLElement | null = null;
 
 function stopSessionPolling(): void {
   if (sessionPollTimer !== null) {
@@ -196,8 +199,79 @@ function stopSessionPolling(): void {
   pollInFlight = false;
 }
 
-function startSessionPolling(sessionId: string): void {
+function stopSessionsListPolling(): void {
+  if (sessionsListPollTimer !== null) {
+    clearInterval(sessionsListPollTimer);
+    sessionsListPollTimer = null;
+  }
+  sessionsListPollInFlight = false;
+}
+
+function maybeStartSessionsListPolling(): void {
+  const hasRunning =
+    state.activeCount > 0 || state.sessions.some((s) => s.status === "running");
+  if (!hasRunning || state.tab !== "sessions" || state.selectedSessionId !== null) {
+    stopSessionsListPolling();
+    return;
+  }
+  if (sessionsListPollTimer !== null) return;
+
+  sessionsListPollTimer = setInterval(() => {
+    if (sessionsListPollInFlight) return;
+    if (state.tab !== "sessions" || state.selectedSessionId !== null) {
+      stopSessionsListPolling();
+      return;
+    }
+    sessionsListPollInFlight = true;
+    void app
+      .callServerTool({
+        name: "opencode_list_sessions",
+        arguments: {
+          limit: 40,
+          ...(state.workspaceFilter ? { cwd: state.workspaceFilter } : {}),
+          ...(state.searchQuery.trim() ? { search: state.searchQuery.trim() } : {}),
+        },
+      })
+      .then((res) => {
+        if (state.tab !== "sessions" || state.selectedSessionId !== null) return;
+        const err = extractError(res);
+        if (!err && res.structuredContent) {
+          applySessionsPayload(res.structuredContent as unknown as SessionsData);
+          if (activeSessionsListContainer && activeSessionsListContainer.isConnected) {
+            renderSessionCardsInto(activeSessionsListContainer);
+          } else {
+            render();
+          }
+          const stillRunning =
+            state.activeCount > 0 || state.sessions.some((s) => s.status === "running");
+          if (!stillRunning) {
+            stopSessionsListPolling();
+            render();
+          }
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        sessionsListPollInFlight = false;
+      });
+  }, 3_000);
+}
+
+interface SessionPollOptions {
+  /** Number of assistant messages already present before this prompt was enqueued. */
+  readonly previousAssistantCount?: number;
+  /** Keep polling briefly after idle if title is still "(untitled)" while OpenCode's title agent runs. */
+  readonly waitForAutoTitle?: boolean;
+}
+
+function startSessionPolling(sessionId: string, options: SessionPollOptions = {}): void {
   stopSessionPolling();
+  const startedAt = Date.now();
+  const prevAssistantCount = options.previousAssistantCount ?? -1;
+  const waitForAutoTitle = options.waitForAutoTitle ?? false;
+  let sawRunning = false;
+  let idleTicksAfterFinish = 0;
+
   sessionPollTimer = setInterval(() => {
     if (pollInFlight) return;
     if (state.tab !== "sessions" || state.selectedSessionId !== sessionId) {
@@ -216,14 +290,46 @@ function startSessionPolling(sessionId: string): void {
         if (!err && res.structuredContent) {
           const detail = res.structuredContent as unknown as SessionStatusData;
           state.sessionDetail = detail;
-          if (detail.status !== "running") {
-            stopSessionPolling();
-            state.notice =
-              detail.status === "idle"
-                ? "OpenCode finished processing."
-                : `OpenCode session ended (${detail.status}).`;
-            void refreshSessions();
+
+          const assistantCount = detail.recent_messages.filter(
+            (m) => m.role === "assistant",
+          ).length;
+
+          if (detail.status === "running") {
+            sawRunning = true;
+            idleTicksAfterFinish = 0;
+            render();
+            return;
           }
+
+          // Guard against startup lag right after enqueuing a prompt (before OpenCode flips to running)
+          const withinStartupGrace = Date.now() - startedAt < 15_000;
+          const gotNewReply = prevAssistantCount >= 0 && assistantCount > prevAssistantCount;
+          if (!sawRunning && prevAssistantCount >= 0 && !gotNewReply && withinStartupGrace) {
+            render();
+            return;
+          }
+
+          // Guard against async title generation right after Turn 1 finishes
+          const titleStillPending =
+            waitForAutoTitle &&
+            (detail.title === "(untitled)" || detail.title === "(auto-titled)") &&
+            idleTicksAfterFinish < 4;
+
+          if (titleStillPending) {
+            idleTicksAfterFinish++;
+            state.notice = "OpenCode finished — waiting briefly for auto-generated title…";
+            render();
+            return;
+          }
+
+          stopSessionPolling();
+          state.notice =
+            detail.status === "idle"
+              ? "OpenCode finished processing."
+              : `OpenCode session ended (${detail.status}).`;
+          // Update sessions cache silently without clobbering detail view
+          void refreshSessions(true);
           render();
         }
       })
@@ -342,10 +448,12 @@ function syncDraftsFromDefaults(forceNewSessionSync = false): void {
   }
 }
 
-async function refreshSessions(): Promise<void> {
-  state.loading = true;
-  state.error = null;
-  render();
+async function refreshSessions(silent = false): Promise<void> {
+  if (!silent) {
+    state.loading = true;
+    state.error = null;
+    render();
+  }
   try {
     const res = await app.callServerTool({
       name: "opencode_list_sessions",
@@ -356,15 +464,18 @@ async function refreshSessions(): Promise<void> {
       },
     });
     const err = extractError(res);
-    if (err) {
+    if (err && !silent) {
       state.error = err;
     } else if (res.structuredContent) {
       applySessionsPayload(res.structuredContent as unknown as SessionsData);
     }
   } catch (error) {
-    state.error = error instanceof Error ? error.message : String(error);
+    if (!silent) {
+      state.error = error instanceof Error ? error.message : String(error);
+    }
   } finally {
-    state.loading = false;
+    if (!silent) state.loading = false;
+    maybeStartSessionsListPolling();
     render();
   }
 }
@@ -467,6 +578,8 @@ async function openSessionDetail(sessionId: string): Promise<void> {
 async function handleSendPrompt(): Promise<void> {
   if (!state.selectedSessionId || !state.promptDraft.trim() || state.sendingPrompt) return;
   const targetSessionId = state.selectedSessionId;
+  const previousAssistantCount =
+    state.sessionDetail?.recent_messages.filter((m) => m.role === "assistant").length ?? 0;
   state.sendingPrompt = true;
   state.error = null;
   state.notice = "Enqueuing prompt in OpenCode…";
@@ -490,9 +603,12 @@ async function handleSendPrompt(): Promise<void> {
       state.promptDraft = "";
       state.notice = "Prompt running in OpenCode (auto-refreshing every 2.5s)…";
       await openSessionDetail(targetSessionId);
-      if (state.sessionDetail?.status === "running") {
-        startSessionPolling(targetSessionId);
-      }
+      startSessionPolling(targetSessionId, {
+        previousAssistantCount,
+        waitForAutoTitle:
+          state.sessionDetail?.title === "(untitled)" ||
+          state.sessionDetail?.title === "(auto-titled)",
+      });
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
@@ -703,7 +819,10 @@ async function handleCreateSession(sendInitialPrompt: boolean): Promise<void> {
       : `Created session ${createdId}.`;
     await openSessionDetail(createdId);
     if (sendInitialPrompt) {
-      startSessionPolling(createdId);
+      startSessionPolling(createdId, {
+        previousAssistantCount: 0,
+        waitForAutoTitle: explicitTitle.length === 0,
+      });
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
@@ -935,6 +1054,7 @@ function renderSessionCardsInto(resultsContainer: HTMLElement): void {
 function renderSessionsList(container: HTMLElement): void {
   const workspaces = getKnownWorkspaces();
   const resultsContainer = el("div", "workspace-cards");
+  activeSessionsListContainer = resultsContainer;
 
   // Filter row 1: search + workspace select
   const toolbar = el("div", "toolbar");
@@ -1004,6 +1124,7 @@ function renderSessionsList(container: HTMLElement): void {
   filterBar.append(statusChips, groupToggle);
   container.append(filterBar, resultsContainer);
   renderSessionCardsInto(resultsContainer);
+  maybeStartSessionsListPolling();
 }
 
 function renderSessionDetail(container: HTMLElement): void {
@@ -1020,6 +1141,7 @@ function renderSessionDetail(container: HTMLElement): void {
     state.selectedSessionId = null;
     state.sessionDetail = null;
     state.notice = null;
+    void refreshSessions(true);
     render();
   });
 
@@ -1575,6 +1697,7 @@ function render(): void {
     const btn = el("button", `tab-btn${state.tab === t.id ? " active" : ""}`, t.label);
     btn.addEventListener("click", () => {
       stopSessionPolling();
+      stopSessionsListPolling();
       state.tab = t.id;
       state.error = null;
       if (t.id === "sessions") {
