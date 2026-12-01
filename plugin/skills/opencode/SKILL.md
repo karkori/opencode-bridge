@@ -9,26 +9,29 @@ description: >-
 
 # OpenCode Bridge (`/opencode`)
 
-Use the `opencode-bridge` MCP tools to delegate work to the user's local OpenCode 2.x daemon while preserving explicit multi-turn session context.
+Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-bridge` MCP server) to delegate work to the user's local OpenCode 2.x daemon while preserving explicit multi-turn session context.
 
 ## Core Rules
 
-1. **Always pass the active workspace `cwd`:**
+1. **Always use the MCP tools — NEVER fall back to the `opencode` CLI via shell:**
+   * Always call the MCP tools (`opencode_list_models`, `opencode_list_sessions`, `opencode_create_session`, `opencode_prompt`, `opencode_session_status`, `opencode_fork_session`, `opencode_abort`) through `call_mcp_tool`.
+   * **Do NOT** run `opencode ...` commands via `run_command` / terminal as a substitute. If the `opencode_*` MCP tools are not yet listed in `<mcp_servers>`, tell the user that the `opencode-bridge` MCP server is still initializing (retry on the next turn) or needs a refresh in **MCP Servers**.
+2. **Always pass the active workspace `cwd`:**
    Pass the absolute path of the current workspace when calling `opencode_list_models`, `opencode_list_sessions`, or `opencode_create_session` so OpenCode loads the right repository and `AGENTS.md`.
-2. **Never guess exact model IDs:**
+3. **Never guess exact model IDs:**
    If the user did not specify an exact `provider/model` (or `provider/model#variant`), call `opencode_list_models` first and pick a valid allowed model (or let OpenCode use its default).
-3. **Strict multi-turn continuity (`session_id`):**
+4. **Strict multi-turn continuity (`session_id`):**
    * Start a new task with `opencode_create_session` (giving a concise descriptive `title`) and save the returned `session_id` (`ses_...`).
    * For all follow-up turns on the same task, **reuse that exact `session_id`** in `opencode_prompt`. Never create a brand-new session for every follow-up turn unless the user asks for a fresh session.
    * To resume an existing conversation, call `opencode_list_sessions` with `cwd` first to confirm the exact `session_id`.
    * To test an alternative approach without polluting the current session, call `opencode_fork_session` and continue on the forked `session_id`.
-4. **Choose the right permission profile:**
+5. **Choose the right permission profile:**
    * For code reviews, analysis, questions, or second opinions that should not modify files, pass `permission_mode: "readonly"` to `opencode_create_session`.
    * For implementation tasks, omit `permission_mode` (uses the server's default `safe` headless policy).
-5. **Handle long-running tasks gracefully:**
+6. **Handle long-running tasks gracefully:**
    * If `opencode_prompt` returns `status: "running"`, OpenCode is still working in the background (it was NOT aborted).
    * Call `opencode_session_status` with the same `session_id` to check progress, recent messages, and file diffs, or call `opencode_abort` if the user wants to stop it.
-6. **Report clearly to the user:**
+7. **Report clearly to the user:**
    After every delegation turn, summarize:
    * `session_id` (`ses_...`)
    * Model and agent used
