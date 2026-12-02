@@ -715,4 +715,51 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     expect(summary.summary).toContain("[REDACTED]");
     expect(summary.diff?.files[0]?.patch).not.toContain("my-ultra-secret-pass");
   });
+
+  it("supports cursor pagination, include_archived, project workspaces, and session management", async () => {
+    const updateSpy = vi.fn().mockResolvedValue(undefined);
+    const removeSpy = vi.fn().mockResolvedValue(undefined);
+    const listSpy = vi.fn().mockResolvedValue({
+      data: [baseSession()],
+      cursor: { next: "cur_next_2" },
+    });
+
+    const fakeClient = {
+      session: {
+        list: listSpy,
+        active: vi.fn().mockResolvedValue({}),
+        update: updateSpy,
+        remove: removeSpy,
+      },
+      project: {
+        list: vi.fn().mockResolvedValue([
+          { id: "p1", canonical: "/workspace/demo", sandboxes: [], time: { created: 1 } },
+          { id: "p2", canonical: "/workspace/other", sandboxes: [], time: { created: 1 } },
+        ]),
+      },
+      experimental: {
+        job: { list: vi.fn().mockResolvedValue([]) },
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+    });
+
+    const listed = await service.listSessions({ limit: 20, include_archived: true });
+    expect(listSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ archived: true, limit: 20, parentID: null }),
+    );
+    expect(listed.next_cursor).toBe("cur_next_2");
+    expect(listed.workspaces).toEqual(["/workspace/demo", "/workspace/other"]);
+
+    await service.renameSession({ session_id: "ses_parent1234", title: "Renamed" });
+    expect(updateSpy).toHaveBeenCalledWith({ sessionID: "ses_parent1234", title: "Renamed" });
+
+    await service.setSessionArchived({ session_id: "ses_parent1234", archived: true });
+    expect(updateSpy).toHaveBeenCalledWith({ sessionID: "ses_parent1234", archived: true });
+
+    await service.deleteSession({ session_id: "ses_parent1234" });
+    expect(removeSpy).toHaveBeenCalledWith({ sessionID: "ses_parent1234" });
+  });
 });

@@ -5,6 +5,7 @@ import type {
   CompactDiffSummary,
   CompactMessage,
   CompactSessionSummary,
+  CompactTokenUsage,
   DeniedPermissionRecord,
   SessionRunState,
 } from "../formatters.js";
@@ -53,11 +54,16 @@ export interface ListSessionsParams {
   readonly cwd?: string;
   readonly search?: string;
   readonly limit?: number;
+  readonly cursor?: string;
+  readonly include_archived?: boolean;
 }
 
 export interface ListSessionsResult {
   readonly sessions: readonly CompactSessionSummary[];
   readonly active_count: number;
+  readonly next_cursor?: string;
+  readonly workspaces?: readonly string[];
+  readonly server_version?: string;
 }
 
 export interface CreateSessionParams {
@@ -124,6 +130,9 @@ export interface SessionStatusResult {
   readonly status: SessionRunState;
   readonly model?: string;
   readonly agent?: string;
+  readonly cost_usd?: number;
+  readonly tokens?: CompactTokenUsage;
+  readonly archived?: boolean;
   readonly updated_at: string;
   readonly pending_permissions: readonly {
     readonly id: string;
@@ -189,6 +198,27 @@ export interface ReplyPermissionResult {
   readonly decision: "once" | "reject";
 }
 
+export interface RenameSessionResult {
+  readonly session_id: string;
+  readonly title: string;
+}
+
+export interface ArchiveSessionResult {
+  readonly session_id: string;
+  readonly archived: boolean;
+}
+
+export interface DeleteSessionResult {
+  readonly session_id: string;
+  readonly deleted: boolean;
+}
+
+export interface ReconnectDaemonResult {
+  readonly connected: boolean;
+  readonly version?: string;
+  readonly source?: string;
+}
+
 export interface BridgeBackend {
   listModels(params: ListModelsParams): Promise<ListModelsResult>;
   listSessions(params: ListSessionsParams): Promise<ListSessionsResult>;
@@ -205,6 +235,16 @@ export interface BridgeBackend {
   abortSession(params: AbortSessionParams): Promise<AbortSessionResult>;
   summarizeSession(params: SummarizeSessionParams): Promise<SummarizeSessionResult>;
   replyPermission(params: ReplyPermissionParams): Promise<ReplyPermissionResult>;
+  renameSession(params: {
+    readonly session_id: string;
+    readonly title: string;
+  }): Promise<RenameSessionResult>;
+  setSessionArchived(params: {
+    readonly session_id: string;
+    readonly archived: boolean;
+  }): Promise<ArchiveSessionResult>;
+  deleteSession(params: { readonly session_id: string }): Promise<DeleteSessionResult>;
+  reconnectDaemon(): Promise<ReconnectDaemonResult>;
   getBridgeDefaults(): Promise<BridgeDefaults>;
   updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults>;
   getActiveSecrets(): readonly (string | undefined)[];

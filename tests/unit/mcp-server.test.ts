@@ -111,6 +111,27 @@ function createStubBackend(): BridgeBackend {
         request_id: params.request_id,
         decision: params.decision,
       }),
+    renameSession: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        title: params.title,
+      }),
+    setSessionArchived: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        archived: params.archived,
+      }),
+    deleteSession: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        deleted: true,
+      }),
+    reconnectDaemon: () =>
+      Promise.resolve({
+        connected: true,
+        version: "2.4.3",
+        source: "service.json",
+      }),
     getBridgeDefaults: () => Promise.resolve({}),
     updateBridgeDefaults: (patch) =>
       Promise.resolve({
@@ -224,6 +245,38 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
     expect((manageRes.result?.["structuredContent"] as Record<string, unknown>)["decision"]).toBe(
       "once",
     );
+
+    const renameRes = await rpcCall(clientTransport, 25, "tools/call", {
+      name: "opencode_manage_session",
+      arguments: { action: "rename", session_id: "ses_created999", title: "New Title" },
+    });
+    expect((renameRes.result?.["structuredContent"] as Record<string, unknown>)["title"]).toBe(
+      "New Title",
+    );
+
+    const archiveRes = await rpcCall(clientTransport, 26, "tools/call", {
+      name: "opencode_manage_session",
+      arguments: { action: "archive", session_id: "ses_created999" },
+    });
+    expect((archiveRes.result?.["structuredContent"] as Record<string, unknown>)["archived"]).toBe(
+      true,
+    );
+
+    const deleteRes = await rpcCall(clientTransport, 27, "tools/call", {
+      name: "opencode_manage_session",
+      arguments: { action: "delete", session_id: "ses_created999" },
+    });
+    expect((deleteRes.result?.["structuredContent"] as Record<string, unknown>)["deleted"]).toBe(
+      true,
+    );
+
+    const reconnectRes = await rpcCall(clientTransport, 28, "tools/call", {
+      name: "opencode_manage_session",
+      arguments: { action: "reconnect" },
+    });
+    expect(
+      (reconnectRes.result?.["structuredContent"] as Record<string, unknown>)["connected"],
+    ).toBe(true);
 
     const summarizeRes = await rpcCall(clientTransport, 23, "tools/call", {
       name: "opencode_summarize_session",

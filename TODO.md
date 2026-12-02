@@ -131,21 +131,22 @@ ui/
 
 > **Meta:** Convertir el panel en un centro de control diario rápido, informativo y sin fricción, manteniendo las **7 tools del LLM intactas**.
 
-- [ ] **Indicador de salud del daemon en el topbar**
+- [x] **Indicador de salud del daemon en el topbar**
   - Mostrar estado (`Connected v2.x` / `Disconnected`) y botón **Reconnect** para forzar redescubrimiento tras reiniciar OpenCode Desktop o `opencode service start`.
-- [ ] **Paginación real, archivados y catálogo completo de repositorios**
+- [x] **Paginación real, archivados y catálogo completo de repositorios**
   - Exponer `cursor` + `next_cursor` e `include_archived` en `listSessions` (con botón **"Load more…"** en la UI para superar el límite de 40 sesiones).
   - Poblar el selector de workspaces desde `client.project.list()` para no perder repositorios sin sesiones recientes.
-- [ ] **Visibilidad de coste, tokens y ventana de contexto**
+- [x] **Visibilidad de coste, tokens y ventana de contexto**
   - Extraer `SessionInfo.cost` (USD) y `SessionInfo.tokens` (`input`, `output`, `reasoning`, `cache.read/write`) en `formatSessionSummary` y `getSessionStatus`.
   - Mostrar badge de coste/tokens y barra visual de ocupación de contexto en tarjetas y cabecera de detalle.
-- [ ] **Nueva tool app-only (`visibility: ["app"]`): `opencode_manage_session`**
+- [x] **Nueva tool app-only (`visibility: ["app"]`): `opencode_manage_session`**
   - Consolidar en una única tool con acciones discriminadas:
     - `rename` (`client.session.update({ title })`)
     - `archive` / `unarchive` (`client.session.update({ archived })`)
     - `delete` (`client.session.remove` con confirmación en UI)
     - `reply_permission` (`client.permission.reply` con `once` | `reject`)
-- [ ] **Compositor y visor de nivel Pro**
+    - `reconnect` (redescubrimiento forzado del daemon)
+- [x] **Compositor y visor de nivel Pro**
   - Atajo `Cmd/Ctrl+Enter` para enviar en compositores de detalle y nueva sesión.
   - Renderizado seguro de diffs con resaltado `+` (verde), `-` (rojo) y `@@` (info) creando `<span>` con `textContent` (cero `innerHTML`).
   - Botones de copiar con feedback (`session_id`, texto de respuesta del asistente).

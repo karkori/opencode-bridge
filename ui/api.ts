@@ -165,8 +165,12 @@ export function startSessionPolling(sessionId: string, options: SessionPollOptio
   }, 2_500);
 }
 
-export async function refreshSessions(silent = false): Promise<void> {
-  if (!silent) {
+export async function refreshSessions(silent = false, append = false): Promise<void> {
+  if (append) {
+    if (!state.nextCursor || state.loadingMore) return;
+    state.loadingMore = true;
+    requestRender();
+  } else if (!silent) {
     state.loading = true;
     state.error = null;
     requestRender();
@@ -176,6 +180,8 @@ export async function refreshSessions(silent = false): Promise<void> {
       name: "opencode_list_sessions",
       arguments: {
         limit: 40,
+        include_archived: state.showArchived,
+        ...(append && state.nextCursor ? { cursor: state.nextCursor } : {}),
         ...(state.workspaceFilter ? { cwd: state.workspaceFilter } : {}),
         ...(state.searchQuery.trim() ? { search: state.searchQuery.trim() } : {}),
       },
@@ -186,7 +192,7 @@ export async function refreshSessions(silent = false): Promise<void> {
       if (!silent) state.error = err;
     } else if (res.structuredContent) {
       state.daemonConnected = true;
-      applySessionsPayload(res.structuredContent as unknown as SessionsData);
+      applySessionsPayload(res.structuredContent as unknown as SessionsData, append);
     }
   } catch (error) {
     state.daemonConnected = false;
@@ -194,10 +200,15 @@ export async function refreshSessions(silent = false): Promise<void> {
       state.error = error instanceof Error ? error.message : String(error);
     }
   } finally {
-    if (!silent) state.loading = false;
+    if (append) state.loadingMore = false;
+    else if (!silent) state.loading = false;
     maybeStartSessionsListPolling();
     requestRender();
   }
+}
+
+export function loadMoreSessions(): Promise<void> {
+  return refreshSessions(false, true);
 }
 
 export async function loadModels(silent = false): Promise<void> {
@@ -421,17 +432,125 @@ export async function handleReplyPermission(
   requestRender();
 }
 
-export async function handleImportContext(sessionId: string): Promise<void> {
+export async function handleRenameSession(sessionId: string, title: string): Promise<void> {
+  const trimmed = title.trim();
+  if (!trimmed) return;
+  state.error = null;
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: { action: "rename", session_id: sessionId, title: trimmed },
+    });
+    const err = extractError(res);
+    if (err) {
+      state.error = err;
+    } else {
+      state.renamingSessionId = null;
+      state.renameDraft = "";
+      state.notice = `Renamed session to "${trimmed}".`;
+      await Promise.all([openSessionDetail(sessionId), refreshSessions(true)]);
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+  }
+  requestRender();
+}
+
+export async function handleSetSessionArchived(
+  sessionId: string,
+  archived: boolean,
+): Promise<void> {
+  state.error = null;
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: {
+        action: archived ? "archive" : "unarchive",
+        session_id: sessionId,
+      },
+    });
+    const err = extractError(res);
+    if (err) {
+      state.error = err;
+    } else {
+      state.notice = archived ? `Archived ${sessionId}.` : `Unarchived ${sessionId}.`;
+      await Promise.all([openSessionDetail(sessionId), refreshSessions(true)]);
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+  }
+  requestRender();
+}
+
+export async function handleDeleteSession(sessionId: string): Promise<void> {
+  state.error = null;
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: { action: "delete", session_id: sessionId },
+    });
+    const err = extractError(res);
+    if (err) {
+      state.error = err;
+    } else {
+      stopSessionPolling();
+      state.confirmDeleteSessionId = null;
+      state.selectedSessionId = null;
+      state.sessionDetail = null;
+      state.notice = `Deleted session ${sessionId}.`;
+      await refreshSessions(true);
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+  }
+  requestRender();
+}
+
+export async function handleReconnectDaemon(): Promise<void> {
+  state.error = null;
+  state.loading = true;
+  requestRender();
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: { action: "reconnect" },
+    });
+    const err = extractError(res);
+    if (err) {
+      state.daemonConnected = false;
+      state.error = err;
+    } else {
+      const payload = res.structuredContent as { version?: string } | undefined;
+      state.daemonConnected = true;
+      if (payload?.version) state.serverVersion = payload.version;
+      state.notice = `Connected to OpenCode daemon${state.serverVersion ? ` v${state.serverVersion}` : ""}.`;
+      await refreshSessions(true);
+      await loadModels(true);
+    }
+  } catch (error) {
+    state.daemonConnected = false;
+    state.error = error instanceof Error ? error.message : String(error);
+  } finally {
+    state.loading = false;
+    requestRender();
+  }
+}
+
+export async function handleImportContext(sessionId: string, focus?: string): Promise<void> {
   if (state.importingContext) return;
   state.importingContext = true;
   state.error = null;
   state.notice = `Generating non-mutating AI handoff summary via OpenCode for ${sessionId}…`;
   requestRender();
   try {
+    const trimmedFocus = focus?.trim();
     const res = await app.callServerTool(
       {
         name: "opencode_summarize_session",
-        arguments: { session_id: sessionId },
+        arguments: {
+          session_id: sessionId,
+          ...(trimmedFocus ? { focus: trimmedFocus } : {}),
+        },
       },
       { timeout: 120_000 },
     );

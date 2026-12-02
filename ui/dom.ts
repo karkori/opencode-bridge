@@ -66,6 +66,38 @@ export function formatCompactTokens(n: number): string {
   return String(n);
 }
 
+export function formatCostUsd(usd: number): string {
+  if (usd < 0.01) return "<$0.01";
+  return `$${usd.toFixed(2)}`;
+}
+
+export function copyToClipboard(text: string, btn: HTMLButtonElement, defaultLabel: string): void {
+  void navigator.clipboard
+    ?.writeText(text)
+    .then(() => {
+      btn.textContent = "Copied!";
+      setTimeout(() => {
+        if (btn.isConnected) btn.textContent = defaultLabel;
+      }, 1_400);
+    })
+    .catch(() => undefined);
+}
+
+export function renderDiffPatch(patch: string): HTMLElement {
+  const pre = el("pre", "diff-patch mono");
+  const lines = patch.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    let cls = "diff-line";
+    if (line.startsWith("+") && !line.startsWith("+++")) cls += " diff-add";
+    else if (line.startsWith("-") && !line.startsWith("---")) cls += " diff-del";
+    else if (line.startsWith("@@")) cls += " diff-hunk";
+    const span = el("span", cls, i < lines.length - 1 ? `${line}\n` : line);
+    pre.append(span);
+  }
+  return pre;
+}
+
 export function formatRelativeTime(iso: string): string {
   const ts = Date.parse(iso);
   if (Number.isNaN(ts)) return iso;

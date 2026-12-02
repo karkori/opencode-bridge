@@ -1,3 +1,12 @@
+export interface CompactTokenUsage {
+  input: number;
+  output: number;
+  reasoning: number;
+  cache_read: number;
+  cache_write: number;
+  total: number;
+}
+
 export interface SessionSummary {
   session_id: string;
   title: string;
@@ -5,6 +14,9 @@ export interface SessionSummary {
   cwd: string;
   model?: string;
   agent?: string;
+  cost_usd?: number;
+  tokens?: CompactTokenUsage;
+  archived?: boolean;
   updated_at: string;
   created_at: string;
 }
@@ -16,6 +28,7 @@ export interface CompactMessage {
   truncated: boolean;
   model?: string;
   agent?: string;
+  error?: string;
   tools_used?: string[];
   created_at: string;
 }
@@ -54,6 +67,9 @@ export interface SessionStatusData {
   status: "running" | "idle" | "failed" | "interrupted";
   model?: string;
   agent?: string;
+  cost_usd?: number;
+  tokens?: CompactTokenUsage;
+  archived?: boolean;
   updated_at: string;
   pending_permissions: Array<{ id: string; action: string; resources: string[] }>;
   active_background_jobs?: ActiveBackgroundJob[];
@@ -97,6 +113,9 @@ export interface ModelsData {
 
 export interface SessionsData {
   active_count: number;
+  next_cursor?: string;
+  workspaces?: string[];
+  server_version?: string;
   sessions: SessionSummary[];
 }
 
@@ -120,6 +139,15 @@ export interface UiState {
   knownWorkspaces: string[];
   activeCount: number;
   daemonConnected: boolean;
+  serverVersion: string | null;
+  nextCursor: string | null;
+  showArchived: boolean;
+  loadingMore: boolean;
+  renamingSessionId: string | null;
+  renameDraft: string;
+  confirmDeleteSessionId: string | null;
+  handoffFocusOpen: boolean;
+  handoffFocusDraft: string;
   searchQuery: string;
   workspaceFilter: string;
   statusFilter: StatusFilter;

@@ -33,6 +33,15 @@ export const activeBackgroundJobSchema = z.object({
   current_activity: z.string().optional(),
 });
 
+export const tokenUsageSchema = z.object({
+  input: z.number(),
+  output: z.number(),
+  reasoning: z.number(),
+  cache_read: z.number(),
+  cache_write: z.number(),
+  total: z.number(),
+});
+
 export const compactDiffSummarySchema = z.object({
   files_changed: z.number(),
   total_additions: z.number(),

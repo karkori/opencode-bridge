@@ -9,6 +9,8 @@ import {
   deriveSessionState,
   formatCompactDiff,
   formatCompactMessages,
+  formatSessionSummary,
+  formatTokenUsage,
   renderDiffMarkdown,
   truncateText,
 } from "../../src/formatters.js";
@@ -388,5 +390,28 @@ describe("formatters", () => {
     expect(diff.files[0]?.patch).not.toContain("top-secret-token-999");
     expect(diff.files[0]?.patch).not.toContain("abcdef123");
     expect(diff.files[0]?.patch).toContain("[REDACTED]");
+  });
+
+  it("extracts token usage, cost, and archived flag in formatSessionSummary", () => {
+    expect(
+      formatTokenUsage({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }),
+    ).toBeUndefined();
+
+    const summary = formatSessionSummary(
+      {
+        id: "ses_cost1234",
+        projectID: "proj_1",
+        title: "Costed session",
+        cost: 0.145,
+        tokens: { input: 1200, output: 300, reasoning: 100, cache: { read: 400, write: 0 } },
+        time: { created: 1_000, updated: 2_000, archived: 2_500 },
+        location: { directory: "/workspace/demo" },
+      },
+      false,
+    );
+
+    expect(summary.cost_usd).toBe(0.145);
+    expect(summary.tokens?.total).toBe(2000);
+    expect(summary.archived).toBe(true);
   });
 });

@@ -5,6 +5,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import {
   app,
+  handleReconnectDaemon,
   loadModels,
   openSessionDetail,
   refreshSessions,
@@ -33,10 +34,19 @@ function buildTopbar(): HTMLElement {
   const brand = el("div", "brand");
   const dot = el("span", `brand-dot${state.daemonConnected ? "" : " is-offline"}`);
   dot.title = state.daemonConnected
-    ? "Connected to OpenCode daemon"
+    ? `Connected to OpenCode daemon${state.serverVersion ? ` v${state.serverVersion}` : ""}`
     : "OpenCode daemon unreachable";
   brand.append(dot);
   brand.append(el("span", "brand-title", "OpenCode Bridge"));
+  if (state.daemonConnected && state.serverVersion) {
+    brand.append(el("span", "muted mono", `v${state.serverVersion}`));
+  }
+  if (!state.daemonConnected) {
+    const reconnectBtn = el("button", "btn btn-sm btn-danger", "Reconnect");
+    reconnectBtn.disabled = state.loading;
+    reconnectBtn.addEventListener("click", () => void handleReconnectDaemon());
+    brand.append(reconnectBtn);
+  }
   if (state.activeCount > 0) {
     brand.append(el("span", "pill pill-running", `${state.activeCount} running`));
   }

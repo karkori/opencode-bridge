@@ -1,5 +1,17 @@
-import { maybeStartSessionsListPolling, openSessionDetail, refreshSessions } from "../api";
-import { createStatusPill, disambiguatedWorkspaceLabel, el, formatRelativeTime } from "../dom";
+import {
+  loadMoreSessions,
+  maybeStartSessionsListPolling,
+  openSessionDetail,
+  refreshSessions,
+} from "../api";
+import {
+  createStatusPill,
+  disambiguatedWorkspaceLabel,
+  el,
+  formatCompactTokens,
+  formatCostUsd,
+  formatRelativeTime,
+} from "../dom";
 import { getKnownWorkspaces, setSessionsListContainer, state } from "../state";
 import type { SessionSummary, StatusFilter } from "../types";
 
@@ -15,6 +27,15 @@ export function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElem
   meta.append(el("span", "mono", s.session_id));
   if (s.model) meta.append(el("span", undefined, `• ${s.model}`));
   if (s.agent) meta.append(el("span", undefined, `• ${s.agent}`));
+  if (s.tokens && s.tokens.total > 0) {
+    meta.append(el("span", undefined, `• ${formatCompactTokens(s.tokens.total)} tok`));
+  }
+  if (s.cost_usd !== undefined && s.cost_usd > 0) {
+    meta.append(el("span", undefined, `• ${formatCostUsd(s.cost_usd)}`));
+  }
+  if (s.archived) {
+    meta.append(el("span", "pill", "archived"));
+  }
   meta.append(el("span", undefined, `• ${formatRelativeTime(s.updated_at)}`));
 
   card.append(header, meta);
@@ -80,6 +101,17 @@ export function renderSessionCardsInto(resultsContainer: HTMLElement): void {
     for (const s of filtered) {
       resultsContainer.append(renderSessionCard(s, true));
     }
+  }
+
+  if (state.nextCursor) {
+    const loadMoreBtn = el(
+      "button",
+      "btn",
+      state.loadingMore ? "Loading more…" : "Load more sessions…",
+    );
+    loadMoreBtn.disabled = state.loadingMore;
+    loadMoreBtn.addEventListener("click", () => void loadMoreSessions());
+    resultsContainer.append(loadMoreBtn);
   }
 }
 
@@ -149,6 +181,18 @@ export function renderSessionsList(container: HTMLElement): void {
     statusChips.append(chip);
   }
 
+  const toggles = el("div", "inline-bar");
+
+  const archToggle = el("label", "toggle-label");
+  const archCheckbox = document.createElement("input");
+  archCheckbox.type = "checkbox";
+  archCheckbox.checked = state.showArchived;
+  archCheckbox.addEventListener("change", () => {
+    state.showArchived = archCheckbox.checked;
+    void refreshSessions();
+  });
+  archToggle.append(archCheckbox, document.createTextNode("Archived"));
+
   const groupToggle = el("label", "toggle-label");
   const checkbox = document.createElement("input");
   checkbox.type = "checkbox";
@@ -159,7 +203,8 @@ export function renderSessionsList(container: HTMLElement): void {
   });
   groupToggle.append(checkbox, document.createTextNode("Group by workspace"));
 
-  filterBar.append(statusChips, groupToggle);
+  toggles.append(archToggle, groupToggle);
+  filterBar.append(statusChips, toggles);
   container.append(filterBar, resultsContainer);
   renderSessionCardsInto(resultsContainer);
   maybeStartSessionsListPolling();

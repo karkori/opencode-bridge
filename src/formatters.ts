@@ -4,6 +4,7 @@ import type {
   SessionMessageAssistant,
   SessionMessageAssistantTool,
   SessionMessageInfo,
+  TokenUsageInfo,
 } from "@opencode/client";
 import { redactSecrets } from "./config.js";
 import { formatModelRef } from "./security.js";
@@ -62,6 +63,15 @@ export interface DeniedPermissionRecord {
 
 export type SessionRunState = "running" | "idle" | "failed" | "interrupted";
 
+export interface CompactTokenUsage {
+  readonly input: number;
+  readonly output: number;
+  readonly reasoning: number;
+  readonly cache_read: number;
+  readonly cache_write: number;
+  readonly total: number;
+}
+
 export interface CompactSessionSummary {
   readonly session_id: string;
   readonly title: string;
@@ -69,8 +79,25 @@ export interface CompactSessionSummary {
   readonly cwd: string;
   readonly model?: string;
   readonly agent?: string;
+  readonly cost_usd?: number;
+  readonly tokens?: CompactTokenUsage;
+  readonly archived?: boolean;
   readonly updated_at: string;
   readonly created_at: string;
+}
+
+export function formatTokenUsage(
+  tokens: TokenUsageInfo | undefined,
+): CompactTokenUsage | undefined {
+  if (!tokens) return undefined;
+  const input = Number.isFinite(tokens.input) ? tokens.input : 0;
+  const output = Number.isFinite(tokens.output) ? tokens.output : 0;
+  const reasoning = Number.isFinite(tokens.reasoning) ? tokens.reasoning : 0;
+  const cache_read = Number.isFinite(tokens.cache?.read) ? tokens.cache.read : 0;
+  const cache_write = Number.isFinite(tokens.cache?.write) ? tokens.cache.write : 0;
+  const total = input + output + reasoning + cache_read + cache_write;
+  if (total <= 0) return undefined;
+  return { input, output, reasoning, cache_read, cache_write, total };
 }
 
 export function truncateText(
@@ -115,6 +142,12 @@ export function formatSessionSummary(
   hasActiveBackgroundJobs = false,
 ): CompactSessionSummary {
   const model = formatModelRef(session.model);
+  const tokens = formatTokenUsage(session.tokens);
+  const costUsd =
+    typeof session.cost === "number" && Number.isFinite(session.cost) && session.cost > 0
+      ? session.cost
+      : undefined;
+  const archived = session.time.archived !== undefined ? true : undefined;
   return {
     session_id: session.id,
     title: session.title?.trim() || "(untitled)",
@@ -122,6 +155,9 @@ export function formatSessionSummary(
     cwd: session.location.directory,
     ...(model !== undefined ? { model } : {}),
     ...(session.agent !== undefined ? { agent: session.agent } : {}),
+    ...(costUsd !== undefined ? { cost_usd: costUsd } : {}),
+    ...(tokens !== undefined ? { tokens } : {}),
+    ...(archived !== undefined ? { archived } : {}),
     updated_at: toIsoTimestamp(session.time.updated),
     created_at: toIsoTimestamp(session.time.created),
   };

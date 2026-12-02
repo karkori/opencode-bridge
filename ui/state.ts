@@ -18,6 +18,15 @@ export const state: UiState = {
   knownWorkspaces: [],
   activeCount: 0,
   daemonConnected: true,
+  serverVersion: null,
+  nextCursor: null,
+  showArchived: false,
+  loadingMore: false,
+  renamingSessionId: null,
+  renameDraft: "",
+  confirmDeleteSessionId: null,
+  handoffFocusOpen: false,
+  handoffFocusDraft: "",
   searchQuery: "",
   workspaceFilter: "",
   statusFilter: "all",
@@ -155,10 +164,25 @@ export function extractError(result: {
   return text ?? "Tool call failed";
 }
 
-export function applySessionsPayload(payload: SessionsData): void {
-  state.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
+export function applySessionsPayload(payload: SessionsData, append = false): void {
+  const incoming = Array.isArray(payload.sessions) ? payload.sessions : [];
+  if (append) {
+    const existingIds = new Set(state.sessions.map((s) => s.session_id));
+    state.sessions = [...state.sessions, ...incoming.filter((s) => !existingIds.has(s.session_id))];
+  } else {
+    state.sessions = incoming;
+  }
   state.activeCount = typeof payload.active_count === "number" ? payload.active_count : 0;
+  state.nextCursor = typeof payload.next_cursor === "string" ? payload.next_cursor : null;
+  if (typeof payload.server_version === "string" && payload.server_version.length > 0) {
+    state.serverVersion = payload.server_version;
+  }
   const knownSet = new Set(state.knownWorkspaces);
+  if (Array.isArray(payload.workspaces)) {
+    for (const dir of payload.workspaces) {
+      if (dir) knownSet.add(dir);
+    }
+  }
   for (const s of state.sessions) {
     knownSet.add(s.cwd);
   }

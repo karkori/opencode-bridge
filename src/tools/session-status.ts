@@ -8,6 +8,7 @@ import {
   sessionIdSchema,
   toToolError,
   toToolSuccess,
+  tokenUsageSchema,
 } from "./helpers.js";
 
 const inputSchema = z.object({
@@ -41,6 +42,9 @@ const outputSchema = z.object({
   status: z.enum(["running", "idle", "failed", "interrupted"]),
   model: z.string().optional(),
   agent: z.string().optional(),
+  cost_usd: z.number().optional(),
+  tokens: tokenUsageSchema.optional(),
+  archived: z.boolean().optional(),
   updated_at: z.string(),
   pending_permissions: z.array(
     z.object({
@@ -156,6 +160,9 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
           status: result.status,
           ...(result.model !== undefined ? { model: result.model } : {}),
           ...(result.agent !== undefined ? { agent: result.agent } : {}),
+          ...(result.cost_usd !== undefined ? { cost_usd: result.cost_usd } : {}),
+          ...(result.tokens !== undefined ? { tokens: { ...result.tokens } } : {}),
+          ...(result.archived !== undefined ? { archived: result.archived } : {}),
           updated_at: result.updated_at,
           pending_permissions: result.pending_permissions.map((p) => ({
             ...p,

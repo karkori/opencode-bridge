@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { OPENCODE_PANEL_URI } from "../ui-resource.js";
-import { type ToolDeps, toToolError, toToolSuccess } from "./helpers.js";
+import { type ToolDeps, toToolError, toToolSuccess, tokenUsageSchema } from "./helpers.js";
 
 const inputSchema = z.object({
   cwd: z.string().optional().describe("Filter sessions by absolute workspace directory path."),
@@ -13,10 +13,15 @@ const inputSchema = z.object({
     .max(50)
     .optional()
     .describe("Maximum number of recent sessions to return (default: 10, max: 50)."),
+  cursor: z.string().optional().describe("Optional pagination cursor from a previous call."),
+  include_archived: z.boolean().optional().describe("Include archived sessions (default: false)."),
 });
 
 const outputSchema = z.object({
   active_count: z.number(),
+  next_cursor: z.string().optional(),
+  workspaces: z.array(z.string()).optional(),
+  server_version: z.string().optional(),
   sessions: z.array(
     z.object({
       session_id: z.string(),
@@ -25,6 +30,9 @@ const outputSchema = z.object({
       cwd: z.string(),
       model: z.string().optional(),
       agent: z.string().optional(),
+      cost_usd: z.number().optional(),
+      tokens: tokenUsageSchema.optional(),
+      archived: z.boolean().optional(),
       updated_at: z.string(),
       created_at: z.string(),
     }),
@@ -64,6 +72,10 @@ export function registerListSessionsTool(server: McpServer, deps: ToolDeps): voi
           ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
           ...(args.search !== undefined ? { search: args.search } : {}),
           ...(args.limit !== undefined ? { limit: args.limit } : {}),
+          ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
+          ...(args.include_archived !== undefined
+            ? { include_archived: args.include_archived }
+            : {}),
         });
 
         const lines: string[] = [
@@ -83,7 +95,13 @@ export function registerListSessionsTool(server: McpServer, deps: ToolDeps): voi
 
         return toToolSuccess(lines.join("\n"), {
           active_count: result.active_count,
-          sessions: [...result.sessions],
+          ...(result.next_cursor !== undefined ? { next_cursor: result.next_cursor } : {}),
+          ...(result.workspaces !== undefined ? { workspaces: [...result.workspaces] } : {}),
+          ...(result.server_version !== undefined ? { server_version: result.server_version } : {}),
+          sessions: result.sessions.map((s) => ({
+            ...s,
+            ...(s.tokens !== undefined ? { tokens: { ...s.tokens } } : {}),
+          })),
         });
       } catch (error) {
         return toToolError("opencode_list_sessions", error, deps);

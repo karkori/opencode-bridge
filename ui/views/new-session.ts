@@ -112,10 +112,16 @@ export function renderNewSessionView(container: HTMLElement): void {
 
   const promptLabel = el("label", "field-label", "Initial prompt (optional)");
   const promptArea = el("textarea", "textarea");
-  promptArea.placeholder = "Optionally start Turn 1 right away…";
+  promptArea.placeholder = "Optionally start Turn 1 right away… (Cmd/Ctrl+Enter to send)";
   promptArea.value = state.newPrompt;
   promptArea.addEventListener("input", () => {
     state.newPrompt = promptArea.value;
+  });
+  promptArea.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && !state.loading) {
+      ev.preventDefault();
+      void handleCreateSession(true);
+    }
   });
   promptLabel.append(promptArea);
 

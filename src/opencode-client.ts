@@ -6,6 +6,7 @@ import {
   formatCompactDiff,
   formatCompactMessages,
   formatSessionSummary,
+  formatTokenUsage,
   toIsoTimestamp,
 } from "./formatters.js";
 import type { Logger } from "./logger.js";
@@ -245,15 +246,18 @@ export class OpenCodeBridgeService implements BridgeBackend {
   async listSessions(params: ListSessionsParams): Promise<ListSessionsResult> {
     const cwd = params.cwd ? await resolveAndValidateCwd(params.cwd) : undefined;
     const limit = params.limit ?? 10;
+    const includeArchived = params.include_archived ?? false;
+    const cursor = params.cursor?.trim() || undefined;
 
     return this.withClient(async (client) => {
-      const [sessionsRes, activeMap, runningJobs] = await Promise.all([
+      const [sessionsRes, activeMap, runningJobs, projectsRaw] = await Promise.all([
         client.session.list({
           limit,
           order: "desc",
-          archived: false,
+          archived: includeArchived,
           parentID: null,
           ...(cwd !== undefined ? { directory: cwd } : {}),
+          ...(cursor !== undefined ? { cursor } : {}),
           ...(params.search !== undefined && params.search.trim().length > 0
             ? { search: params.search.trim() }
             : {}),
@@ -261,6 +265,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
         client.session.active(),
         client.experimental?.job?.list({ status: "running" }).catch(() => [] as JobInfo[]) ??
           Promise.resolve([] as JobInfo[]),
+        cursor === undefined
+          ? (client.project?.list?.().catch(() => []) ?? Promise.resolve([]))
+          : Promise.resolve([]),
       ]);
 
       const activeIds = new Set(Object.keys(activeMap));
@@ -270,10 +277,22 @@ export class OpenCodeBridgeService implements BridgeBackend {
       const sessions = sessionsRes.data.map((s) =>
         formatSessionSummary(s, activeIds.has(s.id), sessionsWithRunningJobs.has(s.id)),
       );
+      const nextCursor = sessionsRes.cursor?.next ?? undefined;
+      const workspaces = [
+        ...new Set(
+          projectsRaw
+            .map((p) => p.canonical?.trim())
+            .filter((dir): dir is string => typeof dir === "string" && dir.length > 0),
+        ),
+      ];
+      const serverVersion = this.endpoint?.version;
 
       return {
         sessions,
         active_count: sessions.filter((s) => s.status === "running").length,
+        ...(nextCursor !== undefined ? { next_cursor: nextCursor } : {}),
+        ...(workspaces.length > 0 ? { workspaces } : {}),
+        ...(serverVersion !== undefined ? { server_version: serverVersion } : {}),
       };
     });
   }
@@ -466,6 +485,14 @@ export class OpenCodeBridgeService implements BridgeBackend {
           ? formatCompactDiff(diffRaw, this.config.maxDiffChars, this.getActiveSecrets())
           : undefined;
       const modelStr = formatModelRef(sessionInfo.model);
+      const tokens = formatTokenUsage(sessionInfo.tokens);
+      const costUsd =
+        typeof sessionInfo.cost === "number" &&
+        Number.isFinite(sessionInfo.cost) &&
+        sessionInfo.cost > 0
+          ? sessionInfo.cost
+          : undefined;
+      const archived = sessionInfo.time.archived !== undefined ? true : undefined;
 
       return {
         session_id: sessionInfo.id,
@@ -474,6 +501,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
         status: deriveSessionState(sessionInfo, isActive, activeBackgroundJobs.length > 0),
         ...(modelStr !== undefined ? { model: modelStr } : {}),
         ...(sessionInfo.agent !== undefined ? { agent: sessionInfo.agent } : {}),
+        ...(costUsd !== undefined ? { cost_usd: costUsd } : {}),
+        ...(tokens !== undefined ? { tokens } : {}),
+        ...(archived !== undefined ? { archived } : {}),
         updated_at: toIsoTimestamp(sessionInfo.time.updated),
         pending_permissions: pendingPermissions.map((p) => ({
           id: p.id,
@@ -553,6 +583,53 @@ export class OpenCodeBridgeService implements BridgeBackend {
       session_id: sessionID,
       request_id: requestID,
       decision: params.decision,
+    };
+  }
+
+  async renameSession(params: {
+    readonly session_id: string;
+    readonly title: string;
+  }): Promise<{ readonly session_id: string; readonly title: string }> {
+    const sessionID = assertValidSessionId(params.session_id);
+    const title = params.title.trim();
+    if (title.length === 0) {
+      throw new Error("title must be non-empty.");
+    }
+    await this.withClient((client) => client.session.update({ sessionID, title }));
+    return { session_id: sessionID, title };
+  }
+
+  async setSessionArchived(params: {
+    readonly session_id: string;
+    readonly archived: boolean;
+  }): Promise<{ readonly session_id: string; readonly archived: boolean }> {
+    const sessionID = assertValidSessionId(params.session_id);
+    await this.withClient((client) =>
+      client.session.update({ sessionID, archived: params.archived }),
+    );
+    return { session_id: sessionID, archived: params.archived };
+  }
+
+  async deleteSession(params: {
+    readonly session_id: string;
+  }): Promise<{ readonly session_id: string; readonly deleted: boolean }> {
+    const sessionID = assertValidSessionId(params.session_id);
+    await this.withClient((client) => client.session.remove({ sessionID }));
+    this.sessionModes.delete(sessionID);
+    return { session_id: sessionID, deleted: true };
+  }
+
+  async reconnectDaemon(): Promise<{
+    readonly connected: boolean;
+    readonly version?: string;
+    readonly source?: string;
+  }> {
+    this.close();
+    await this.ensureClient(true);
+    return {
+      connected: true,
+      ...(this.endpoint?.version !== undefined ? { version: this.endpoint.version } : {}),
+      ...(this.endpoint?.source !== undefined ? { source: this.endpoint.source } : {}),
     };
   }
 }

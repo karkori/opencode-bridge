@@ -1,16 +1,27 @@
 import {
   app,
   handleAbortSession,
+  handleDeleteSession,
   handleForkSession,
   handleImportContext,
+  handleRenameSession,
   handleReplyPermission,
   handleSendPrompt,
+  handleSetSessionArchived,
   refreshSessions,
   stopSessionPolling,
 } from "../api";
 import { buildModelSelectorGrid } from "../components/model-selector";
-import { createStatusPill, el, formatRelativeTime } from "../dom";
-import { requestRender, state } from "../state";
+import {
+  copyToClipboard,
+  createStatusPill,
+  el,
+  formatCompactTokens,
+  formatCostUsd,
+  formatRelativeTime,
+  renderDiffPatch,
+} from "../dom";
+import { parseModelString, requestRender, state } from "../state";
 import type { SessionStatusData } from "../types";
 
 let mountedSessionId: string | null = null;
@@ -29,6 +40,9 @@ function buildDetailNav(detail: SessionStatusData): HTMLElement {
     state.selectedSessionId = null;
     state.sessionDetail = null;
     state.notice = null;
+    state.renamingSessionId = null;
+    state.confirmDeleteSessionId = null;
+    state.handoffFocusOpen = false;
     mountedSessionId = null;
     openDiffFiles.clear();
     void refreshSessions(true);
@@ -40,6 +54,40 @@ function buildDetailNav(detail: SessionStatusData): HTMLElement {
   forkBtn.addEventListener("click", () => void handleForkSession(detail.session_id));
   actions.append(forkBtn);
 
+  const renameBtn = el("button", "btn btn-sm", "Rename");
+  renameBtn.addEventListener("click", () => {
+    state.renamingSessionId =
+      state.renamingSessionId === detail.session_id ? null : detail.session_id;
+    state.renameDraft = detail.title;
+    requestRender();
+  });
+  actions.append(renameBtn);
+
+  const archBtn = el("button", "btn btn-sm", detail.archived ? "Unarchive" : "Archive");
+  archBtn.addEventListener(
+    "click",
+    () => void handleSetSessionArchived(detail.session_id, !detail.archived),
+  );
+  actions.append(archBtn);
+
+  if (state.confirmDeleteSessionId === detail.session_id) {
+    const confirmBtn = el("button", "btn btn-sm btn-danger", "Confirm delete");
+    confirmBtn.addEventListener("click", () => void handleDeleteSession(detail.session_id));
+    const cancelBtn = el("button", "btn btn-sm", "Cancel");
+    cancelBtn.addEventListener("click", () => {
+      state.confirmDeleteSessionId = null;
+      requestRender();
+    });
+    actions.append(confirmBtn, cancelBtn);
+  } else {
+    const delBtn = el("button", "btn btn-sm btn-danger", "Delete");
+    delBtn.addEventListener("click", () => {
+      state.confirmDeleteSessionId = detail.session_id;
+      requestRender();
+    });
+    actions.append(delBtn);
+  }
+
   if (detail.status === "running") {
     const abortBtn = el("button", "btn btn-sm btn-danger", "Abort");
     abortBtn.addEventListener("click", () => void handleAbortSession(detail.session_id));
@@ -49,7 +97,7 @@ function buildDetailNav(detail: SessionStatusData): HTMLElement {
   if (state.canUpdateContext) {
     const attachBtn = el("button", "btn btn-sm", "Attach ID");
     attachBtn.title =
-      "Lightweight: attaches only this OpenCode session_id to your next Antigravity message so Antigravity keeps delegating to this session.";
+      "Lightweight: attaches only this OpenCode session_id to your next Antigravity message.";
     attachBtn.addEventListener("click", () => {
       void app
         .updateModelContext({
@@ -79,16 +127,18 @@ function buildDetailNav(detail: SessionStatusData): HTMLElement {
     );
     importBtn.disabled = state.importingContext;
     importBtn.title =
-      "Uses OpenCode's own model (non-mutating, without /compact) to distill this session into a concise engineering handoff brief and attach it to your next Antigravity message.";
-    importBtn.addEventListener("click", () => void handleImportContext(detail.session_id));
+      "Uses OpenCode's own model (non-mutating, without /compact) to distill this session into a concise engineering handoff brief.";
+    importBtn.addEventListener("click", () => {
+      state.handoffFocusOpen = !state.handoffFocusOpen;
+      requestRender();
+    });
 
     actions.append(attachBtn, importBtn);
   }
 
   if (state.canMessageHost) {
     const chatBtn = el("button", "btn btn-sm btn-primary", "Resume in OpenCode");
-    chatBtn.title =
-      "Tells Antigravity to continue working inside this exact OpenCode session (context stays in OpenCode; does not dump raw history into Antigravity).";
+    chatBtn.title = "Tells Antigravity to continue working inside this exact OpenCode session.";
     chatBtn.addEventListener("click", () => {
       void app.sendMessage({
         role: "user",
@@ -107,18 +157,102 @@ function buildDetailNav(detail: SessionStatusData): HTMLElement {
   return nav;
 }
 
+function appendContextBar(summaryCard: HTMLElement, detail: SessionStatusData): void {
+  if (!detail.tokens || detail.tokens.total <= 0) return;
+  const baseModel = parseModelString(detail.model).model;
+  const modelInfo = state.modelsData?.models.find((m) => m.model === baseModel);
+  const ctxLimit = modelInfo?.context_limit ?? 0;
+  if (ctxLimit <= 0) return;
+
+  const pct = Math.min(100, Math.round((detail.tokens.input / ctxLimit) * 100));
+  const bar = el("div", "ctx-bar");
+  bar.title = `Context: ${formatCompactTokens(detail.tokens.input)} / ${formatCompactTokens(ctxLimit)} (${pct}%)`;
+  const fill = el("div", `ctx-fill${pct >= 85 ? " is-danger" : pct >= 65 ? " is-warn" : ""}`);
+  fill.style.width = `${pct}%`;
+  bar.append(fill);
+  summaryCard.append(bar);
+}
+
 function buildDetailSummary(detail: SessionStatusData): HTMLElement {
   const summaryCard = el("div", "card");
   const hRow = el("div", "row");
-  hRow.append(el("span", "title-text", detail.title));
+
+  if (state.renamingSessionId === detail.session_id) {
+    const renameBar = el("div", "inline-bar");
+    const input = el("input", "input input-grow");
+    input.value = state.renameDraft;
+    input.addEventListener("input", () => {
+      state.renameDraft = input.value;
+    });
+    input.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") void handleRenameSession(detail.session_id, state.renameDraft);
+      if (ev.key === "Escape") {
+        state.renamingSessionId = null;
+        requestRender();
+      }
+    });
+    const saveBtn = el("button", "btn btn-sm btn-primary", "Save");
+    saveBtn.addEventListener(
+      "click",
+      () => void handleRenameSession(detail.session_id, state.renameDraft),
+    );
+    const cancelBtn = el("button", "btn btn-sm", "Cancel");
+    cancelBtn.addEventListener("click", () => {
+      state.renamingSessionId = null;
+      requestRender();
+    });
+    renameBar.append(input, saveBtn, cancelBtn);
+    hRow.append(renameBar);
+  } else {
+    hRow.append(el("span", "title-text", detail.title));
+  }
   hRow.append(createStatusPill(detail.status));
 
   const meta = el("div", "meta-line");
   meta.append(el("span", "mono", detail.session_id));
+  const copyIdBtn = el("button", "btn btn-sm", "Copy ID");
+  copyIdBtn.addEventListener("click", () =>
+    copyToClipboard(detail.session_id, copyIdBtn, "Copy ID"),
+  );
+  meta.append(copyIdBtn);
+
   if (detail.model) meta.append(el("span", undefined, `• ${detail.model}`));
   if (detail.agent) meta.append(el("span", undefined, `• ${detail.agent}`));
+  if (detail.tokens && detail.tokens.total > 0) {
+    meta.append(el("span", undefined, `• ${formatCompactTokens(detail.tokens.total)} tok`));
+  }
+  if (detail.cost_usd !== undefined && detail.cost_usd > 0) {
+    meta.append(el("span", undefined, `• ${formatCostUsd(detail.cost_usd)}`));
+  }
 
   summaryCard.append(hRow, meta, el("div", "muted mono", detail.cwd));
+  appendContextBar(summaryCard, detail);
+
+  if (state.handoffFocusOpen) {
+    const focusBar = el("div", "inline-bar");
+    const focusInput = el("input", "input input-grow");
+    focusInput.placeholder = "Optional handoff focus (e.g. root cause & test results)…";
+    focusInput.value = state.handoffFocusDraft;
+    focusInput.addEventListener("input", () => {
+      state.handoffFocusDraft = focusInput.value;
+    });
+    const goBtn = el("button", "btn btn-sm btn-success", "Generate & Attach");
+    goBtn.disabled = state.importingContext;
+    goBtn.addEventListener("click", () => {
+      const focus = state.handoffFocusDraft;
+      state.handoffFocusOpen = false;
+      state.handoffFocusDraft = "";
+      void handleImportContext(detail.session_id, focus);
+    });
+    const cancelFocusBtn = el("button", "btn btn-sm", "Cancel");
+    cancelFocusBtn.addEventListener("click", () => {
+      state.handoffFocusOpen = false;
+      requestRender();
+    });
+    focusBar.append(focusInput, goBtn, cancelFocusBtn);
+    summaryCard.append(focusBar);
+  }
+
   if (detail.active_background_jobs && detail.active_background_jobs.length > 0) {
     const jobsRow = el("div", "meta-line");
     for (const job of detail.active_background_jobs) {
@@ -185,10 +319,16 @@ function buildDetailComposer(detail: SessionStatusData): HTMLElement {
   );
 
   const textarea = el("textarea", "textarea");
-  textarea.placeholder = "Write a follow-up prompt for OpenCode…";
+  textarea.placeholder = "Write a follow-up prompt for OpenCode… (Cmd/Ctrl+Enter to send)";
   textarea.value = state.promptDraft;
   textarea.addEventListener("input", () => {
     state.promptDraft = textarea.value;
+  });
+  textarea.addEventListener("keydown", (ev) => {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && !state.sendingPrompt) {
+      ev.preventDefault();
+      void handleSendPrompt();
+    }
   });
 
   const sendRow = el("div", "row");
@@ -224,7 +364,7 @@ function buildDetailDiffs(detail: SessionStatusData): HTMLElement | null {
     summaryEl.textContent = `[${f.status}] ${f.file} (+${f.additions}/-${f.deletions})`;
     detailsEl.append(summaryEl);
     if (f.patch) {
-      detailsEl.append(el("pre", "diff-patch mono", f.patch));
+      detailsEl.append(renderDiffPatch(f.patch));
     }
     diffCard.append(detailsEl);
   }
@@ -247,9 +387,26 @@ function buildDetailMessages(detail: SessionStatusData): HTMLElement {
       m.tools_used && m.tools_used.length > 0
         ? `${m.role} • tools: ${m.tools_used.join(", ")}`
         : m.role;
-    header.append(el("span", "pill", roleLabel));
-    header.append(el("span", "muted", formatRelativeTime(m.created_at)));
-    item.append(header, el("div", "msg-body", m.text));
+    const left = el("div", "inline-bar");
+    left.append(el("span", "pill", roleLabel));
+    if (m.error) {
+      left.append(el("span", "pill pill-failed", "error"));
+    }
+
+    const right = el("div", "inline-bar");
+    right.append(el("span", "muted", formatRelativeTime(m.created_at)));
+    if (m.role === "assistant" && m.text.trim().length > 0) {
+      const copyBtn = el("button", "btn btn-sm", "Copy");
+      copyBtn.addEventListener("click", () => copyToClipboard(m.text, copyBtn, "Copy"));
+      right.append(copyBtn);
+    }
+
+    header.append(left, right);
+    item.append(header);
+    if (m.error) {
+      item.append(el("div", "banner banner-error", m.error));
+    }
+    item.append(el("div", "msg-body", m.text));
     list.append(item);
   }
   msgsCard.append(list);
