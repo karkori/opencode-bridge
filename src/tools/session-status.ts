@@ -5,15 +5,13 @@ import {
   type ToolDeps,
   activeBackgroundJobSchema,
   compactDiffSummarySchema,
+  sessionIdSchema,
   toToolError,
   toToolSuccess,
 } from "./helpers.js";
 
 const inputSchema = z.object({
-  session_id: z
-    .string()
-    .regex(/^ses_[A-Za-z0-9_-]{4,128}$/, "Must be an explicit OpenCode session ID (ses_...)")
-    .describe("Explicit OpenCode session ID (ses_...) to inspect."),
+  session_id: sessionIdSchema.describe("Explicit OpenCode session ID (ses_...) to inspect."),
   messages_limit: z
     .number()
     .int()

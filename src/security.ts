@@ -21,7 +21,7 @@ export interface RuntimePermissionDecision {
   readonly reason: string;
 }
 
-const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9_-]{4,128}$/;
+export const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9_-]{4,128}$/;
 
 export function assertValidSessionId(sessionId: string): string {
   const trimmed = sessionId.trim();

@@ -1,18 +1,18 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { renderDiffMarkdown } from "../formatters.js";
+import { formatHandoffMarkdown } from "../opencode/handoff.js";
 import {
   type ToolDeps,
   compactDiffSummarySchema,
+  sessionIdSchema,
   toToolError,
   toToolSuccess,
 } from "./helpers.js";
 
 const inputSchema = z.object({
-  session_id: z
-    .string()
-    .regex(/^ses_[A-Za-z0-9_-]{4,128}$/, "Must be an explicit OpenCode session ID (ses_...)")
-    .describe("Explicit OpenCode session ID (ses_...) to summarize without mutating."),
+  session_id: sessionIdSchema.describe(
+    "Explicit OpenCode session ID (ses_...) to summarize without mutating.",
+  ),
   focus: z
     .string()
     .max(500)
@@ -66,21 +66,7 @@ export function registerSummarizeSessionTool(server: McpServer, deps: ToolDeps):
             : {}),
         });
 
-        const sections = [
-          `## OpenCode Session Handoff (${result.session_id})`,
-          `- Title: ${result.title}`,
-          `- Workspace: ${result.cwd}`,
-          `- Model: ${result.model ?? "(default)"} | Agent: ${result.agent ?? "(default)"}`,
-          `- Summary source: ${result.generated_by_model ? "OpenCode AI handoff (non-mutating)" : "Compact transcript fallback"}`,
-          "",
-          result.summary,
-        ];
-
-        if (result.diff && result.diff.files_changed > 0) {
-          sections.push("", renderDiffMarkdown(result.diff));
-        }
-
-        return toToolSuccess(sections.join("\n"), {
+        return toToolSuccess(formatHandoffMarkdown(result), {
           session_id: result.session_id,
           title: result.title,
           cwd: result.cwd,

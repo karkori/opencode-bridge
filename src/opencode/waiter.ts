@@ -1,0 +1,599 @@
+import type { OpenCodeClient, SessionMessageAssistant } from "@opencode/client";
+import { type BridgeConfig, type PermissionMode, redactSecrets } from "../config.js";
+import {
+  type ActiveBackgroundJob,
+  type DeniedPermissionRecord,
+  deriveSessionState,
+  extractAssistantContent,
+  formatCompactDiff,
+  truncateText,
+} from "../formatters.js";
+import type { Logger } from "../logger.js";
+import { evaluateRuntimePermission, formatModelRef } from "../security.js";
+import { delay, listActiveBackgroundJobs } from "./jobs.js";
+import type {
+  PromptExecutionStatus,
+  PromptProgressHooks,
+  PromptSessionResult,
+} from "./types.js";
+
+const SSE_CONNECT_GRACE_MS = 1_500;
+
+export function formatSafeError(error: unknown, secrets: readonly (string | undefined)[]): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return redactSecrets(raw, secrets);
+}
+
+export interface WaiterDeps {
+  readonly config: Pick<BridgeConfig, "maxDiffChars" | "maxMessageChars">;
+  readonly logger: Logger;
+  readonly getSecrets: () => readonly (string | undefined)[];
+  readonly pollIntervalMs: number;
+  readonly bgHandoffGraceMs: number;
+}
+
+interface WaitLoopOptions {
+  readonly client: OpenCodeClient;
+  readonly sessionID: string;
+  readonly waitMs: number;
+  readonly effectiveMode: PermissionMode;
+  readonly hooks: PromptProgressHooks;
+  readonly deps: WaiterDeps;
+  readonly initialSawBackgroundJobs?: boolean;
+  readonly initialLastAssistantId?: string;
+  readonly initialBgClearedAt?: number;
+  readonly onEnqueued?: (
+    signal: AbortSignal,
+    resolveConnected: () => void,
+  ) => Promise<{ readonly promptEnqueuedAt: number } | { readonly cancelledBeforeSend: true }>;
+}
+
+interface WaitLoopOutcome {
+  readonly settled: boolean;
+  readonly timedOut: boolean;
+  readonly cancelled: boolean;
+  readonly outcome: PromptExecutionStatus;
+  readonly executionError?: string;
+  readonly promptEnqueuedAt: number;
+  readonly deniedPermissions: DeniedPermissionRecord[];
+  readonly latestActiveJobs: ActiveBackgroundJob[];
+}
+
+function createPermissionHandler(
+  client: OpenCodeClient,
+  sessionID: string,
+  effectiveMode: PermissionMode,
+  deps: WaiterDeps,
+  deniedPermissions: DeniedPermissionRecord[],
+) {
+  const handledIds = new Set<string>();
+  return async (req: {
+    readonly id: string;
+    readonly action: string;
+    readonly resources: readonly string[];
+  }): Promise<void> => {
+    if (handledIds.has(req.id)) return;
+    handledIds.add(req.id);
+
+    const verdict = evaluateRuntimePermission(req, effectiveMode);
+    deps.logger.info("Resolving headless OpenCode permission request", {
+      session_id: sessionID,
+      action: req.action,
+      decision: verdict.decision,
+    });
+    if (verdict.decision === "reject") {
+      deniedPermissions.push({
+        action: req.action,
+        resources: [...req.resources],
+        reason: verdict.reason,
+      });
+    }
+    await client.permission
+      .reply({
+        sessionID,
+        requestID: req.id,
+        decision: verdict.decision,
+        message: verdict.reason,
+      })
+      .catch((err: unknown) => {
+        deps.logger.warn("Failed to reply to OpenCode permission request", {
+          session_id: sessionID,
+          request_id: req.id,
+          error: formatSafeError(err, deps.getSecrets()),
+        });
+      });
+  };
+}
+
+function createBackgroundTracker(
+  client: OpenCodeClient,
+  sessionID: string,
+  initial: {
+    sawBackgroundJobs: boolean;
+    lastAssistantId: string | undefined;
+    bgClearedAt: number | undefined;
+  },
+) {
+  let sawBackgroundJobs = initial.sawBackgroundJobs;
+  let lastAssistantIdAtBgStart = initial.lastAssistantId;
+  let backgroundJobsClearedAt = initial.bgClearedAt;
+  let latestActiveJobs: ActiveBackgroundJob[] = [];
+
+  return {
+    async record(jobs: ActiveBackgroundJob[]): Promise<void> {
+      latestActiveJobs = jobs;
+      if (jobs.length > 0) {
+        if (!sawBackgroundJobs) {
+          const snap = await client.message
+            .list({ sessionID, limit: 6, order: "desc" })
+            .catch(() => ({ data: [] }));
+          const lastAsst = snap.data.find((m): m is SessionMessageAssistant => m.type === "assistant");
+          lastAssistantIdAtBgStart = lastAsst?.id;
+        }
+        sawBackgroundJobs = true;
+        backgroundJobsClearedAt = undefined;
+      } else if (sawBackgroundJobs && backgroundJobsClearedAt === undefined) {
+        backgroundJobsClearedAt = Date.now();
+      }
+    },
+    isInHandoffGrace(newestAssistant: SessionMessageAssistant | undefined, graceMs: number): boolean {
+      return (
+        sawBackgroundJobs &&
+        newestAssistant !== undefined &&
+        newestAssistant.id === lastAssistantIdAtBgStart &&
+        backgroundJobsClearedAt !== undefined &&
+        Date.now() - backgroundJobsClearedAt < graceMs
+      );
+    },
+    getLatestJobs(): ActiveBackgroundJob[] {
+      return latestActiveJobs;
+    },
+  };
+}
+
+async function runUnifiedWaitLoop(options: WaitLoopOptions): Promise<WaitLoopOutcome> {
+  const { client, sessionID, waitMs, effectiveMode, hooks, deps } = options;
+  const waitController = new AbortController();
+  let timedOut = false;
+  let cancelled = false;
+  let settled = false;
+  let outcome: PromptExecutionStatus = "completed";
+  let executionError: string | undefined;
+  const deniedPermissions: DeniedPermissionRecord[] = [];
+  const resolvePermission = createPermissionHandler(
+    client,
+    sessionID,
+    effectiveMode,
+    deps,
+    deniedPermissions,
+  );
+  const bgTracker = createBackgroundTracker(client, sessionID, {
+    sawBackgroundJobs: options.initialSawBackgroundJobs ?? false,
+    lastAssistantId: options.initialLastAssistantId,
+    bgClearedAt: options.initialBgClearedAt,
+  });
+
+  const onExternalAbort = (): void => {
+    cancelled = true;
+    waitController.abort();
+  };
+  if (hooks.signal) {
+    if (hooks.signal.aborted) {
+      cancelled = true;
+      waitController.abort();
+    } else {
+      hooks.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timeoutHandle = setTimeout(() => {
+    timedOut = true;
+    waitController.abort();
+  }, waitMs);
+
+  let promptEnqueuedAt = Date.now();
+  let sawRunningOrEnqueued = options.onEnqueued === undefined;
+
+  const stream = client.event.subscribe({
+    types: [
+      "session.idle",
+      "session.execution.succeeded",
+      "session.execution.failed",
+      "session.execution.interrupted",
+      "permission.asked",
+      "form.created",
+    ],
+    signal: waitController.signal,
+  });
+
+  let resolveConnected!: () => void;
+  const connectedPromise = new Promise<void>((resolve) => {
+    resolveConnected = resolve;
+  });
+  const connectGraceHandle = setTimeout(resolveConnected, SSE_CONNECT_GRACE_MS);
+
+  const eventLoopPromise = (async (): Promise<void> => {
+    try {
+      for await (const event of stream) {
+        if (event.type === "server.connected") {
+          resolveConnected();
+          continue;
+        }
+        if (event.type === "permission.asked") {
+          if (event.data.sessionID === sessionID) {
+            await resolvePermission(event.data);
+          }
+          continue;
+        }
+        if (event.type === "form.created") {
+          if (event.data.form.sessionID === sessionID) {
+            deps.logger.info("Cancelling interactive OpenCode form in headless mode", {
+              session_id: sessionID,
+              form_id: event.data.form.id,
+            });
+            await client.session.form
+              .cancel({ sessionID, formID: event.data.form.id })
+              .catch(() => undefined);
+          }
+          continue;
+        }
+        if (event.data.sessionID !== sessionID || !sawRunningOrEnqueued) continue;
+
+        if (event.type === "session.execution.succeeded" || event.type === "session.idle") {
+          const activeJobs = await listActiveBackgroundJobs(client, sessionID, deps.getSecrets());
+          await bgTracker.record(activeJobs);
+          if (activeJobs.length > 0) {
+            deps.logger.info(
+              "OpenCode session went idle while background jobs are running; continuing to wait",
+              { session_id: sessionID, active_jobs: activeJobs.length },
+            );
+            continue;
+          }
+          outcome = "completed";
+          settled = true;
+          waitController.abort();
+          break;
+        }
+        if (event.type === "session.execution.failed") {
+          outcome = "failed";
+          executionError = event.data.error.message;
+          settled = true;
+          waitController.abort();
+          break;
+        }
+        if (event.type === "session.execution.interrupted") {
+          outcome = "interrupted";
+          settled = true;
+          waitController.abort();
+          break;
+        }
+      }
+    } catch (error) {
+      if (!waitController.signal.aborted) {
+        deps.logger.warn("OpenCode SSE stream ended unexpectedly; falling back to polling", {
+          session_id: sessionID,
+          error: formatSafeError(error, deps.getSecrets()),
+        });
+      }
+    }
+  })();
+
+  if (options.onEnqueued) {
+    await connectedPromise;
+    clearTimeout(connectGraceHandle);
+    if (cancelled) {
+      clearTimeout(timeoutHandle);
+      hooks.signal?.removeEventListener("abort", onExternalAbort);
+      waitController.abort();
+      await Promise.allSettled([eventLoopPromise]);
+      return {
+        settled: false,
+        timedOut: false,
+        cancelled: true,
+        outcome: "cancelled",
+        promptEnqueuedAt,
+        deniedPermissions,
+        latestActiveJobs: [],
+      };
+    }
+    const enq = await options.onEnqueued(waitController.signal, resolveConnected);
+    if ("cancelledBeforeSend" in enq) {
+      clearTimeout(timeoutHandle);
+      hooks.signal?.removeEventListener("abort", onExternalAbort);
+      waitController.abort();
+      await Promise.allSettled([eventLoopPromise]);
+      return {
+        settled: false,
+        timedOut: false,
+        cancelled: true,
+        outcome: "cancelled",
+        promptEnqueuedAt,
+        deniedPermissions,
+        latestActiveJobs: [],
+      };
+    }
+    promptEnqueuedAt = enq.promptEnqueuedAt;
+    sawRunningOrEnqueued = true;
+  } else {
+    clearTimeout(connectGraceHandle);
+  }
+
+  let tick = 0;
+  const startedAt = Date.now();
+  const requireTurnAssistant = options.onEnqueued !== undefined;
+
+  const pollLoopPromise = (async (): Promise<void> => {
+    while (!waitController.signal.aborted && !settled) {
+      await delay(deps.pollIntervalMs, waitController.signal);
+      if (waitController.signal.aborted || settled) break;
+      tick++;
+
+      try {
+        const pendingPerms = await client.permission.list({ sessionID }).catch(() => []);
+        for (const req of pendingPerms) {
+          await resolvePermission(req);
+        }
+
+        const activeMap = await client.session.active();
+        const isStillActive = Object.prototype.hasOwnProperty.call(activeMap, sessionID);
+        const activeJobs = await listActiveBackgroundJobs(
+          client,
+          sessionID,
+          deps.getSecrets(),
+          activeMap,
+        );
+        await bgTracker.record(activeJobs);
+
+        if (hooks.onProgress) {
+          const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+          const bgHint =
+            activeJobs.length > 0
+              ? ` (${activeJobs.length} background job${activeJobs.length === 1 ? "" : "s"}: ${activeJobs[0]?.label ?? "running"})`
+              : "";
+          const prefix = requireTurnAssistant
+            ? `OpenCode session ${sessionID} still running`
+            : `Waiting for OpenCode session ${sessionID}`;
+          await hooks.onProgress(tick, `${prefix}${bgHint} (${elapsedSec}s elapsed)…`);
+        }
+
+        if (!isStillActive && activeJobs.length === 0) {
+          const [sessionSnap, recent] = await Promise.all([
+            client.session.get({ sessionID }),
+            client.message.list({ sessionID, limit: 10, order: "desc" }),
+          ]);
+          if (deriveSessionState(sessionSnap, false, false) === "running") {
+            continue;
+          }
+          const newestAssistant = recent.data.find(
+            (m): m is SessionMessageAssistant =>
+              m.type === "assistant" &&
+              (!requireTurnAssistant || m.time.created >= promptEnqueuedAt),
+          );
+          if (bgTracker.isInHandoffGrace(newestAssistant, deps.bgHandoffGraceMs)) {
+            continue;
+          }
+          if (!requireTurnAssistant && newestAssistant === undefined) {
+            settled = true;
+            waitController.abort();
+            break;
+          }
+          if (
+            newestAssistant !== undefined &&
+            newestAssistant.time.completed !== undefined &&
+            newestAssistant.finish !== "tool-calls" &&
+            newestAssistant.retry === undefined
+          ) {
+            if (newestAssistant.error !== undefined) {
+              if (requireTurnAssistant && sessionSnap.outcome !== "failed") {
+                continue;
+              }
+              outcome = "failed";
+              executionError = newestAssistant.error.message;
+            } else {
+              outcome = "completed";
+            }
+            settled = true;
+            waitController.abort();
+            break;
+          }
+        }
+      } catch (error) {
+        deps.logger.debug("Polling heartbeat check encountered transient error", {
+          session_id: sessionID,
+          error: formatSafeError(error, deps.getSecrets()),
+        });
+      }
+    }
+  })();
+
+  await Promise.allSettled([eventLoopPromise, pollLoopPromise]);
+  clearTimeout(timeoutHandle);
+  hooks.signal?.removeEventListener("abort", onExternalAbort);
+
+  return {
+    settled,
+    timedOut,
+    cancelled,
+    outcome,
+    ...(executionError !== undefined ? { executionError } : {}),
+    promptEnqueuedAt,
+    deniedPermissions,
+    latestActiveJobs: bgTracker.getLatestJobs(),
+  };
+}
+
+export async function enqueueAndWaitForPrompt(
+  client: OpenCodeClient,
+  options: {
+    readonly sessionID: string;
+    readonly promptText: string;
+    readonly timeoutMs: number;
+    readonly includeDiff: boolean;
+    readonly effectiveMode: PermissionMode;
+    readonly hooks: PromptProgressHooks;
+  },
+  deps: WaiterDeps,
+): Promise<PromptSessionResult> {
+  const { sessionID, promptText, timeoutMs, includeDiff, effectiveMode, hooks } = options;
+
+  let promptSent = false;
+  const loop = await runUnifiedWaitLoop({
+    client,
+    sessionID,
+    waitMs: timeoutMs,
+    effectiveMode,
+    hooks,
+    deps,
+    onEnqueued: async () => {
+      const inboxItem = await client.session.prompt({ sessionID, text: promptText });
+      promptSent = true;
+      return { promptEnqueuedAt: inboxItem.time.created };
+    },
+  });
+
+  if (loop.cancelled && !loop.settled) {
+    return {
+      session_id: sessionID,
+      status: "cancelled",
+      ...(loop.deniedPermissions.length > 0 ? { denied_permissions: loop.deniedPermissions } : {}),
+      note: promptSent
+        ? "MCP client cancelled waiting. The OpenCode session may still be running; use opencode_session_status or opencode_abort."
+        : "Request cancelled before prompt was sent.",
+    };
+  }
+
+  if (loop.timedOut && !loop.settled) {
+    const [currentSession, activeJobs] = await Promise.all([
+      client.session.get({ sessionID }).catch(() => undefined),
+      listActiveBackgroundJobs(client, sessionID, deps.getSecrets(), undefined, true).catch(
+        () => loop.latestActiveJobs,
+      ),
+    ]);
+    const modelStr = formatModelRef(currentSession?.model);
+    const bgDetail =
+      activeJobs.length > 0
+        ? ` (${activeJobs.length} active background job${activeJobs.length === 1 ? "" : "s"}: ${activeJobs.map((j) => `[${j.kind}] ${j.label}${j.current_activity ? ` — ${j.current_activity}` : ""}`).join("; ")})`
+        : "";
+    return {
+      session_id: sessionID,
+      status: "running",
+      ...(modelStr !== undefined ? { model: modelStr } : {}),
+      ...(currentSession?.agent !== undefined ? { agent: currentSession.agent } : {}),
+      ...(loop.deniedPermissions.length > 0 ? { denied_permissions: loop.deniedPermissions } : {}),
+      ...(activeJobs.length > 0 ? { active_background_jobs: activeJobs } : {}),
+      note: `OpenCode is still processing after ${Math.round(timeoutMs / 1000)}s${bgDetail} and was NOT aborted. Call opencode_session_status with session_id="${sessionID}" and wait_ms (e.g. 240000) to wait silently until completion (returns immediately when done; do not send a duplicate prompt), or call opencode_abort to stop it.`,
+    };
+  }
+
+  const [sessionInfo, messagesRes, diffRaw] = await Promise.all([
+    client.session.get({ sessionID }),
+    client.message.list({ sessionID, limit: 30, order: "desc" }),
+    includeDiff ? client.session.diff({ sessionID }).catch(() => []) : Promise.resolve(undefined),
+  ]);
+
+  const secrets = deps.getSecrets();
+  const turnAssistantsDesc = messagesRes.data.filter(
+    (m): m is SessionMessageAssistant =>
+      m.type === "assistant" && m.time.created >= loop.promptEnqueuedAt,
+  );
+
+  const aggregatedTools = new Set<string>();
+  for (const msg of [...turnAssistantsDesc].reverse()) {
+    for (const toolName of extractAssistantContent(msg, secrets).toolsUsed) {
+      aggregatedTools.add(toolName);
+    }
+  }
+
+  const finalAssistant =
+    turnAssistantsDesc.find(
+      (m) =>
+        m.error === undefined &&
+        m.time.completed !== undefined &&
+        extractAssistantContent(m, secrets).text.length > 0,
+    ) ??
+    turnAssistantsDesc[0] ??
+    messagesRes.data.find((m): m is SessionMessageAssistant => m.type === "assistant");
+
+  let responseText: string | undefined;
+  let responseTruncated: boolean | undefined;
+  let outcome = loop.outcome;
+  let executionError = loop.executionError;
+  const toolsUsed: readonly string[] | undefined =
+    aggregatedTools.size > 0 ? [...aggregatedTools] : undefined;
+
+  if (finalAssistant !== undefined) {
+    const extracted = extractAssistantContent(finalAssistant, secrets);
+    const safeText = redactSecrets(extracted.text, secrets);
+    const truncated = truncateText(safeText, deps.config.maxMessageChars);
+    responseText = truncated.text;
+    responseTruncated = truncated.truncated;
+    if (executionError === undefined && finalAssistant.error !== undefined) {
+      executionError = redactSecrets(finalAssistant.error.message, secrets);
+      outcome = "failed";
+    }
+  }
+
+  const diffSummary =
+    diffRaw !== undefined ? formatCompactDiff(diffRaw, deps.config.maxDiffChars) : undefined;
+  const modelStr = formatModelRef(finalAssistant?.model ?? sessionInfo.model);
+  const agentStr = finalAssistant?.agent ?? sessionInfo.agent;
+
+  return {
+    session_id: sessionID,
+    status: outcome,
+    ...(modelStr !== undefined ? { model: modelStr } : {}),
+    ...(agentStr !== undefined ? { agent: agentStr } : {}),
+    ...(responseText !== undefined ? { response: responseText } : {}),
+    ...(responseTruncated !== undefined ? { response_truncated: responseTruncated } : {}),
+    ...(toolsUsed !== undefined ? { tools_used: toolsUsed } : {}),
+    ...(executionError !== undefined ? { error: executionError } : {}),
+    ...(loop.deniedPermissions.length > 0 ? { denied_permissions: loop.deniedPermissions } : {}),
+    ...(diffSummary !== undefined ? { diff: diffSummary } : {}),
+  };
+}
+
+export async function waitUntilSessionSettles(
+  client: OpenCodeClient,
+  sessionID: string,
+  waitMs: number,
+  effectiveMode: PermissionMode,
+  hooks: PromptProgressHooks,
+  deps: WaiterDeps,
+): Promise<void> {
+  if (hooks.signal?.aborted) return;
+
+  const [initialInfo, initialActive] = await Promise.all([
+    client.session.get({ sessionID }),
+    client.session.active(),
+  ]);
+  const initialJobs = await listActiveBackgroundJobs(
+    client,
+    sessionID,
+    deps.getSecrets(),
+    initialActive,
+  );
+  const initialIsActive = Object.prototype.hasOwnProperty.call(initialActive, sessionID);
+  if (deriveSessionState(initialInfo, initialIsActive, initialJobs.length > 0) !== "running") {
+    return;
+  }
+
+  let initialLastAssistantId: string | undefined;
+  if (initialJobs.length > 0) {
+    const snap = await client.message
+      .list({ sessionID, limit: 6, order: "desc" })
+      .catch(() => ({ data: [] }));
+    const lastAsst = snap.data.find((m): m is SessionMessageAssistant => m.type === "assistant");
+    initialLastAssistantId = lastAsst?.id;
+  }
+
+  await runUnifiedWaitLoop({
+    client,
+    sessionID,
+    waitMs,
+    effectiveMode,
+    hooks,
+    deps,
+    initialSawBackgroundJobs: initialJobs.length > 0,
+    ...(initialLastAssistantId !== undefined ? { initialLastAssistantId } : {}),
+  });
+}

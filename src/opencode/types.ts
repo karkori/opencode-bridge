@@ -1,0 +1,209 @@
+import type { OpenCodeClient } from "@opencode/client";
+import type { PermissionMode } from "../config.js";
+import type {
+  ActiveBackgroundJob,
+  CompactDiffSummary,
+  CompactMessage,
+  CompactSessionSummary,
+  DeniedPermissionRecord,
+  SessionRunState,
+} from "../formatters.js";
+import type { BridgeDefaults, UpdateBridgeDefaultsInput } from "../preferences.js";
+
+export interface ListModelsParams {
+  readonly cwd?: string;
+  readonly provider?: string;
+  readonly include_agents?: boolean;
+}
+
+export interface CompactModelInfo {
+  readonly model: string;
+  readonly provider: string;
+  readonly name: string;
+  readonly status: string;
+  readonly variants: readonly string[];
+  readonly context_limit: number;
+  readonly output_limit: number;
+}
+
+export interface CompactProviderInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly activation: string;
+}
+
+export interface CompactAgentInfo {
+  readonly id: string;
+  readonly name: string;
+  readonly mode: string;
+  readonly description?: string;
+}
+
+export interface ListModelsResult {
+  readonly cwd: string;
+  readonly default_model?: string;
+  readonly bridge_defaults?: BridgeDefaults;
+  readonly providers: readonly CompactProviderInfo[];
+  readonly models: readonly CompactModelInfo[];
+  readonly filtered_out_count: number;
+  readonly agents?: readonly CompactAgentInfo[];
+}
+
+export interface ListSessionsParams {
+  readonly cwd?: string;
+  readonly search?: string;
+  readonly limit?: number;
+}
+
+export interface ListSessionsResult {
+  readonly sessions: readonly CompactSessionSummary[];
+  readonly active_count: number;
+}
+
+export interface CreateSessionParams {
+  readonly cwd: string;
+  readonly title?: string;
+  readonly model?: string;
+  readonly agent?: string;
+  readonly permission_mode?: "safe" | "readonly";
+}
+
+export interface CreateSessionResult {
+  readonly session_id: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly model?: string;
+  readonly agent?: string;
+  readonly permission_mode: PermissionMode;
+}
+
+export interface PromptSessionParams {
+  readonly session_id: string;
+  readonly prompt: string;
+  readonly model?: string;
+  readonly agent?: string;
+  readonly wait?: boolean;
+  readonly timeout_ms?: number;
+  readonly include_diff?: boolean;
+}
+
+export interface PromptProgressHooks {
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (progress: number, message: string) => Promise<void> | void;
+}
+
+export type PromptExecutionStatus =
+  | "completed"
+  | "running"
+  | "failed"
+  | "interrupted"
+  | "cancelled";
+
+export interface PromptSessionResult {
+  readonly session_id: string;
+  readonly status: PromptExecutionStatus;
+  readonly model?: string;
+  readonly agent?: string;
+  readonly response?: string;
+  readonly response_truncated?: boolean;
+  readonly tools_used?: readonly string[];
+  readonly error?: string;
+  readonly denied_permissions?: readonly DeniedPermissionRecord[];
+  readonly active_background_jobs?: readonly ActiveBackgroundJob[];
+  readonly diff?: CompactDiffSummary;
+  readonly note?: string;
+}
+
+export interface SessionStatusParams {
+  readonly session_id: string;
+  readonly messages_limit?: number;
+  readonly include_diff?: boolean;
+  readonly wait_ms?: number;
+}
+
+export interface SessionStatusResult {
+  readonly session_id: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly status: SessionRunState;
+  readonly model?: string;
+  readonly agent?: string;
+  readonly updated_at: string;
+  readonly pending_permissions: readonly {
+    readonly id: string;
+    readonly action: string;
+    readonly resources: readonly string[];
+  }[];
+  readonly active_background_jobs?: readonly ActiveBackgroundJob[];
+  readonly recent_messages: readonly CompactMessage[];
+  readonly diff?: CompactDiffSummary;
+}
+
+export interface ForkSessionParams {
+  readonly session_id: string;
+  readonly before_message_id?: string;
+}
+
+export interface ForkSessionResult {
+  readonly session_id: string;
+  readonly parent_session_id: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly model?: string;
+  readonly agent?: string;
+}
+
+export interface AbortSessionParams {
+  readonly session_id: string;
+}
+
+export interface AbortSessionResult {
+  readonly session_id: string;
+  readonly interrupted: boolean;
+  readonly cancelled_jobs?: number;
+  readonly interrupted_children?: readonly string[];
+}
+
+export interface SummarizeSessionParams {
+  readonly session_id: string;
+  readonly focus?: string;
+}
+
+export interface SummarizeSessionResult {
+  readonly session_id: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly model?: string;
+  readonly agent?: string;
+  readonly summary: string;
+  readonly generated_by_model: boolean;
+  readonly diff?: CompactDiffSummary;
+}
+
+export interface BridgeBackend {
+  listModels(params: ListModelsParams): Promise<ListModelsResult>;
+  listSessions(params: ListSessionsParams): Promise<ListSessionsResult>;
+  createSession(params: CreateSessionParams): Promise<CreateSessionResult>;
+  promptSession(
+    params: PromptSessionParams,
+    hooks?: PromptProgressHooks,
+  ): Promise<PromptSessionResult>;
+  getSessionStatus(
+    params: SessionStatusParams,
+    hooks?: PromptProgressHooks,
+  ): Promise<SessionStatusResult>;
+  forkSession(params: ForkSessionParams): Promise<ForkSessionResult>;
+  abortSession(params: AbortSessionParams): Promise<AbortSessionResult>;
+  summarizeSession(params: SummarizeSessionParams): Promise<SummarizeSessionResult>;
+  getBridgeDefaults(): Promise<BridgeDefaults>;
+  updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults>;
+  getActiveSecrets(): readonly (string | undefined)[];
+  close(): void;
+}
+
+export interface OpenCodeBridgeServiceOverrides {
+  readonly client?: OpenCodeClient;
+  readonly pollIntervalMs?: number;
+  readonly bgHandoffGraceMs?: number;
+  readonly abortSettleMs?: number;
+}

@@ -1,12 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { type ToolDeps, toToolError, toToolSuccess } from "./helpers.js";
+import { type ToolDeps, sessionIdSchema, toToolError, toToolSuccess } from "./helpers.js";
 
 const inputSchema = z.object({
-  session_id: z
-    .string()
-    .regex(/^ses_[A-Za-z0-9_-]{4,128}$/, "Must be an explicit OpenCode session ID (ses_...)")
-    .describe("Existing OpenCode session ID (ses_...) to fork."),
+  session_id: sessionIdSchema.describe("Existing OpenCode session ID (ses_...) to fork."),
   before_message_id: z
     .string()
     .optional()

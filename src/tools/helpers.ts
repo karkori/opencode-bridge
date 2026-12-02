@@ -3,6 +3,11 @@ import { z } from "zod";
 import { redactSecrets } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { BridgeBackend } from "../opencode-client.js";
+import { SESSION_ID_PATTERN } from "../security.js";
+
+export const sessionIdSchema = z
+  .string()
+  .regex(SESSION_ID_PATTERN, "Must be an explicit OpenCode session ID (ses_...)");
 
 export interface ToolDeps {
   readonly backend: BridgeBackend;
