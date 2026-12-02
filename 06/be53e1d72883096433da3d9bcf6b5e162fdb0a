@@ -1,0 +1,52 @@
+TODO.md
+  h_cf5ef453a1a9ed 134,136,139,142,148-149
+src/formatters.ts
+  h_cf5ef453a1a9ed 7,66-74,82-84,89-102,145-150,158-160
+src/opencode-client.ts
+  h_cf5ef453a1a9ed 9,249-250,253,257,260,268-270,280-288,293-295,488-495,504-506,588-634
+src/opencode/types.ts
+  h_cf5ef453a1a9ed 8,57-58,64-66,133-135,201-221,238-247
+src/tools/helpers.ts
+  h_cf5ef453a1a9ed 36-44
+src/tools/list-sessions.ts
+  h_cf5ef453a1a9ed 4,16-17,22-24,33-35,75-78,98-104
+src/tools/manage-session.ts
+  h_cf5ef453a1a9ed 13-32,36-45,48-115,118,126,131,143
+src/tools/session-status.ts
+  h_cf5ef453a1a9ed 11,45-47,163-165
+tests/unit/discovery-and-formatters.test.ts
+  h_cf5ef453a1a9ed 12-13,394-416
+tests/unit/mcp-server.test.ts
+  h_cf5ef453a1a9ed 114-134,249-280
+tests/unit/opencode-client.test.ts
+  h_cf5ef453a1a9ed 718-764
+ui/api.ts
+  h_cf5ef453a1a9ed 168-173,183-184,195,203-204,210-213,435-539,546,550-553
+ui/dom.ts
+  h_cf5ef453a1a9ed 69-100
+ui/panel.css
+  h_cf5ef453a1a9ed 507-553
+ui/panel.ts
+  h_cf5ef453a1a9ed 8,37,41-49
+ui/state.ts
+  h_cf5ef453a1a9ed 21-29,167-174,176-179,181-185
+ui/types.ts
+  h_cf5ef453a1a9ed 1-9,17-19,31,70-72,116-118,142-150
+ui/views/new-session.ts
+  h_cf5ef453a1a9ed 115,120-125
+ui/views/session-detail.ts
+  h_cf5ef453a1a9ed 4,7,10,15-24,43-45,57-90,100,130-134,141,160-175,179-208,213-218,221-226,229-255,322,327-332,367,390-409
+ui/views/sessions-list.ts
+  h_cf5ef453a1a9ed 1-14,30-38,105-115,184-195,206-207
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "06be53e1d72883096433da3d9bcf6b5e162fdb0a",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
