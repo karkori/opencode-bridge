@@ -12,10 +12,18 @@ import {
   resolveEffectivePermissionMode,
 } from "./security.js";
 
+export interface PromptPreset {
+  readonly id: string;
+  readonly label: string;
+  readonly prompt: string;
+  readonly permission_mode?: "safe" | "readonly";
+}
+
 export interface BridgeDefaults {
   readonly default_model?: string;
   readonly default_agent?: string;
   readonly default_permission_mode?: "safe" | "readonly";
+  readonly prompt_presets?: readonly PromptPreset[];
   readonly updated_at?: string;
 }
 
@@ -23,12 +31,21 @@ export interface UpdateBridgeDefaultsInput {
   readonly default_model?: string | null;
   readonly default_agent?: string | null;
   readonly default_permission_mode?: "safe" | "readonly" | null;
+  readonly prompt_presets?: readonly PromptPreset[] | null;
 }
+
+const promptPresetSchema = z.object({
+  id: z.string().trim().min(1).max(60),
+  label: z.string().trim().min(1).max(80),
+  prompt: z.string().trim().min(1).max(2000),
+  permission_mode: z.enum(["safe", "readonly"]).optional(),
+});
 
 const persistedDefaultsSchema = z.object({
   default_model: z.string().min(1).optional(),
   default_agent: z.string().min(1).optional(),
   default_permission_mode: z.enum(["safe", "readonly"]).optional(),
+  prompt_presets: z.array(promptPresetSchema).max(12).optional(),
   updated_at: z.string().optional(),
 });
 
@@ -36,12 +53,13 @@ export function resolveDefaultDataDir(
   env: NodeJS.ProcessEnv = process.env,
   cliDataDir?: string,
 ): string {
-  if (cliDataDir && cliDataDir.trim().length > 0) {
-    return cliDataDir.trim();
-  }
+  // Explicit env override takes precedence over --data-dir=${PLUGIN_DATA} so IDE and CLI can share one file
   const fromEnv = env["OPENCODE_BRIDGE_DATA_DIR"]?.trim();
   if (fromEnv && fromEnv.length > 0) {
     return fromEnv;
+  }
+  if (cliDataDir && cliDataDir.trim().length > 0) {
+    return cliDataDir.trim();
   }
   const xdgState = env["XDG_STATE_HOME"]?.trim();
   if (xdgState && xdgState.length > 0) {
@@ -97,6 +115,16 @@ export class PreferencesStore {
         ...(data.default_agent !== undefined ? { default_agent: data.default_agent } : {}),
         ...(data.default_permission_mode !== undefined
           ? { default_permission_mode: data.default_permission_mode }
+          : {}),
+        ...(data.prompt_presets !== undefined
+          ? {
+              prompt_presets: data.prompt_presets.map((p) => ({
+                id: p.id,
+                label: p.label,
+                prompt: p.prompt,
+                ...(p.permission_mode !== undefined ? { permission_mode: p.permission_mode } : {}),
+              })),
+            }
           : {}),
         ...(data.updated_at !== undefined ? { updated_at: data.updated_at } : {}),
       };
@@ -158,10 +186,27 @@ export class PreferencesStore {
       nextPermMode = patch.default_permission_mode;
     }
 
+    let nextPresets = current.prompt_presets;
+    if (patch.prompt_presets === null) {
+      nextPresets = undefined;
+    } else if (patch.prompt_presets !== undefined) {
+      const validated = z.array(promptPresetSchema).max(12).parse(patch.prompt_presets);
+      nextPresets =
+        validated.length > 0
+          ? validated.map((p) => ({
+              id: p.id,
+              label: p.label,
+              prompt: p.prompt,
+              ...(p.permission_mode !== undefined ? { permission_mode: p.permission_mode } : {}),
+            }))
+          : undefined;
+    }
+
     const updated: BridgeDefaults = {
       ...(nextModel !== undefined ? { default_model: nextModel } : {}),
       ...(nextAgent !== undefined ? { default_agent: nextAgent } : {}),
       ...(nextPermMode !== undefined ? { default_permission_mode: nextPermMode } : {}),
+      ...(nextPresets !== undefined ? { prompt_presets: nextPresets } : {}),
       updated_at: new Date().toISOString(),
     };
 

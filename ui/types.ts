@@ -77,10 +77,18 @@ export interface SessionStatusData {
   diff?: CompactDiffSummary;
 }
 
+export interface PromptPreset {
+  id: string;
+  label: string;
+  prompt: string;
+  permission_mode?: "safe" | "readonly";
+}
+
 export interface BridgeDefaults {
   default_model?: string;
   default_agent?: string;
   default_permission_mode?: "safe" | "readonly";
+  prompt_presets?: PromptPreset[];
   updated_at?: string;
 }
 
@@ -148,6 +156,9 @@ export interface UiState {
   confirmDeleteSessionId: string | null;
   handoffFocusOpen: boolean;
   handoffFocusDraft: string;
+  confirmRevertMessageId: string | null;
+  presetLabelDraft: string;
+  presetPromptDraft: string;
   searchQuery: string;
   workspaceFilter: string;
   statusFilter: StatusFilter;

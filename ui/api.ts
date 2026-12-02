@@ -12,7 +12,13 @@ import {
   state,
   syncDraftsFromDefaults,
 } from "./state";
-import type { CompactDiffSummary, ModelsData, SessionStatusData, SessionsData } from "./types";
+import type {
+  CompactDiffSummary,
+  ModelsData,
+  PromptPreset,
+  SessionStatusData,
+  SessionsData,
+} from "./types";
 
 export const app = new App({ name: "OpenCode Bridge", version: "0.1.0" }, {});
 
@@ -250,6 +256,7 @@ export async function saveBridgeDefaults(patch: {
   default_model?: string | null;
   default_agent?: string | null;
   default_permission_mode?: "safe" | "readonly" | null;
+  prompt_presets?: PromptPreset[] | null;
 }): Promise<void> {
   state.savingDefaults = true;
   state.error = null;
@@ -351,14 +358,20 @@ export async function handleSendPrompt(): Promise<void> {
   }
 }
 
-export async function handleForkSession(sessionId: string): Promise<void> {
+export async function handleForkSession(
+  sessionId: string,
+  beforeMessageId?: string,
+): Promise<void> {
   state.loading = true;
   state.error = null;
   requestRender();
   try {
     const res = await app.callServerTool({
       name: "opencode_fork_session",
-      arguments: { session_id: sessionId },
+      arguments: {
+        session_id: sessionId,
+        ...(beforeMessageId ? { before_message_id: beforeMessageId } : {}),
+      },
     });
     const err = extractError(res);
     if (err) {
@@ -534,6 +547,61 @@ export async function handleReconnectDaemon(): Promise<void> {
     state.loading = false;
     requestRender();
   }
+}
+
+export async function handleRevertSession(sessionId: string, messageId: string): Promise<void> {
+  state.error = null;
+  state.loading = true;
+  requestRender();
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: { action: "revert", session_id: sessionId, message_id: messageId, files: true },
+    });
+    const err = extractError(res);
+    if (err) {
+      state.error = err;
+    } else {
+      const payload = res.structuredContent as { reverted_files?: number } | undefined;
+      state.confirmRevertMessageId = null;
+      state.notice = `Reverted ${payload?.reverted_files ?? 0} file(s) to ${messageId}.`;
+      await openSessionDetail(sessionId);
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+  } finally {
+    state.loading = false;
+    requestRender();
+  }
+}
+
+export async function handleCancelJob(
+  sessionId: string,
+  jobId: string,
+  childSessionId?: string,
+): Promise<void> {
+  state.error = null;
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: {
+        action: "cancel_job",
+        session_id: sessionId,
+        job_id: jobId,
+        ...(childSessionId ? { child_session_id: childSessionId } : {}),
+      },
+    });
+    const err = extractError(res);
+    if (err) {
+      state.error = err;
+    } else {
+      state.notice = `Stopped background job ${jobId}.`;
+      await openSessionDetail(sessionId);
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+  }
+  requestRender();
 }
 
 export async function handleImportContext(sessionId: string, focus?: string): Promise<void> {

@@ -25,6 +25,16 @@ const outputSchema = z.object({
       default_model: z.string().optional(),
       default_agent: z.string().optional(),
       default_permission_mode: z.enum(["safe", "readonly"]).optional(),
+      prompt_presets: z
+        .array(
+          z.object({
+            id: z.string(),
+            label: z.string(),
+            prompt: z.string(),
+            permission_mode: z.enum(["safe", "readonly"]).optional(),
+          }),
+        )
+        .optional(),
       updated_at: z.string().optional(),
     })
     .optional(),

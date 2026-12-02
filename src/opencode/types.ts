@@ -219,6 +219,18 @@ export interface ReconnectDaemonResult {
   readonly source?: string;
 }
 
+export interface RevertSessionResult {
+  readonly session_id: string;
+  readonly message_id: string;
+  readonly reverted_files: number;
+}
+
+export interface CancelJobResult {
+  readonly session_id: string;
+  readonly job_id: string;
+  readonly cancelled: boolean;
+}
+
 export interface BridgeBackend {
   listModels(params: ListModelsParams): Promise<ListModelsResult>;
   listSessions(params: ListSessionsParams): Promise<ListSessionsResult>;
@@ -245,6 +257,16 @@ export interface BridgeBackend {
   }): Promise<ArchiveSessionResult>;
   deleteSession(params: { readonly session_id: string }): Promise<DeleteSessionResult>;
   reconnectDaemon(): Promise<ReconnectDaemonResult>;
+  revertSession(params: {
+    readonly session_id: string;
+    readonly message_id: string;
+    readonly files?: boolean;
+  }): Promise<RevertSessionResult>;
+  cancelJob(params: {
+    readonly session_id: string;
+    readonly job_id: string;
+    readonly child_session_id?: string;
+  }): Promise<CancelJobResult>;
   getBridgeDefaults(): Promise<BridgeDefaults>;
   updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults>;
   getActiveSecrets(): readonly (string | undefined)[];

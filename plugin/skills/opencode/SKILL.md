@@ -34,7 +34,11 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
    - `opencode_prompt` listens in real time (SSE) and **returns immediately the moment OpenCode finishes** — `timeout_ms` is only an upper ceiling (default 5 min), never a fixed delay. For builds, test suites, or deep tasks, omit `timeout_ms` (or pass up to `480000`) so the task finishes cleanly in a single turn.
    - If `opencode_prompt` still returns `status: "running"`, **do NOT spam the user with repeated short `schedule` timers** ("still running, checking again in 30s…") and **do NOT send a duplicate prompt**.
    - Instead, call `opencode_session_status({ session_id, wait_ms: 240000 })` to wait silently for completion (it also returns immediately the instant OpenCode finishes). Inspect `active_background_jobs` (`elapsed_seconds` and `current_activity`) — if a subagent looks genuinely stuck (e.g., looping or sleeping abnormally), inform the user clearly with that diagnostic and offer to abort (`opencode_abort`, which automatically cascades to child subagents and background jobs).
-7. **Report clearly to the user:**
+7. **Keep context lean & handle denied permissions:**
+   - For read-only reviews, Q&A, or analysis in a repository that already has unrelated local changes, pass `include_diff: false` to `opencode_prompt` and `opencode_session_status` to avoid flooding Antigravity's context window.
+   - If an existing session is not in the first 10 results of `opencode_list_sessions`, pass `search` and/or `limit: 40` (or `cursor`) instead of creating a duplicate session.
+   - If `denied_permissions` is non-empty in a response, explain clearly to the user which action was blocked by headless guardrails (`safe` / `readonly`) and suggest either adjusting the prompt or approving it in the OpenCode panel.
+8. **Report clearly to the user:**
    After every delegation turn, summarize:
    - `session_id` (`ses_...`)
    - Model and agent used

@@ -762,4 +762,49 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     await service.deleteSession({ session_id: "ses_parent1234" });
     expect(removeSpy).toHaveBeenCalledWith({ sessionID: "ses_parent1234" });
   });
+
+  it("stages and commits session revert and cancels individual background jobs", async () => {
+    const stageSpy = vi.fn().mockResolvedValue({
+      messageID: "msg_1",
+      files: [{ file: "src/a.ts", status: "modified", additions: 1, deletions: 1, patch: "" }],
+    });
+    const commitSpy = vi.fn().mockResolvedValue(undefined);
+    const jobCancelSpy = vi.fn().mockResolvedValue(undefined);
+    const childInterruptSpy = vi.fn().mockResolvedValue({ interrupted: true });
+
+    const fakeClient = {
+      session: {
+        revert: { stage: stageSpy, commit: commitSpy },
+        interrupt: childInterruptSpy,
+      },
+      experimental: {
+        job: { cancel: jobCancelSpy },
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+    });
+
+    const rev = await service.revertSession({
+      session_id: "ses_parent1234",
+      message_id: "msg_1",
+    });
+    expect(stageSpy).toHaveBeenCalledWith({
+      sessionID: "ses_parent1234",
+      messageID: "msg_1",
+      files: true,
+    });
+    expect(commitSpy).toHaveBeenCalledWith({ sessionID: "ses_parent1234" });
+    expect(rev.reverted_files).toBe(1);
+
+    const jobRes = await service.cancelJob({
+      session_id: "ses_parent1234",
+      job_id: "job_9",
+      child_session_id: "ses_child9",
+    });
+    expect(jobCancelSpy).toHaveBeenCalledWith({ id: "job_9" });
+    expect(childInterruptSpy).toHaveBeenCalledWith({ sessionID: "ses_child9" });
+    expect(jobRes.cancelled).toBe(true);
+  });
 });

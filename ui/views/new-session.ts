@@ -1,5 +1,6 @@
 import { handleCreateSession } from "../api";
 import { buildModelSelectorGrid } from "../components/model-selector";
+import { buildPromptPresetChips } from "../components/prompt-presets";
 import { el } from "../dom";
 import { getKnownWorkspaces, requestRender, state } from "../state";
 
@@ -123,7 +124,17 @@ export function renderNewSessionView(container: HTMLElement): void {
       void handleCreateSession(true);
     }
   });
-  promptLabel.append(promptArea);
+  promptLabel.append(
+    buildPromptPresetChips((preset) => {
+      state.newPrompt = preset.prompt;
+      promptArea.value = preset.prompt;
+      if (preset.permission_mode) {
+        state.newPermissionMode = preset.permission_mode;
+      }
+      requestRender();
+    }),
+    promptArea,
+  );
 
   const actions = el("div", "row");
   const createEmptyBtn = el("button", "btn", "Create Empty Session");

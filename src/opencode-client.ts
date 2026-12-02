@@ -632,4 +632,71 @@ export class OpenCodeBridgeService implements BridgeBackend {
       ...(this.endpoint?.source !== undefined ? { source: this.endpoint.source } : {}),
     };
   }
+
+  async revertSession(params: {
+    readonly session_id: string;
+    readonly message_id: string;
+    readonly files?: boolean;
+  }): Promise<{
+    readonly session_id: string;
+    readonly message_id: string;
+    readonly reverted_files: number;
+  }> {
+    const sessionID = assertValidSessionId(params.session_id);
+    const messageID = params.message_id.trim();
+    if (messageID.length === 0) {
+      throw new Error("message_id must be non-empty.");
+    }
+    return this.withClient(async (client) => {
+      const staged = await client.session.revert.stage({
+        sessionID,
+        messageID,
+        files: params.files ?? true,
+      });
+      await client.session.revert.commit({ sessionID });
+      return {
+        session_id: sessionID,
+        message_id: messageID,
+        reverted_files: staged.files?.length ?? 0,
+      };
+    });
+  }
+
+  async cancelJob(params: {
+    readonly session_id: string;
+    readonly job_id: string;
+    readonly child_session_id?: string;
+  }): Promise<{
+    readonly session_id: string;
+    readonly job_id: string;
+    readonly cancelled: boolean;
+  }> {
+    const sessionID = assertValidSessionId(params.session_id);
+    const jobID = params.job_id.trim();
+    if (jobID.length === 0) {
+      throw new Error("job_id must be non-empty.");
+    }
+    const childSessionID = params.child_session_id
+      ? assertValidSessionId(params.child_session_id)
+      : undefined;
+
+    return this.withClient(async (client) => {
+      const jobCancelled =
+        (await client.experimental?.job
+          ?.cancel({ id: jobID })
+          .then(() => true)
+          .catch(() => false)) ?? false;
+      const childInterrupted = childSessionID
+        ? await client.session
+            .interrupt({ sessionID: childSessionID })
+            .then((r) => r.interrupted)
+            .catch(() => false)
+        : false;
+      return {
+        session_id: sessionID,
+        job_id: jobID,
+        cancelled: jobCancelled || childInterrupted,
+      };
+    });
+  }
 }

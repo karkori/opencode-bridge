@@ -132,6 +132,18 @@ function createStubBackend(): BridgeBackend {
         version: "2.4.3",
         source: "service.json",
       }),
+    revertSession: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        message_id: params.message_id,
+        reverted_files: 2,
+      }),
+    cancelJob: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        job_id: params.job_id,
+        cancelled: true,
+      }),
     getBridgeDefaults: () => Promise.resolve({}),
     updateBridgeDefaults: (patch) =>
       Promise.resolve({
@@ -276,6 +288,22 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
     });
     expect(
       (reconnectRes.result?.["structuredContent"] as Record<string, unknown>)["connected"],
+    ).toBe(true);
+
+    const revertRes = await rpcCall(clientTransport, 29, "tools/call", {
+      name: "opencode_manage_session",
+      arguments: { action: "revert", session_id: "ses_created999", message_id: "msg_1" },
+    });
+    expect(
+      (revertRes.result?.["structuredContent"] as Record<string, unknown>)["reverted_files"],
+    ).toBe(2);
+
+    const cancelJobRes = await rpcCall(clientTransport, 30, "tools/call", {
+      name: "opencode_manage_session",
+      arguments: { action: "cancel_job", session_id: "ses_created999", job_id: "job_1" },
+    });
+    expect(
+      (cancelJobRes.result?.["structuredContent"] as Record<string, unknown>)["cancelled"],
     ).toBe(true);
 
     const summarizeRes = await rpcCall(clientTransport, 23, "tools/call", {

@@ -17,7 +17,10 @@ afterEach(async () => {
 });
 
 describe("PreferencesStore", () => {
-  it("resolves data dir from CLI arg, env override, or XDG fallback", () => {
+  it("resolves data dir from env override, CLI arg, or XDG fallback", () => {
+    expect(resolveDefaultDataDir({ OPENCODE_BRIDGE_DATA_DIR: "/custom/env" }, "/custom/cli")).toBe(
+      "/custom/env",
+    );
     expect(resolveDefaultDataDir({}, "/custom/cli")).toBe("/custom/cli");
     expect(resolveDefaultDataDir({ OPENCODE_BRIDGE_DATA_DIR: "/custom/env" })).toBe("/custom/env");
     expect(resolveDefaultDataDir({ XDG_STATE_HOME: "/xdg/state" })).toBe(
@@ -110,5 +113,22 @@ describe("PreferencesStore", () => {
     const finalPrefs = await store1.load();
     expect(finalPrefs.default_agent).toBe("build");
     expect(finalPrefs.default_permission_mode).toBe("readonly");
+
+    // Persist custom prompt_presets
+    const withPresets = await store1.update(
+      {
+        prompt_presets: [
+          {
+            id: "p1",
+            label: "Lint check",
+            prompt: "Run npm run lint",
+            permission_mode: "safe",
+          },
+        ],
+      },
+      cfg,
+    );
+    expect(withPresets.prompt_presets).toHaveLength(1);
+    expect((await store2.load()).prompt_presets?.[0]?.label).toBe("Lint check");
   });
 });

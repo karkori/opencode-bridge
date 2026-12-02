@@ -6,12 +6,15 @@ import {
   handleImportContext,
   handleRenameSession,
   handleReplyPermission,
+  handleRevertSession,
   handleSendPrompt,
   handleSetSessionArchived,
   refreshSessions,
   stopSessionPolling,
 } from "../api";
 import { buildModelSelectorGrid } from "../components/model-selector";
+import { buildPromptPresetChips } from "../components/prompt-presets";
+import { buildSubagentInspector } from "../components/subagent-inspector";
 import {
   copyToClipboard,
   createStatusPill,
@@ -28,6 +31,7 @@ let mountedSessionId: string | null = null;
 const openDiffFiles = new Set<string>();
 let navSlot: HTMLElement | null = null;
 let summarySlot: HTMLElement | null = null;
+let jobsSlot: HTMLElement | null = null;
 let permissionsSlot: HTMLElement | null = null;
 let diffsSlot: HTMLElement | null = null;
 let messagesSlot: HTMLElement | null = null;
@@ -253,22 +257,6 @@ function buildDetailSummary(detail: SessionStatusData): HTMLElement {
     summaryCard.append(focusBar);
   }
 
-  if (detail.active_background_jobs && detail.active_background_jobs.length > 0) {
-    const jobsRow = el("div", "meta-line");
-    for (const job of detail.active_background_jobs) {
-      const elapsed = job.elapsed_seconds !== undefined ? ` (${job.elapsed_seconds}s)` : "";
-      const badge = el("span", "pill pill-running");
-      if (job.current_activity) {
-        badge.title = job.current_activity;
-      }
-      badge.append(
-        el("span", "status-dot"),
-        document.createTextNode(`${job.kind}: ${job.label}${elapsed}`),
-      );
-      jobsRow.append(badge);
-    }
-    summaryCard.append(jobsRow);
-  }
   return summaryCard;
 }
 
@@ -338,7 +326,15 @@ function buildDetailComposer(detail: SessionStatusData): HTMLElement {
   sendBtn.addEventListener("click", () => void handleSendPrompt());
   sendRow.append(sendBtn);
 
-  composer.append(textarea, sendRow);
+  composer.append(
+    buildPromptPresetChips((preset) => {
+      state.promptDraft = preset.prompt;
+      textarea.value = preset.prompt;
+      textarea.focus();
+    }),
+    textarea,
+    sendRow,
+  );
   return composer;
 }
 
@@ -400,6 +396,34 @@ function buildDetailMessages(detail: SessionStatusData): HTMLElement {
       copyBtn.addEventListener("click", () => copyToClipboard(m.text, copyBtn, "Copy"));
       right.append(copyBtn);
     }
+    const forkHereBtn = el("button", "btn btn-sm", "Fork here");
+    forkHereBtn.title = "Fork session before this message";
+    forkHereBtn.addEventListener("click", () => void handleForkSession(detail.session_id, m.id));
+    right.append(forkHereBtn);
+
+    if (detail.diff && detail.diff.files_changed > 0) {
+      if (state.confirmRevertMessageId === m.id) {
+        const confirmRevBtn = el("button", "btn btn-sm btn-danger", "Confirm revert");
+        confirmRevBtn.addEventListener(
+          "click",
+          () => void handleRevertSession(detail.session_id, m.id),
+        );
+        const cancelRevBtn = el("button", "btn btn-sm", "Cancel");
+        cancelRevBtn.addEventListener("click", () => {
+          state.confirmRevertMessageId = null;
+          requestRender();
+        });
+        right.append(confirmRevBtn, cancelRevBtn);
+      } else {
+        const revertBtn = el("button", "btn btn-sm btn-danger", "Revert");
+        revertBtn.title = "Revert file changes to this message";
+        revertBtn.addEventListener("click", () => {
+          state.confirmRevertMessageId = m.id;
+          requestRender();
+        });
+        right.append(revertBtn);
+      }
+    }
 
     header.append(left, right);
     item.append(header);
@@ -416,6 +440,9 @@ function buildDetailMessages(detail: SessionStatusData): HTMLElement {
 function fillDynamicSlots(detail: SessionStatusData): void {
   navSlot?.replaceChildren(buildDetailNav(detail));
   summarySlot?.replaceChildren(buildDetailSummary(detail));
+  const inspectorCard = buildSubagentInspector(detail);
+  if (inspectorCard) jobsSlot?.replaceChildren(inspectorCard);
+  else jobsSlot?.replaceChildren();
   const permsCard = buildPendingPermissionsCard(detail);
   if (permsCard) permissionsSlot?.replaceChildren(permsCard);
   else permissionsSlot?.replaceChildren();
@@ -431,6 +458,7 @@ export function patchSessionDetail(): boolean {
   if (
     !navSlot?.isConnected ||
     !summarySlot?.isConnected ||
+    !jobsSlot?.isConnected ||
     !permissionsSlot?.isConnected ||
     !diffsSlot?.isConnected ||
     !messagesSlot?.isConnected
@@ -455,6 +483,7 @@ export function renderSessionDetail(container: HTMLElement): void {
 
   navSlot = el("div");
   summarySlot = el("div");
+  jobsSlot = el("div");
   permissionsSlot = el("div");
   diffsSlot = el("div");
   messagesSlot = el("div");
@@ -463,6 +492,7 @@ export function renderSessionDetail(container: HTMLElement): void {
   container.append(
     navSlot,
     summarySlot,
+    jobsSlot,
     permissionsSlot,
     buildDetailComposer(detail),
     diffsSlot,

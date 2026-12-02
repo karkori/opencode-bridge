@@ -159,17 +159,17 @@ ui/
 
 > **Meta:** Flujos diferenciales de ingeniería entre Antigravity y OpenCode.
 
-- [ ] **"Fork from here" por mensaje + Revert seguro**
+- [x] **"Fork from here" por mensaje + Revert seguro**
   - Botón en cada mensaje del historial para bifurcar exactamente antes de ese turno (`before_message_id` ya soportado por `opencode_fork_session`).
   - Acción app-only de `revert` (`client.session.revert`) para deshacer cambios de archivo de un experimento fallido.
-- [ ] **Inspector de subagentes en vivo**
+- [x] **Inspector de subagentes en vivo**
   - Panel expandible dentro de `session-detail.ts` para ver `current_activity` en tiempo real, tiempo transcurrido, abrir la sesión hija en modo lectura o abortar un subagente concreto.
-- [ ] **Quick Prompt Presets**
+- [x] **Quick Prompt Presets**
   - Chips de 1 clic en el compositor (_Review uncommitted diff_, _Run tests & report_, _Architecture plan — readonly_).
   - Soporte para guardar/editar presets propios en `preferences.json`.
-- [ ] **Optimización de `SKILL.md` v2 y sincronización IDE ↔ `agy` CLI**
+- [x] **Optimización de `SKILL.md` v2 y sincronización IDE ↔ `agy` CLI**
   - Documentar en `plugin/skills/opencode/SKILL.md` el uso de `include_diff: false` en revisiones/preguntas (ahorro de contexto), uso de `search` en `opencode_list_sessions` y manejo claro de `denied_permissions`.
-  - Evaluar soporte opcional de ruta XDG compartida para `preferences.json` entre Antigravity IDE y `agy` CLI.
+  - Evaluar soporte opcional de ruta XDG compartida para `preferences.json` entre Antigravity IDE y `agy` CLI (`OPENCODE_BRIDGE_DATA_DIR` priorizado sobre `--data-dir=${PLUGIN_DATA}`).
 
 ---
 

@@ -111,21 +111,21 @@ Open **OpenCode** from the side pane menu (`Plugins > OpenCode` / `+`) or the le
 
 Zero configuration is required for local macOS/Linux usage. All overrides are optional (see [`.env.example`](./.env.example)):
 
-| Variable                     | Default                                          | Description                                                                                                              |
-| :--------------------------- | :----------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------- |
-| `OPENCODE_BASE_URL`          | _(auto-discovered)_                              | Override OpenCode server URL (e.g. remote server).                                                                       |
-| `OPENCODE_USERNAME`          | `opencode`                                       | HTTP Basic auth username when using `OPENCODE_BASE_URL`.                                                                 |
-| `OPENCODE_PASSWORD`          | _(from `service.json`)_                          | HTTP Basic auth password when using `OPENCODE_BASE_URL`.                                                                 |
-| `OPENCODE_SERVICE_FILE`      | `$XDG_STATE_HOME/opencode/service.json`          | Custom path to OpenCode's service state file.                                                                            |
-| `OPENCODE_BRIDGE_DATA_DIR`   | `--data-dir` / `$XDG_STATE_HOME/opencode-bridge` | Directory for persistent `preferences.json`.                                                                             |
-| `OPENCODE_AUTO_START`        | `false`                                          | Set `true` to auto-start `opencode serve --service` if no daemon is active.                                              |
-| `OPENCODE_ALLOWED_MODELS`    | _(all)_                                          | Comma-separated allowlist with `*` wildcards (e.g. `github-copilot/*,opencode-go/deepseek-*`).                           |
-| `OPENCODE_BLOCKED_MODELS`    | _(none)_                                         | Comma-separated blocklist with `*` wildcards (takes precedence over allowlist).                                          |
-| `OPENCODE_PERMISSION_MODE`   | `safe`                                           | Headless permission ceiling: `safe`, `readonly`, or `auto`.                                                              |
-| `OPENCODE_PROMPT_TIMEOUT_MS` | `300000`                                         | Max wait budget per `opencode_prompt` call (ms). Returns immediately on completion; never aborts OpenCode on expiration. |
-| `OPENCODE_MAX_DIFF_CHARS`    | `12000`                                          | Maximum characters returned in compact session diffs.                                                                    |
-| `OPENCODE_MAX_MESSAGE_CHARS` | `8000`                                           | Maximum characters per message excerpt / summary.                                                                        |
-| `OPENCODE_LOG_LEVEL`         | `info`                                           | Diagnostic log level written strictly to `stderr` (`error` \| `warn` \| `info` \| `debug`).                              |
+| Variable                     | Default                                          | Description                                                                                                                  |
+| :--------------------------- | :----------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------- |
+| `OPENCODE_BASE_URL`          | _(auto-discovered)_                              | Override OpenCode server URL (e.g. remote server).                                                                           |
+| `OPENCODE_USERNAME`          | `opencode`                                       | HTTP Basic auth username when using `OPENCODE_BASE_URL`.                                                                     |
+| `OPENCODE_PASSWORD`          | _(from `service.json`)_                          | HTTP Basic auth password when using `OPENCODE_BASE_URL`.                                                                     |
+| `OPENCODE_SERVICE_FILE`      | `$XDG_STATE_HOME/opencode/service.json`          | Custom path to OpenCode's service state file.                                                                                |
+| `OPENCODE_BRIDGE_DATA_DIR`   | `--data-dir` / `$XDG_STATE_HOME/opencode-bridge` | Directory for persistent `preferences.json` (overrides `--data-dir=${PLUGIN_DATA}` so IDE and `agy` CLI can share defaults). |
+| `OPENCODE_AUTO_START`        | `false`                                          | Set `true` to auto-start `opencode serve --service` if no daemon is active.                                                  |
+| `OPENCODE_ALLOWED_MODELS`    | _(all)_                                          | Comma-separated allowlist with `*` wildcards (e.g. `github-copilot/*,opencode-go/deepseek-*`).                               |
+| `OPENCODE_BLOCKED_MODELS`    | _(none)_                                         | Comma-separated blocklist with `*` wildcards (takes precedence over allowlist).                                              |
+| `OPENCODE_PERMISSION_MODE`   | `safe`                                           | Headless permission ceiling: `safe`, `readonly`, or `auto`.                                                                  |
+| `OPENCODE_PROMPT_TIMEOUT_MS` | `300000`                                         | Max wait budget per `opencode_prompt` call (ms). Returns immediately on completion; never aborts OpenCode on expiration.     |
+| `OPENCODE_MAX_DIFF_CHARS`    | `12000`                                          | Maximum characters returned in compact session diffs.                                                                        |
+| `OPENCODE_MAX_MESSAGE_CHARS` | `8000`                                           | Maximum characters per message excerpt / summary.                                                                            |
+| `OPENCODE_LOG_LEVEL`         | `info`                                           | Diagnostic log level written strictly to `stderr` (`error` \| `warn` \| `info` \| `debug`).                                  |
 
 ### Headless Permission Modes
 

@@ -2,6 +2,13 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { type ToolDeps, toToolError, toToolSuccess } from "./helpers.js";
 
+const presetSchema = z.object({
+  id: z.string().trim().min(1).max(60),
+  label: z.string().trim().min(1).max(80),
+  prompt: z.string().trim().min(1).max(2000),
+  permission_mode: z.enum(["safe", "readonly"]).optional(),
+});
+
 const inputSchema = z.object({
   default_model: z
     .string()
@@ -22,12 +29,19 @@ const inputSchema = z.object({
     .describe(
       "Pin default permission mode ('safe' | 'readonly') for new sessions, or null to clear.",
     ),
+  prompt_presets: z
+    .array(presetSchema)
+    .max(12)
+    .nullable()
+    .optional()
+    .describe("Custom quick prompt presets saved in preferences.json, or null to clear."),
 });
 
 const outputSchema = z.object({
   default_model: z.string().optional(),
   default_agent: z.string().optional(),
   default_permission_mode: z.enum(["safe", "readonly"]).optional(),
+  prompt_presets: z.array(presetSchema).optional(),
   updated_at: z.string().optional(),
 });
 
@@ -65,6 +79,21 @@ export function registerSetDefaultsTool(server: McpServer, deps: ToolDeps): void
           ...(args.default_permission_mode !== undefined
             ? { default_permission_mode: args.default_permission_mode }
             : {}),
+          ...(args.prompt_presets !== undefined
+            ? {
+                prompt_presets:
+                  args.prompt_presets === null
+                    ? null
+                    : args.prompt_presets.map((p) => ({
+                        id: p.id,
+                        label: p.label,
+                        prompt: p.prompt,
+                        ...(p.permission_mode !== undefined
+                          ? { permission_mode: p.permission_mode }
+                          : {}),
+                      })),
+              }
+            : {}),
         });
 
         const summary = [
@@ -79,6 +108,9 @@ export function registerSetDefaultsTool(server: McpServer, deps: ToolDeps): void
           ...(updated.default_agent !== undefined ? { default_agent: updated.default_agent } : {}),
           ...(updated.default_permission_mode !== undefined
             ? { default_permission_mode: updated.default_permission_mode }
+            : {}),
+          ...(updated.prompt_presets !== undefined
+            ? { prompt_presets: updated.prompt_presets.map((p) => ({ ...p })) }
             : {}),
           ...(updated.updated_at !== undefined ? { updated_at: updated.updated_at } : {}),
         });

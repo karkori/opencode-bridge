@@ -211,6 +211,62 @@ export function renderModelsView(container: HTMLElement): void {
   });
 
   toolbar.append(search, providerSelect);
-  container.append(toolbar, modelListContainer);
+  container.append(toolbar, renderPresetsManagerCard(), modelListContainer);
   renderModelCardsInto(modelListContainer, data);
+}
+
+function renderPresetsManagerCard(): HTMLElement {
+  const card = el("div", "card");
+  card.append(el("div", "title-text", "Quick Prompt Presets"));
+  const custom = state.bridgeDefaults.prompt_presets ?? [];
+
+  if (custom.length > 0) {
+    const list = el("div", "chip-row");
+    for (const preset of custom) {
+      const removeBtn = el("button", "chip", `${preset.label} ✕`);
+      removeBtn.title = `Remove preset: ${preset.prompt}`;
+      removeBtn.disabled = state.savingDefaults;
+      removeBtn.addEventListener("click", () => {
+        const next = custom.filter((p) => p.id !== preset.id);
+        void saveBridgeDefaults({ prompt_presets: next.length > 0 ? next : null });
+      });
+      list.append(removeBtn);
+    }
+    card.append(list);
+  } else {
+    card.append(
+      el("div", "muted", "No custom presets yet. Built-in presets are always available."),
+    );
+  }
+
+  const row = el("div", "toolbar");
+  const labelInput = el("input", "input");
+  labelInput.placeholder = "Preset label…";
+  labelInput.value = state.presetLabelDraft;
+  labelInput.addEventListener("input", () => {
+    state.presetLabelDraft = labelInput.value;
+  });
+
+  const promptInput = el("input", "input input-grow");
+  promptInput.placeholder = "Preset prompt text…";
+  promptInput.value = state.presetPromptDraft;
+  promptInput.addEventListener("input", () => {
+    state.presetPromptDraft = promptInput.value;
+  });
+
+  const addBtn = el("button", "btn btn-sm btn-primary", "Add Preset");
+  addBtn.disabled = state.savingDefaults;
+  addBtn.addEventListener("click", () => {
+    const label = state.presetLabelDraft.trim();
+    const prompt = state.presetPromptDraft.trim();
+    if (!label || !prompt) return;
+    const id = `custom-${Date.now()}`;
+    state.presetLabelDraft = "";
+    state.presetPromptDraft = "";
+    void saveBridgeDefaults({ prompt_presets: [...custom, { id, label, prompt }] });
+  });
+
+  row.append(labelInput, promptInput, addBtn);
+  card.append(row);
+  return card;
 }

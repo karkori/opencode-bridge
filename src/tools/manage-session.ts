@@ -30,10 +30,33 @@ const inputSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("reconnect"),
   }),
+  z.object({
+    action: z.literal("revert"),
+    session_id: sessionIdSchema.describe("Explicit OpenCode session ID (ses_...)."),
+    message_id: z.string().trim().min(1).describe("Message ID to revert to."),
+    files: z.boolean().optional().describe("Revert file changes (default: true)."),
+  }),
+  z.object({
+    action: z.literal("cancel_job"),
+    session_id: sessionIdSchema.describe("Parent OpenCode session ID (ses_...)."),
+    job_id: z.string().trim().min(1).describe("Background job ID to cancel."),
+    child_session_id: sessionIdSchema
+      .optional()
+      .describe("Optional child subagent session ID to interrupt."),
+  }),
 ]);
 
 const outputSchema = z.object({
-  action: z.enum(["reply_permission", "rename", "archive", "unarchive", "delete", "reconnect"]),
+  action: z.enum([
+    "reply_permission",
+    "rename",
+    "archive",
+    "unarchive",
+    "delete",
+    "reconnect",
+    "revert",
+    "cancel_job",
+  ]),
   session_id: z.string().optional(),
   request_id: z.string().optional(),
   decision: z.enum(["once", "reject"]).optional(),
@@ -43,6 +66,10 @@ const outputSchema = z.object({
   connected: z.boolean().optional(),
   version: z.string().optional(),
   source: z.string().optional(),
+  message_id: z.string().optional(),
+  reverted_files: z.number().optional(),
+  job_id: z.string().optional(),
+  cancelled: z.boolean().optional(),
 });
 
 type ManageArgs = z.infer<typeof inputSchema>;
@@ -107,6 +134,40 @@ async function executeManageAction(args: ManageArgs, deps: ToolDeps) {
           connected: res.connected,
           ...(res.version !== undefined ? { version: res.version } : {}),
           ...(res.source !== undefined ? { source: res.source } : {}),
+        },
+      );
+    }
+    case "revert": {
+      const res = await deps.backend.revertSession({
+        session_id: args.session_id,
+        message_id: args.message_id,
+        ...(args.files !== undefined ? { files: args.files } : {}),
+      });
+      return toToolSuccess(
+        `Reverted session ${res.session_id} to ${res.message_id} (${res.reverted_files} file(s) reverted).`,
+        {
+          action: "revert" as const,
+          session_id: res.session_id,
+          message_id: res.message_id,
+          reverted_files: res.reverted_files,
+        },
+      );
+    }
+    case "cancel_job": {
+      const res = await deps.backend.cancelJob({
+        session_id: args.session_id,
+        job_id: args.job_id,
+        ...(args.child_session_id !== undefined ? { child_session_id: args.child_session_id } : {}),
+      });
+      return toToolSuccess(
+        res.cancelled
+          ? `Cancelled background job ${res.job_id} in session ${res.session_id}.`
+          : `Background job ${res.job_id} was no longer running.`,
+        {
+          action: "cancel_job" as const,
+          session_id: res.session_id,
+          job_id: res.job_id,
+          cancelled: res.cancelled,
         },
       );
     }
