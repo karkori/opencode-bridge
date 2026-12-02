@@ -78,6 +78,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
   private readonly pollIntervalMs: number;
   private readonly bgHandoffGraceMs: number;
   private readonly abortSettleMs: number;
+  private readonly modelListRetryDelayMs: number;
 
   constructor(
     private readonly config: BridgeConfig,
@@ -92,6 +93,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
     this.pollIntervalMs = overrides?.pollIntervalMs ?? POLL_INTERVAL_MS;
     this.bgHandoffGraceMs = overrides?.bgHandoffGraceMs ?? 8_000;
     this.abortSettleMs = overrides?.abortSettleMs ?? 450;
+    this.modelListRetryDelayMs = overrides?.modelListRetryDelayMs ?? 350;
   }
 
   private getWaiterDeps(): WaiterDeps {
@@ -166,12 +168,23 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
     return this.withClient(async (client) => {
       const location = { directory: cwd };
-      const [modelsRes, defaultRes, providersRes, agentsRes] = await Promise.all([
+      const [initialModelsRes, defaultRes, providersRes, agentsRes] = await Promise.all([
         client.model.list({ location, types: ["chat"] }),
         client.model.default({ location }),
         client.provider.list({ location }),
         includeAgents ? client.agent.list({ location }) : Promise.resolve(undefined),
       ]);
+
+      let modelsRes = initialModelsRes;
+      for (let attempt = 1; attempt <= 2 && modelsRes.data.length === 0; attempt++) {
+        this.logger.debug("OpenCode returned empty model list; retrying cold-start fetch", {
+          attempt,
+        });
+        if (this.modelListRetryDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, this.modelListRetryDelayMs));
+        }
+        modelsRes = await client.model.list({ location, types: ["chat"] });
+      }
 
       const providerFilter = params.provider?.trim().toLowerCase();
       let filteredOutCount = 0;

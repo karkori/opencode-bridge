@@ -278,4 +278,5 @@ export interface OpenCodeBridgeServiceOverrides {
   readonly pollIntervalMs?: number;
   readonly bgHandoffGraceMs?: number;
   readonly abortSettleMs?: number;
+  readonly modelListRetryDelayMs?: number;
 }

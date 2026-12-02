@@ -108,4 +108,102 @@ describe.skipIf(skipE2e)("OpenCode 2.x live end-to-end integration", () => {
     expect(aborted.session_id).toBe(created.session_id);
     expect(typeof aborted.interrupted).toBe("boolean");
   }, 120_000);
+
+  it("supports session management, pagination, fork-from-here, non-mutating handoff, and deletion", async () => {
+    const cwd = process.cwd();
+
+    const modelsResult = await bridge.listModels({ cwd });
+    expect(modelsResult.models.length).toBeGreaterThan(0);
+
+    const preferredOrder = [
+      "github-copilot/gemini-3.8-flash",
+      "opencode-go/deepseek-v4.1-flash",
+      "github-copilot/inditex/KAIA/deepseek-v4.1-flash",
+      "opencode-go/glm-5.3-flash",
+    ];
+    const selectedModel =
+      preferredOrder.find((m) => modelsResult.models.some((entry) => entry.model === m)) ??
+      modelsResult.default_model ??
+      modelsResult.models[0]?.model;
+
+    const created = await bridge.createSession({
+      cwd,
+      title: "opencode-bridge E2E Phase 2-3 initial",
+      ...(selectedModel !== undefined ? { model: selectedModel } : {}),
+      permission_mode: "readonly",
+    });
+    createdSessionIds.push(created.session_id);
+
+    const turn1 = await bridge.promptSession({
+      session_id: created.session_id,
+      prompt: "Reply with ONLY the word ALPHA. Do not run any tools.",
+      include_diff: false,
+    });
+    expect(turn1.status).toBe("completed");
+
+    // Rename & verify
+    const renamed = await bridge.renameSession({
+      session_id: created.session_id,
+      title: "opencode-bridge E2E Phase 2-3 renamed",
+    });
+    expect(renamed.title).toBe("opencode-bridge E2E Phase 2-3 renamed");
+
+    const statusBeforeHandoff = await bridge.getSessionStatus({
+      session_id: created.session_id,
+      messages_limit: 10,
+      include_diff: false,
+    });
+    expect(statusBeforeHandoff.title).toBe("opencode-bridge E2E Phase 2-3 renamed");
+    const firstMsgId = statusBeforeHandoff.recent_messages[0]?.id;
+    expect(firstMsgId).toBeDefined();
+
+    // Archive, list with include_archived, and unarchive
+    await bridge.setSessionArchived({ session_id: created.session_id, archived: true });
+    const archivedList = await bridge.listSessions({
+      cwd,
+      include_archived: true,
+      limit: 50,
+    });
+    expect(archivedList.sessions.some((s) => s.session_id === created.session_id)).toBe(true);
+    await bridge.setSessionArchived({ session_id: created.session_id, archived: false });
+
+    // Fork from here (before_message_id)
+    if (firstMsgId) {
+      const forkedFromMsg = await bridge.forkSession({
+        session_id: created.session_id,
+        before_message_id: firstMsgId,
+      });
+      createdSessionIds.push(forkedFromMsg.session_id);
+      expect(forkedFromMsg.session_id).toMatch(/^ses_/);
+      expect(forkedFromMsg.session_id).not.toBe(created.session_id);
+    }
+
+    // Pagination check when >= 2 sessions exist
+    const page1 = await bridge.listSessions({ cwd, limit: 1 });
+    expect(page1.sessions.length).toBeLessThanOrEqual(1);
+    if (page1.next_cursor) {
+      const page2 = await bridge.listSessions({ cwd, limit: 1, cursor: page1.next_cursor });
+      expect(page2.sessions[0]?.session_id).not.toBe(page1.sessions[0]?.session_id);
+    }
+
+    // Non-mutating AI handoff summary
+    const summary = await bridge.summarizeSession({
+      session_id: created.session_id,
+      focus: "What single word was requested?",
+    });
+    expect(summary.summary.trim().length).toBeGreaterThan(0);
+
+    const statusAfterHandoff = await bridge.getSessionStatus({
+      session_id: created.session_id,
+      messages_limit: 10,
+      include_diff: false,
+    });
+    expect(statusAfterHandoff.recent_messages.length).toBe(
+      statusBeforeHandoff.recent_messages.length,
+    );
+
+    // Explicit delete
+    const deleted = await bridge.deleteSession({ session_id: created.session_id });
+    expect(deleted.deleted).toBe(true);
+  }, 120_000);
 });

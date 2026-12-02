@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["ui/**/*.ts"]
+  "include": ["ui/**/*.ts", "tests/ui/**/*.ts"]
 }

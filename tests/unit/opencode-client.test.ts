@@ -807,4 +807,48 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     expect(childInterruptSpy).toHaveBeenCalledWith({ sessionID: "ses_child9" });
     expect(jobRes.cancelled).toBe(true);
   });
+
+  it("retries listModels briefly when OpenCode returns an empty list on cold start", async () => {
+    const modelListSpy = vi
+      .fn()
+      .mockResolvedValueOnce({ data: [], location: { directory: process.cwd() } })
+      .mockResolvedValueOnce({
+        data: [
+          {
+            providerID: "opencode-go",
+            modelID: "deepseek-v4.1-flash",
+            name: "DeepSeek Flash",
+            status: "active",
+            enabled: true,
+            variants: [{ id: "high" }],
+            limit: { context: 128_000, output: 16_384 },
+          },
+        ],
+        location: { directory: process.cwd() },
+      });
+
+    const fakeClient = {
+      model: {
+        list: modelListSpy,
+        default: vi.fn().mockResolvedValue({ data: undefined }),
+      },
+      provider: {
+        list: vi.fn().mockResolvedValue({
+          data: [{ id: "opencode-go", name: "OpenCode Go", activation: "auto" }],
+        }),
+      },
+      agent: {
+        list: vi.fn().mockResolvedValue({ data: [] }),
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+      modelListRetryDelayMs: 0,
+    });
+
+    const result = await service.listModels({ cwd: process.cwd() });
+    expect(modelListSpy).toHaveBeenCalledTimes(2);
+    expect(result.models.map((m) => m.model)).toEqual(["opencode-go/deepseek-v4.1-flash"]);
+  });
 });

@@ -11,10 +11,12 @@ Delegate coding tasks, code reviews, second opinions, and multi-turn engineering
 - **Zero-Config Discovery (macOS & Linux):** automatically detects your running OpenCode 2.x daemon via `$XDG_STATE_HOME/opencode/service.json` (fallback `~/.local/state/opencode/service.json`) with HTTP Basic auth, `/api/info` health probing, loopback normalization (`0.0.0.0` → `127.0.0.1`), and automatic rediscovery if the daemon restarts.
 - **Explicit Multi-Turn Continuity (`ses_...`):** every prompt targets an explicit `session_id`, eliminating `--continue` / `-c` race conditions across parallel conversations.
 - **Interactive Antigravity UI Panel (MCP App):** opens directly in Antigravity's side pane (`Plugins > OpenCode` / `+`) and full-page sidebar (`OpenCode`) with:
-  - Workspace-grouped & filterable session list with live pulsing `running` status and rotating sync indicator.
+  - Live daemon health badge (`Connected v2.x` / `Disconnected`) with one-click **Reconnect**.
+  - Workspace-grouped & filterable session list (with `cursor` pagination, **Load more…**, **Archived** toggle, live pulsing `running` status, USD cost & token/context usage).
+  - Non-destructive session detail view with pending permission approval buttons (**Allow once** / **Reject**), syntax-colored file diffs (`+`/`-`/`@@`, zero `innerHTML`), per-message **Fork here**, safe **Revert**, live **Subagent Inspector**, **Rename / Archive / Delete**, and **Quick Prompt Presets** (`Cmd/Ctrl+Enter` to submit).
   - Cascading **Provider → Model → Effort / Variant → Agent** selectors.
-  - **Pinned Bridge Defaults:** pin a default model + effort level + agent + permission profile (`${PLUGIN_DATA}/preferences.json`) that Antigravity automatically uses for all new OpenCode sessions.
-  - **Non-Mutating AI Context Handoff (`AI Summary → Chat`):** uses OpenCode's out-of-band `session.generate` API to distill a full OpenCode session into a concise orchestration brief for Antigravity without running `/compact` or altering OpenCode history.
+  - **Pinned Bridge Defaults:** pin a default model + effort level + agent + permission profile + custom prompt presets (`${PLUGIN_DATA}/preferences.json`, or shared via `OPENCODE_BRIDGE_DATA_DIR`) that Antigravity automatically uses for all new OpenCode sessions.
+  - **Non-Mutating AI Context Handoff (`AI Summary → Chat`):** uses OpenCode's out-of-band `session.generate` API (with optional `focus` prompt) to distill a full OpenCode session into a concise orchestration brief for Antigravity without running `/compact` or altering OpenCode history.
   - Rich **+ New Session** workflow with recent-workspace picker, optional auto-generated title, and async `Create & Send Prompt` with live auto-refresh.
 - **Headless Safety & Guardrails:** deterministic `PermissionRuleset` (`safe`, `readonly`, `auto`), instant resolution of runtime `permission.asked` / `form.created` events (never hangs headless runs), secret redaction on logs/errors, and optional wildcard model allowlists/blocklists.
 - **Long-Task Resilience:** SSE event streaming (`session.idle`, `session.execution.*`, `permission.asked`) with periodic MCP progress keepalives and polling fallback. Exceeding `timeout_ms` returns `status: "running"` without aborting OpenCode.
@@ -98,12 +100,13 @@ Open **OpenCode** from the side pane menu (`Plugins > OpenCode` / `+`) or the le
 | `opencode_fork_session`   | Fork an existing session into a new `ses_...` without altering the original context.                                                                                                                 |
 | `opencode_abort`          | Interrupt an in-flight execution on an explicit `session_id`.                                                                                                                                        |
 
-### App-Only UI Tools (2, hidden from the LLM via `visibility: ["app"]`)
+### App-Only UI Tools (3, hidden from the LLM via `visibility: ["app"]`)
 
-| Tool                         | Purpose                                                                                                                      |
-| :--------------------------- | :--------------------------------------------------------------------------------------------------------------------------- |
-| `opencode_set_defaults`      | Persist default model/effort, agent, and permission profile in `${PLUGIN_DATA}/preferences.json`.                            |
-| `opencode_summarize_session` | Generate a custom, non-mutating AI handoff summary via OpenCode's `session.generate` endpoint for Antigravity orchestration. |
+| Tool                         | Purpose                                                                                                                                    |
+| :--------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------- |
+| `opencode_set_defaults`      | Persist default model/effort, agent, permission profile, and custom prompt presets in `${PLUGIN_DATA}/preferences.json`.                   |
+| `opencode_summarize_session` | Generate a custom, non-mutating AI handoff summary via OpenCode's `session.generate` endpoint for Antigravity orchestration.               |
+| `opencode_manage_session`    | Discriminated UI session actions: `rename`, `archive`, `unarchive`, `delete`, `reply_permission`, `reconnect`, `revert`, and `cancel_job`. |
 
 ---
 
@@ -140,7 +143,8 @@ Zero configuration is required for local macOS/Linux usage. All overrides are op
 ```bash
 npm run typecheck         # TypeScript strict check (Node server + browser UI)
 npm run lint              # Type-checked ESLint across src, scripts, tests, ui
-npm test                  # Unit + in-memory MCP v2 + bundled stdio smoke tests
+npm test                  # Unit + in-memory MCP v2 + bundled stdio + happy-dom UI tests
+npm run format:check      # Prettier formatting check across the repository
 npm run build             # Build self-contained dist/plugin/ (server.mjs + panel.html)
 npm run validate:plugin   # Official agy plugin validate ./dist/plugin --strict
 npm run check             # Run all of the above in sequence

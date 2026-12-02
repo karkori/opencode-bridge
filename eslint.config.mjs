@@ -9,7 +9,7 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,
   {
-    files: ["src/**/*.ts", "tests/**/*.ts"],
+    files: ["src/**/*.ts", "tests/unit/**/*.ts", "tests/e2e/**/*.ts"],
     languageOptions: {
       parserOptions: {
         projectService: true,
@@ -29,7 +29,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ["ui/**/*.ts"],
+    files: ["ui/**/*.ts", "tests/ui/**/*.ts"],
     languageOptions: {
       parserOptions: {
         project: "./tsconfig.ui.json",

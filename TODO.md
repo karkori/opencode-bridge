@@ -173,6 +173,25 @@ ui/
 
 ---
 
+## Fase 4 — Calidad, Cobertura UI, Resiliencia E2E y Release `v0.2.0`
+
+> **Meta:** Blindar el arranque en frío, ampliar la cobertura E2E y de UI (`happy-dom`), modularizar `ui/api.ts` y cerrar la release `v0.2.0`.
+
+- [x] **4.1 — Hardening de arranque en frío & E2E ampliado (Fases 1–3)**
+  - Añadir reintento corto (`modelListRetryDelayMs`) en `OpenCodeBridgeService.listModels()` cuando `client.model.list()` devuelve `[]` en arranque en frío.
+  - Añadir test unitario de reintento en `tests/unit/opencode-client.test.ts`.
+  - Ampliar `tests/e2e/opencode-live.test.ts` con cobertura en vivo de `renameSession`, `archiveSession`, `include_archived`, paginación con `cursor`, `forkSession` con `before_message_id`, `summarizeSession` no mutante y `deleteSession`.
+- [x] **4.2 — Modularizar `ui/api.ts` en `ui/api/{client,models,sessions}.ts`**
+  - Dividir `ui/api.ts` en módulos cohesivos manteniendo el barrel `ui/api.ts` para compatibilidad total.
+- [x] **4.3 — Suite de tests unitarios para `ui/` (`happy-dom`)**
+  - Configurar `happy-dom`, `tsconfig.json`, `tsconfig.ui.json`, `eslint.config.mjs` y `package.json`.
+  - Crear `tests/ui/dom-and-state.test.ts` y `tests/ui/components-and-detail.test.ts` cubriendo `dom.ts`, `state.ts`, `model-selector.ts`, `prompt-presets.ts`, `subagent-inspector.ts` y patching DOM no destructivo en `session-detail.ts`.
+- [x] **4.4 — Documentación, `CHANGELOG.md` y Release `v0.2.0`**
+  - Subir versión a `0.2.0` en `package.json`, `plugin/plugin.json`, `src/server.ts` y `ui/api/client.ts`.
+  - Crear `CHANGELOG.md` (`v0.1.0` y `v0.2.0`) y actualizar `README.md` y `AGENTS.md` (3 tools app-only, capacidades Fases 1–4 y estructura modular).
+
+---
+
 ## Ritual de Verificación por Iteración
 
 Al cerrar cada bloque o fase:

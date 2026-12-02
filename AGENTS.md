@@ -19,16 +19,17 @@ Guidelines for AI coding agents and human contributors working on this repositor
   - `discovery.ts` — Zero-Config OpenCode 2.x daemon discovery (`$XDG_STATE_HOME/opencode/service.json`, loopback normalization, `/api/info` probe)
   - `security.ts` — `ses_...` & `cwd` validation, multi-slash `provider/model[#variant]` parser, model allow/block globs, headless `PermissionRuleset` & runtime `permission.asked` evaluation
   - `preferences.ts` — atomic persistent Bridge Defaults store (`preferences.json` inside `--data-dir=${PLUGIN_DATA}`)
-  - `opencode-client.ts` — typed `@opencode/client` adapter, SSE + polling wait loop, non-mutating AI handoff via `client.session.generate`
+  - `opencode-client.ts` + `opencode/` — typed `@opencode/client` facade (`types.ts`, `waiter.ts`, `jobs.ts`, `handoff.ts`)
   - `formatters.ts` — compact message & bounded diff formatting, running-state detection (`activeMap` + `time.busy > time.idle`)
   - `ui-resource.ts` — serves `ui://opencode-bridge/panel.html` (`text/html;profile=mcp-app`)
-  - `tools/` — 7 model-visible MCP tools + 2 app-only UI tools (`visibility: ["app"]`)
+  - `tools/` — 7 model-visible MCP tools + 3 app-only UI tools (`visibility: ["app"]`: `opencode_set_defaults`, `opencode_summarize_session`, `opencode_manage_session`)
   - `server.ts` / `index.ts` — `createBridgeServer()` factory and `stdio` entrypoint with graceful signal shutdown
-- `ui/` — Browser MCP App UI (`panel.ts`, `panel.css`, type-checked via `tsconfig.ui.json`)
+- `ui/` — Browser MCP App UI (`panel.ts`, `api/`, `components/`, `views/`, `state.ts`, `dom.ts`, `panel.css`, type-checked via `tsconfig.ui.json`)
 - `plugin/` — Versioned Antigravity plugin manifest, `mcp_config.json`, `assets/logo.svg`, and `skills/opencode/SKILL.md`
 - `scripts/build-plugin.mjs` — `esbuild` packager generating the self-contained `dist/plugin/` bundle (no `node_modules`)
 - `tests/unit/` — Vitest unit, in-memory MCP protocol, and bundled `stdio` smoke tests
-- `tests/e2e/` — Live multi-turn E2E tests against a running local OpenCode 2.x daemon
+- `tests/ui/` — Vitest + `happy-dom` unit tests for UI helpers, components, and non-destructive DOM patching
+- `tests/e2e/` — Live multi-turn & session-management E2E tests against a running local OpenCode 2.x daemon
 
 ## Non-Negotiable Invariants
 

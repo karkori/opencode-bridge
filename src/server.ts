@@ -5,7 +5,7 @@ import { registerBridgeTools } from "./tools/index.js";
 import { registerPanelResource } from "./ui-resource.js";
 
 export const SERVER_NAME = "opencode-bridge";
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = "0.2.0";
 
 export interface CreateBridgeServerOptions {
   readonly backend: BridgeBackend;
