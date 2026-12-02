@@ -1,0 +1,52 @@
+README.md
+  h_cf5ef453a1a9ed 114-128
+TODO.md
+  h_cf5ef453a1a9ed 162,165,167,170,172
+plugin/skills/opencode/SKILL.md
+  h_cf5ef453a1a9ed 37-41
+src/opencode-client.ts
+  h_cf5ef453a1a9ed 635-701
+src/opencode/types.ts
+  h_cf5ef453a1a9ed 222-233,260-269
+src/preferences.ts
+  h_cf5ef453a1a9ed 15-21,26,34,37-43,48,56,61-63,119-128,189-204,209
+src/tools/list-models.ts
+  h_cf5ef453a1a9ed 28-37
+src/tools/manage-session.ts
+  h_cf5ef453a1a9ed 33-46,50-59,69-72,139-172
+src/tools/set-defaults.ts
+  h_cf5ef453a1a9ed 5-11,32-37,44,82-96,112-114
+tests/unit/mcp-server.test.ts
+  h_cf5ef453a1a9ed 135-146,293-308
+tests/unit/opencode-client.test.ts
+  h_cf5ef453a1a9ed 765-809
+tests/unit/preferences.test.ts
+  h_cf5ef453a1a9ed 20-23,116-132
+ui/api.ts
+  h_cf5ef453a1a9ed 15-21,259,361-364,371-374,552-606
+ui/components/prompt-presets.ts
+  h_cf5ef453a1a9ed 1-44
+ui/components/subagent-inspector.ts
+  h_cf5ef453a1a9ed 1-57
+ui/state.ts
+  h_cf5ef453a1a9ed 30-32
+ui/types.ts
+  h_cf5ef453a1a9ed 80-86,91,159-161
+ui/views/models-view.ts
+  h_cf5ef453a1a9ed 214,217-272
+ui/views/new-session.ts
+  h_cf5ef453a1a9ed 3,127-137
+ui/views/session-detail.ts
+  h_cf5ef453a1a9ed 9,16-17,34,329-337,399-426,443-445,461,486,495
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "3bb8a29dce6b1be3c89447fe90531653d70e3b01",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
