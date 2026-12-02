@@ -1,0 +1,54 @@
+AGENTS.md
+  h_cf5ef453a1a9ed 22,25,27,31-32
+CHANGELOG.md
+  h_cf5ef453a1a9ed 1-25
+README.md
+  h_cf5ef453a1a9ed 14-16,18-19,103,105-109,146-147
+TODO.md
+  h_cf5ef453a1a9ed 176-194
+eslint.config.mjs
+  h_cf5ef453a1a9ed 12,32
+package-lock.json
+  h_cf5ef453a1a9ed 23,1161-1177,1673-1685,1813-1825,2235-2254,3402-3411,3455-3476
+package.json
+  h_cf5ef453a1a9ed 3,22,41
+plugin/plugin.json
+  h_cf5ef453a1a9ed 4
+src/opencode-client.ts
+  h_cf5ef453a1a9ed 81,96,171,178-188
+src/opencode/types.ts
+  h_cf5ef453a1a9ed 281
+src/server.ts
+  h_cf5ef453a1a9ed 8
+tests/e2e/opencode-live.test.ts
+  h_cf5ef453a1a9ed 111-208
+tests/ui/components-and-detail.test.ts
+  h_cf5ef453a1a9ed 1-241
+tests/ui/dom-and-state.test.ts
+  h_cf5ef453a1a9ed 1-152
+tests/unit/opencode-client.test.ts
+  h_cf5ef453a1a9ed 810-853
+tsconfig.json
+  h_cf5ef453a1a9ed 22
+tsconfig.ui.json
+  h_cf5ef453a1a9ed 14
+ui/api.ts
+  h_cf5ef453a1a9ed 1-26
+ui/api/client.ts
+  h_cf5ef453a1a9ed 1-164
+ui/api/models.ts
+  h_cf5ef453a1a9ed 1-71
+ui/api/sessions.ts
+  h_cf5ef453a1a9ed 1-548
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "d18757dc2699c3ab646e66552bf8b5d4c1c268cb",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
