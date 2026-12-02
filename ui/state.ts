@@ -15,7 +15,9 @@ export const state: UiState = {
   error: null,
   notice: null,
   sessions: [],
+  knownWorkspaces: [],
   activeCount: 0,
+  daemonConnected: true,
   searchQuery: "",
   workspaceFilter: "",
   statusFilter: "all",
@@ -48,6 +50,7 @@ let refreshBtnEl: HTMLButtonElement | null = null;
 let sessionsListContainerEl: HTMLElement | null = null;
 let renderCallback: (() => void) | null = null;
 let renderSessionCardsCallback: ((container: HTMLElement) => void) | null = null;
+let patchSessionDetailCallback: (() => boolean) | null = null;
 
 export function setRefreshButton(btn: HTMLButtonElement | null): void {
   refreshBtnEl = btn;
@@ -84,6 +87,14 @@ export function requestRenderSessionCards(container: HTMLElement): void {
   renderSessionCardsCallback?.(container);
 }
 
+export function setPatchSessionDetailFn(fn: () => boolean): void {
+  patchSessionDetailCallback = fn;
+}
+
+export function requestPatchSessionDetail(): boolean {
+  return patchSessionDetailCallback ? patchSessionDetailCallback() : false;
+}
+
 export function parseModelString(raw: string | undefined): {
   provider: string;
   model: string;
@@ -116,10 +127,13 @@ export function selectionFromSpec(spec: string | undefined, agent?: string): Mod
 
 export function getKnownWorkspaces(): Array<{ cwd: string; label: string; count: number }> {
   const counts = new Map<string, number>();
+  for (const cwd of state.knownWorkspaces) {
+    counts.set(cwd, 0);
+  }
   for (const s of state.sessions) {
     counts.set(s.cwd, (counts.get(s.cwd) ?? 0) + 1);
   }
-  if (state.modelsData?.cwd && !counts.has(state.modelsData.cwd)) {
+  if (counts.size === 0 && state.modelsData?.cwd) {
     counts.set(state.modelsData.cwd, 0);
   }
   const allCwds = [...counts.keys()];
@@ -144,6 +158,11 @@ export function extractError(result: {
 export function applySessionsPayload(payload: SessionsData): void {
   state.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
   state.activeCount = typeof payload.active_count === "number" ? payload.active_count : 0;
+  const knownSet = new Set(state.knownWorkspaces);
+  for (const s of state.sessions) {
+    knownSet.add(s.cwd);
+  }
+  state.knownWorkspaces = [...knownSet];
   if (!state.newCwd && state.sessions[0]?.cwd) {
     state.newCwd = state.sessions[0].cwd;
   }

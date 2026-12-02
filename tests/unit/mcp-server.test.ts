@@ -105,6 +105,12 @@ function createStubBackend(): BridgeBackend {
         summary: "1. Goal: review module\n2. Decisions: keep MCP v2",
         generated_by_model: true,
       }),
+    replyPermission: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        request_id: params.request_id,
+        decision: params.decision,
+      }),
     getBridgeDefaults: () => Promise.resolve({}),
     updateBridgeDefaults: (patch) =>
       Promise.resolve({
@@ -184,6 +190,7 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
       "opencode_fork_session",
       "opencode_list_models",
       "opencode_list_sessions",
+      "opencode_manage_session",
       "opencode_prompt",
       "opencode_session_status",
       "opencode_set_defaults",
@@ -200,14 +207,30 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
       ui: { visibility: ["app"] },
     });
 
+    const manageTool = tools.find((t) => t.name === "opencode_manage_session");
+    expect(manageTool?._meta).toMatchObject({
+      ui: { visibility: ["app"] },
+    });
+
+    const manageRes = await rpcCall(clientTransport, 24, "tools/call", {
+      name: "opencode_manage_session",
+      arguments: {
+        action: "reply_permission",
+        session_id: "ses_created999",
+        request_id: "perm_123",
+        decision: "once",
+      },
+    });
+    expect((manageRes.result?.["structuredContent"] as Record<string, unknown>)["decision"]).toBe(
+      "once",
+    );
+
     const summarizeRes = await rpcCall(clientTransport, 23, "tools/call", {
       name: "opencode_summarize_session",
       arguments: { session_id: "ses_created999" },
     });
     expect(
-      (summarizeRes.result?.["structuredContent"] as Record<string, unknown>)[
-        "generated_by_model"
-      ],
+      (summarizeRes.result?.["structuredContent"] as Record<string, unknown>)["generated_by_model"],
     ).toBe(true);
 
     const defaultsRes = await rpcCall(clientTransport, 22, "tools/call", {

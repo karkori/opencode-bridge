@@ -3,6 +3,7 @@ import {
   handleAbortSession,
   handleForkSession,
   handleImportContext,
+  handleReplyPermission,
   handleSendPrompt,
   refreshSessions,
   stopSessionPolling,
@@ -12,7 +13,15 @@ import { createStatusPill, el, formatRelativeTime } from "../dom";
 import { requestRender, state } from "../state";
 import type { SessionStatusData } from "../types";
 
-function renderDetailNav(detail: SessionStatusData): HTMLElement {
+let mountedSessionId: string | null = null;
+const openDiffFiles = new Set<string>();
+let navSlot: HTMLElement | null = null;
+let summarySlot: HTMLElement | null = null;
+let permissionsSlot: HTMLElement | null = null;
+let diffsSlot: HTMLElement | null = null;
+let messagesSlot: HTMLElement | null = null;
+
+function buildDetailNav(detail: SessionStatusData): HTMLElement {
   const nav = el("div", "row");
   const backBtn = el("button", "btn", "← Sessions");
   backBtn.addEventListener("click", () => {
@@ -20,6 +29,8 @@ function renderDetailNav(detail: SessionStatusData): HTMLElement {
     state.selectedSessionId = null;
     state.sessionDetail = null;
     state.notice = null;
+    mountedSessionId = null;
+    openDiffFiles.clear();
     void refreshSessions(true);
     requestRender();
   });
@@ -96,7 +107,7 @@ function renderDetailNav(detail: SessionStatusData): HTMLElement {
   return nav;
 }
 
-function renderDetailSummary(detail: SessionStatusData): HTMLElement {
+function buildDetailSummary(detail: SessionStatusData): HTMLElement {
   const summaryCard = el("div", "card");
   const hRow = el("div", "row");
   hRow.append(el("span", "title-text", detail.title));
@@ -112,12 +123,12 @@ function renderDetailSummary(detail: SessionStatusData): HTMLElement {
     const jobsRow = el("div", "meta-line");
     for (const job of detail.active_background_jobs) {
       const elapsed = job.elapsed_seconds !== undefined ? ` (${job.elapsed_seconds}s)` : "";
-      const badge = el("span", "pill running");
+      const badge = el("span", "pill pill-running");
       if (job.current_activity) {
         badge.title = job.current_activity;
       }
       badge.append(
-        el("span", "pill-dot"),
+        el("span", "status-dot"),
         document.createTextNode(`${job.kind}: ${job.label}${elapsed}`),
       );
       jobsRow.append(badge);
@@ -127,7 +138,38 @@ function renderDetailSummary(detail: SessionStatusData): HTMLElement {
   return summaryCard;
 }
 
-function renderDetailComposer(detail: SessionStatusData): HTMLElement {
+function buildPendingPermissionsCard(detail: SessionStatusData): HTMLElement | null {
+  if (detail.pending_permissions.length === 0) return null;
+  const card = el("div", "card card-highlight");
+  card.append(
+    el("div", "title-text", `Pending runtime permissions (${detail.pending_permissions.length})`),
+  );
+  for (const perm of detail.pending_permissions) {
+    const row = el("div", "row");
+    const info = el("div");
+    info.append(el("span", "pill pill-running", perm.action));
+    if (perm.resources.length > 0) {
+      info.append(el("div", "muted mono", perm.resources.join(", ")));
+    }
+    const btns = el("div", "topbar-actions");
+    const allowBtn = el("button", "btn btn-sm btn-success", "Allow once");
+    allowBtn.addEventListener(
+      "click",
+      () => void handleReplyPermission(detail.session_id, perm.id, "once"),
+    );
+    const rejectBtn = el("button", "btn btn-sm btn-danger", "Reject");
+    rejectBtn.addEventListener(
+      "click",
+      () => void handleReplyPermission(detail.session_id, perm.id, "reject"),
+    );
+    btns.append(allowBtn, rejectBtn);
+    row.append(info, btns);
+    card.append(row);
+  }
+  return card;
+}
+
+function buildDetailComposer(detail: SessionStatusData): HTMLElement {
   const composer = el("div", "card");
   composer.append(el("div", "title-text", "Send prompt to this OpenCode session"));
 
@@ -160,7 +202,7 @@ function renderDetailComposer(detail: SessionStatusData): HTMLElement {
   return composer;
 }
 
-function renderDetailDiffs(detail: SessionStatusData): HTMLElement | null {
+function buildDetailDiffs(detail: SessionStatusData): HTMLElement | null {
   if (!detail.diff || detail.diff.files_changed === 0) return null;
   const diffCard = el("div", "card");
   diffCard.append(
@@ -172,6 +214,11 @@ function renderDetailDiffs(detail: SessionStatusData): HTMLElement | null {
   );
   for (const f of detail.diff.files) {
     const detailsEl = document.createElement("details");
+    detailsEl.open = openDiffFiles.has(f.file);
+    detailsEl.addEventListener("toggle", () => {
+      if (detailsEl.open) openDiffFiles.add(f.file);
+      else openDiffFiles.delete(f.file);
+    });
     const summaryEl = document.createElement("summary");
     summaryEl.className = "mono";
     summaryEl.textContent = `[${f.status}] ${f.file} (+${f.additions}/-${f.deletions})`;
@@ -184,7 +231,7 @@ function renderDetailDiffs(detail: SessionStatusData): HTMLElement | null {
   return diffCard;
 }
 
-function renderDetailMessages(detail: SessionStatusData): HTMLElement {
+function buildDetailMessages(detail: SessionStatusData): HTMLElement {
   const msgsCard = el("div", "card");
   msgsCard.append(el("div", "title-text", `Recent messages (${detail.recent_messages.length})`));
   if (detail.recent_messages.length === 0) {
@@ -209,6 +256,34 @@ function renderDetailMessages(detail: SessionStatusData): HTMLElement {
   return msgsCard;
 }
 
+function fillDynamicSlots(detail: SessionStatusData): void {
+  navSlot?.replaceChildren(buildDetailNav(detail));
+  summarySlot?.replaceChildren(buildDetailSummary(detail));
+  const permsCard = buildPendingPermissionsCard(detail);
+  if (permsCard) permissionsSlot?.replaceChildren(permsCard);
+  else permissionsSlot?.replaceChildren();
+  const diffCard = buildDetailDiffs(detail);
+  if (diffCard) diffsSlot?.replaceChildren(diffCard);
+  else diffsSlot?.replaceChildren();
+  messagesSlot?.replaceChildren(buildDetailMessages(detail));
+}
+
+export function patchSessionDetail(): boolean {
+  const detail = state.sessionDetail;
+  if (!detail || detail.session_id !== mountedSessionId) return false;
+  if (
+    !navSlot?.isConnected ||
+    !summarySlot?.isConnected ||
+    !permissionsSlot?.isConnected ||
+    !diffsSlot?.isConnected ||
+    !messagesSlot?.isConnected
+  ) {
+    return false;
+  }
+  fillDynamicSlots(detail);
+  return true;
+}
+
 export function renderSessionDetail(container: HTMLElement): void {
   const detail = state.sessionDetail;
   if (!detail) {
@@ -216,12 +291,24 @@ export function renderSessionDetail(container: HTMLElement): void {
     return;
   }
 
+  if (mountedSessionId !== detail.session_id) {
+    mountedSessionId = detail.session_id;
+    openDiffFiles.clear();
+  }
+
+  navSlot = el("div");
+  summarySlot = el("div");
+  permissionsSlot = el("div");
+  diffsSlot = el("div");
+  messagesSlot = el("div");
+
+  fillDynamicSlots(detail);
   container.append(
-    renderDetailNav(detail),
-    renderDetailSummary(detail),
-    renderDetailComposer(detail),
+    navSlot,
+    summarySlot,
+    permissionsSlot,
+    buildDetailComposer(detail),
+    diffsSlot,
+    messagesSlot,
   );
-  const diffCard = renderDetailDiffs(detail);
-  if (diffCard) container.append(diffCard);
-  container.append(renderDetailMessages(detail));
 }

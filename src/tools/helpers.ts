@@ -51,11 +51,7 @@ export function toToolSuccess<T extends Record<string, unknown>>(
   };
 }
 
-export function toToolError(
-  toolName: string,
-  error: unknown,
-  deps: ToolDeps,
-): CallToolResult {
+export function toToolError(toolName: string, error: unknown, deps: ToolDeps): CallToolResult {
   const raw = error instanceof Error ? error.message : String(error);
   const safeMessage = redactSecrets(raw, deps.backend.getActiveSecrets());
   deps.logger.error(`Tool "${toolName}" failed`, { error: safeMessage });

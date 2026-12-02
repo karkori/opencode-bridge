@@ -6,6 +6,7 @@ import {
   formatCompactDiff,
   formatCompactMessages,
   formatSessionSummary,
+  toIsoTimestamp,
 } from "./formatters.js";
 import type { Logger } from "./logger.js";
 import { generateSessionSummary } from "./opencode/handoff.js";
@@ -29,6 +30,8 @@ import type {
   PromptProgressHooks,
   PromptSessionParams,
   PromptSessionResult,
+  ReplyPermissionParams,
+  ReplyPermissionResult,
   SessionStatusParams,
   SessionStatusResult,
   SummarizeSessionParams,
@@ -40,17 +43,14 @@ import {
   formatSafeError,
   waitUntilSessionSettles,
 } from "./opencode/waiter.js";
-import type {
-  BridgeDefaults,
-  PreferencesStore,
-  UpdateBridgeDefaultsInput,
-} from "./preferences.js";
+import type { BridgeDefaults, PreferencesStore, UpdateBridgeDefaultsInput } from "./preferences.js";
 import {
   type ParsedModelRef,
   assertModelAllowed,
   assertValidSessionId,
   buildSessionPermissions,
   formatModelRef,
+  inferSessionPermissionMode,
   isModelAllowed,
   parseModelSpec,
   resolveAndValidateCwd,
@@ -259,9 +259,8 @@ export class OpenCodeBridgeService implements BridgeBackend {
             : {}),
         }),
         client.session.active(),
-        client.experimental?.job
-          ?.list({ status: "running" })
-          .catch(() => [] as JobInfo[]) ?? Promise.resolve([] as JobInfo[]),
+        client.experimental?.job?.list({ status: "running" }).catch(() => [] as JobInfo[]) ??
+          Promise.resolve([] as JobInfo[]),
       ]);
 
       const activeIds = new Set(Object.keys(activeMap));
@@ -294,15 +293,25 @@ export class OpenCodeBridgeService implements BridgeBackend {
       params.permission_mode ?? defaultPermMode,
     );
 
-    const requestedModel =
-      params.model !== undefined && params.model.trim().length > 0
-        ? params.model
-        : defaults.default_model;
+    const explicitModel =
+      params.model !== undefined && params.model.trim().length > 0 ? params.model : undefined;
+    const requestedModel = explicitModel ?? defaults.default_model;
 
     let parsedModel: ParsedModelRef | undefined;
     if (requestedModel !== undefined && requestedModel.trim().length > 0) {
       parsedModel = parseModelSpec(requestedModel);
-      assertModelAllowed(formatModelRef(parsedModel) ?? requestedModel, this.config);
+      const normalizedModel = formatModelRef(parsedModel) ?? requestedModel;
+      try {
+        assertModelAllowed(normalizedModel, this.config);
+      } catch (err) {
+        if (explicitModel === undefined && defaults.default_model !== undefined) {
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Error(
+            `${msg} This model comes from your saved Bridge Defaults (preferences.json); update or reset it in Models & Defaults.`,
+          );
+        }
+        throw err;
+      }
     }
 
     const effectiveAgent =
@@ -353,7 +362,6 @@ export class OpenCodeBridgeService implements BridgeBackend {
     const wait = params.wait ?? true;
     const timeoutMs = params.timeout_ms ?? this.config.promptTimeoutMs;
     const includeDiff = params.include_diff ?? true;
-    const effectiveMode = this.sessionModes.get(sessionID) ?? this.config.permissionMode;
 
     let parsedModel: ParsedModelRef | undefined;
     if (params.model !== undefined && params.model.trim().length > 0) {
@@ -361,34 +369,41 @@ export class OpenCodeBridgeService implements BridgeBackend {
       assertModelAllowed(formatModelRef(parsedModel) ?? params.model, this.config);
     }
 
-    return this.withClient(async (client) => {
-      const existing = await client.session.get({ sessionID });
-
+    // Only idempotent pre-flight runs inside withClient so a transient error after
+    // enqueuing session.prompt() never retries and duplicates the prompt.
+    const { client, existing } = await this.withClient(async (c) => {
+      const info = await c.session.get({ sessionID });
       if (parsedModel !== undefined) {
-        await client.session.switchModel({ sessionID, model: parsedModel });
+        await c.session.switchModel({ sessionID, model: parsedModel });
       }
       if (params.agent !== undefined && params.agent.trim().length > 0) {
-        await client.session.switchAgent({ sessionID, agent: params.agent.trim() });
+        await c.session.switchAgent({ sessionID, agent: params.agent.trim() });
       }
-
-      if (!wait) {
-        await client.session.prompt({ sessionID, text: promptText });
-        const modelStr = formatModelRef(parsedModel ?? existing.model);
-        return {
-          session_id: sessionID,
-          status: "running",
-          ...(modelStr !== undefined ? { model: modelStr } : {}),
-          ...(params.agent ?? existing.agent ? { agent: params.agent ?? existing.agent } : {}),
-          note: "Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.",
-        };
-      }
-
-      return enqueueAndWaitForPrompt(
-        client,
-        { sessionID, promptText, timeoutMs, includeDiff, effectiveMode, hooks },
-        this.getWaiterDeps(),
-      );
+      return { client: c, existing: info };
     });
+
+    const effectiveMode =
+      this.sessionModes.get(sessionID) ??
+      inferSessionPermissionMode(existing.permissions, this.config.permissionMode);
+    this.sessionModes.set(sessionID, effectiveMode);
+
+    if (!wait) {
+      await client.session.prompt({ sessionID, text: promptText });
+      const modelStr = formatModelRef(parsedModel ?? existing.model);
+      return {
+        session_id: sessionID,
+        status: "running",
+        ...(modelStr !== undefined ? { model: modelStr } : {}),
+        ...((params.agent ?? existing.agent) ? { agent: params.agent ?? existing.agent } : {}),
+        note: "Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.",
+      };
+    }
+
+    return enqueueAndWaitForPrompt(
+      client,
+      { sessionID, promptText, timeoutMs, includeDiff, effectiveMode, hooks },
+      this.getWaiterDeps(),
+    );
   }
 
   async getSessionStatus(
@@ -422,7 +437,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
           order: "desc",
         }),
         client.permission.list({ sessionID }).catch(() => []),
-        includeDiff ? client.session.diff({ sessionID }).catch(() => []) : Promise.resolve(undefined),
+        includeDiff
+          ? client.session.diff({ sessionID }).catch(() => [])
+          : Promise.resolve(undefined),
       ]);
 
       const activeBackgroundJobs = await listActiveBackgroundJobs(
@@ -445,7 +462,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
         },
       );
       const diffSummary =
-        diffRaw !== undefined ? formatCompactDiff(diffRaw, this.config.maxDiffChars) : undefined;
+        diffRaw !== undefined
+          ? formatCompactDiff(diffRaw, this.config.maxDiffChars, this.getActiveSecrets())
+          : undefined;
       const modelStr = formatModelRef(sessionInfo.model);
 
       return {
@@ -455,7 +474,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
         status: deriveSessionState(sessionInfo, isActive, activeBackgroundJobs.length > 0),
         ...(modelStr !== undefined ? { model: modelStr } : {}),
         ...(sessionInfo.agent !== undefined ? { agent: sessionInfo.agent } : {}),
-        updated_at: new Date(sessionInfo.time.updated).toISOString(),
+        updated_at: toIsoTimestamp(sessionInfo.time.updated),
         pending_permissions: pendingPermissions.map((p) => ({
           id: p.id,
           action: p.action,
@@ -512,5 +531,28 @@ export class OpenCodeBridgeService implements BridgeBackend {
         getSecrets: () => this.getActiveSecrets(),
       }),
     );
+  }
+
+  async replyPermission(params: ReplyPermissionParams): Promise<ReplyPermissionResult> {
+    const sessionID = assertValidSessionId(params.session_id);
+    const requestID = params.request_id.trim();
+    if (requestID.length === 0) {
+      throw new Error("request_id must be non-empty.");
+    }
+    await this.withClient((client) =>
+      client.permission.reply({
+        sessionID,
+        requestID,
+        decision: params.decision,
+        ...(params.message !== undefined && params.message.trim().length > 0
+          ? { message: params.message.trim() }
+          : {}),
+      }),
+    );
+    return {
+      session_id: sessionID,
+      request_id: requestID,
+      decision: params.decision,
+    };
   }
 }

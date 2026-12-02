@@ -4,6 +4,7 @@ import {
   composeModelString,
   extractError,
   getSessionsListContainer,
+  requestPatchSessionDetail,
   requestRender,
   requestRenderSessionCards,
   selectionFromSpec,
@@ -37,8 +38,7 @@ export function stopSessionsListPolling(): void {
 }
 
 export function maybeStartSessionsListPolling(): void {
-  const hasRunning =
-    state.activeCount > 0 || state.sessions.some((s) => s.status === "running");
+  const hasRunning = state.activeCount > 0 || state.sessions.some((s) => s.status === "running");
   if (!hasRunning || state.tab !== "sessions" || state.selectedSessionId !== null) {
     stopSessionsListPolling();
     return;
@@ -129,14 +129,14 @@ export function startSessionPolling(sessionId: string, options: SessionPollOptio
           if (detail.status === "running") {
             sawRunning = true;
             idleTicksAfterFinish = 0;
-            requestRender();
+            if (!requestPatchSessionDetail()) requestRender();
             return;
           }
 
           const withinStartupGrace = Date.now() - startedAt < 15_000;
           const gotNewReply = prevAssistantCount >= 0 && assistantCount > prevAssistantCount;
           if (!sawRunning && prevAssistantCount >= 0 && !gotNewReply && withinStartupGrace) {
-            requestRender();
+            if (!requestPatchSessionDetail()) requestRender();
             return;
           }
 
@@ -147,7 +147,7 @@ export function startSessionPolling(sessionId: string, options: SessionPollOptio
 
           if (titleStillPending) {
             idleTicksAfterFinish++;
-            requestRender();
+            if (!requestPatchSessionDetail()) requestRender();
             return;
           }
 
@@ -181,12 +181,15 @@ export async function refreshSessions(silent = false): Promise<void> {
       },
     });
     const err = extractError(res);
-    if (err && !silent) {
-      state.error = err;
+    if (err) {
+      state.daemonConnected = false;
+      if (!silent) state.error = err;
     } else if (res.structuredContent) {
+      state.daemonConnected = true;
       applySessionsPayload(res.structuredContent as unknown as SessionsData);
     }
   } catch (error) {
+    state.daemonConnected = false;
     if (!silent) {
       state.error = error instanceof Error ? error.message : String(error);
     }
@@ -208,9 +211,11 @@ export async function loadModels(silent = false): Promise<void> {
     if (state.newCwd.trim()) args["cwd"] = state.newCwd.trim();
     const res = await app.callServerTool({ name: "opencode_list_models", arguments: args });
     const err = extractError(res);
-    if (err && !silent) {
-      state.error = err;
+    if (err) {
+      state.daemonConnected = false;
+      if (!silent) state.error = err;
     } else if (res.structuredContent) {
+      state.daemonConnected = true;
       const data = res.structuredContent as unknown as ModelsData;
       state.modelsData = data;
       state.bridgeDefaults = data.bridge_defaults ?? {};
@@ -220,6 +225,7 @@ export async function loadModels(silent = false): Promise<void> {
       }
     }
   } catch (error) {
+    state.daemonConnected = false;
     if (!silent) {
       state.error = error instanceof Error ? error.message : String(error);
     }
@@ -375,6 +381,38 @@ export async function handleAbortSession(sessionId: string): Promise<void> {
       state.error = err;
     } else {
       state.notice = `Abort requested for ${sessionId}.`;
+      await openSessionDetail(sessionId);
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+  }
+  requestRender();
+}
+
+export async function handleReplyPermission(
+  sessionId: string,
+  requestId: string,
+  decision: "once" | "reject",
+): Promise<void> {
+  state.error = null;
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: {
+        action: "reply_permission",
+        session_id: sessionId,
+        request_id: requestId,
+        decision,
+      },
+    });
+    const err = extractError(res);
+    if (err) {
+      state.error = err;
+    } else {
+      state.notice =
+        decision === "once"
+          ? `Approved permission ${requestId} once.`
+          : `Rejected permission ${requestId}.`;
       await openSessionDetail(sessionId);
     }
   } catch (error) {

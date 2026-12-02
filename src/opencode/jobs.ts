@@ -243,8 +243,7 @@ export async function cascadeAbortSession(
     }
   }
 
-  const interrupted =
-    parentInterrupted || cancelledJobsCount > 0 || interruptedChildren.length > 0;
+  const interrupted = parentInterrupted || cancelledJobsCount > 0 || interruptedChildren.length > 0;
 
   return {
     session_id: sessionID,

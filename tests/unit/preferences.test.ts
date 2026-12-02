@@ -77,12 +77,38 @@ describe("PreferencesStore", () => {
     });
 
     const store = new PreferencesStore(dir, silentLogger);
-    await expect(
-      store.update({ default_model: "github-copilot/gpt-4o" }, cfg),
-    ).rejects.toThrow(/not permitted/);
+    await expect(store.update({ default_model: "github-copilot/gpt-4o" }, cfg)).rejects.toThrow(
+      /not permitted/,
+    );
 
-    await expect(
-      store.update({ default_permission_mode: "safe" }, cfg),
-    ).rejects.toThrow(/exceeds server/);
+    await expect(store.update({ default_permission_mode: "safe" }, cfg)).rejects.toThrow(
+      /exceeds server/,
+    );
+  });
+
+  it("reloads external changes when mtimeMs changes and serializes concurrent updates", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "oc-bridge-prefs-"));
+    tempDirs.push(dir);
+    const cfg = loadConfig({ OPENCODE_PERMISSION_MODE: "safe" });
+
+    const store1 = new PreferencesStore(dir, silentLogger);
+    const store2 = new PreferencesStore(dir, silentLogger);
+
+    await store1.update({ default_model: "github-copilot/gemini-4-neon" }, cfg);
+    expect((await store1.load()).default_model).toBe("github-copilot/gemini-4-neon");
+
+    // External writer updates the same file; store1 should detect mtime change and reload
+    await new Promise((r) => setTimeout(r, 15));
+    await store2.update({ default_model: "opencode-go/deepseek-v4.1-flash" }, cfg);
+    expect((await store1.load()).default_model).toBe("opencode-go/deepseek-v4.1-flash");
+
+    // Concurrent updates should serialize cleanly without ENOENT/rename races
+    await Promise.all([
+      store1.update({ default_agent: "build" }, cfg),
+      store1.update({ default_permission_mode: "readonly" }, cfg),
+    ]);
+    const finalPrefs = await store1.load();
+    expect(finalPrefs.default_agent).toBe("build");
+    expect(finalPrefs.default_permission_mode).toBe("readonly");
   });
 });

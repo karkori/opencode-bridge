@@ -9,13 +9,13 @@ import {
   truncateText,
 } from "../formatters.js";
 import type { Logger } from "../logger.js";
-import { evaluateRuntimePermission, formatModelRef } from "../security.js";
+import {
+  evaluateRuntimePermission,
+  formatModelRef,
+  inferSessionPermissionMode,
+} from "../security.js";
 import { delay, listActiveBackgroundJobs } from "./jobs.js";
-import type {
-  PromptExecutionStatus,
-  PromptProgressHooks,
-  PromptSessionResult,
-} from "./types.js";
+import type { PromptExecutionStatus, PromptProgressHooks, PromptSessionResult } from "./types.js";
 
 const SSE_CONNECT_GRACE_MS = 1_500;
 
@@ -42,6 +42,7 @@ interface WaitLoopOptions {
   readonly initialSawBackgroundJobs?: boolean;
   readonly initialLastAssistantId?: string;
   readonly initialBgClearedAt?: number;
+  readonly initialChildIds?: readonly string[];
   readonly onEnqueued?: (
     signal: AbortSignal,
     resolveConnected: () => void,
@@ -61,23 +62,25 @@ interface WaitLoopOutcome {
 
 function createPermissionHandler(
   client: OpenCodeClient,
-  sessionID: string,
   effectiveMode: PermissionMode,
   deps: WaiterDeps,
   deniedPermissions: DeniedPermissionRecord[],
 ) {
   const handledIds = new Set<string>();
-  return async (req: {
-    readonly id: string;
-    readonly action: string;
-    readonly resources: readonly string[];
-  }): Promise<void> => {
+  return async (
+    targetSessionID: string,
+    req: {
+      readonly id: string;
+      readonly action: string;
+      readonly resources: readonly string[];
+    },
+  ): Promise<void> => {
     if (handledIds.has(req.id)) return;
     handledIds.add(req.id);
 
     const verdict = evaluateRuntimePermission(req, effectiveMode);
     deps.logger.info("Resolving headless OpenCode permission request", {
-      session_id: sessionID,
+      session_id: targetSessionID,
       action: req.action,
       decision: verdict.decision,
     });
@@ -90,14 +93,14 @@ function createPermissionHandler(
     }
     await client.permission
       .reply({
-        sessionID,
+        sessionID: targetSessionID,
         requestID: req.id,
         decision: verdict.decision,
         message: verdict.reason,
       })
       .catch((err: unknown) => {
         deps.logger.warn("Failed to reply to OpenCode permission request", {
-          session_id: sessionID,
+          session_id: targetSessionID,
           request_id: req.id,
           error: formatSafeError(err, deps.getSecrets()),
         });
@@ -112,22 +115,31 @@ function createBackgroundTracker(
     sawBackgroundJobs: boolean;
     lastAssistantId: string | undefined;
     bgClearedAt: number | undefined;
+    childIds?: readonly string[];
   },
 ) {
   let sawBackgroundJobs = initial.sawBackgroundJobs;
   let lastAssistantIdAtBgStart = initial.lastAssistantId;
   let backgroundJobsClearedAt = initial.bgClearedAt;
   let latestActiveJobs: ActiveBackgroundJob[] = [];
+  const knownChildSessionIds = new Set<string>(initial.childIds ?? []);
 
   return {
     async record(jobs: ActiveBackgroundJob[]): Promise<void> {
       latestActiveJobs = jobs;
+      for (const job of jobs) {
+        if (job.child_session_id) {
+          knownChildSessionIds.add(job.child_session_id);
+        }
+      }
       if (jobs.length > 0) {
         if (!sawBackgroundJobs) {
           const snap = await client.message
             .list({ sessionID, limit: 6, order: "desc" })
             .catch(() => ({ data: [] }));
-          const lastAsst = snap.data.find((m): m is SessionMessageAssistant => m.type === "assistant");
+          const lastAsst = snap.data.find(
+            (m): m is SessionMessageAssistant => m.type === "assistant",
+          );
           lastAssistantIdAtBgStart = lastAsst?.id;
         }
         sawBackgroundJobs = true;
@@ -136,7 +148,23 @@ function createBackgroundTracker(
         backgroundJobsClearedAt = Date.now();
       }
     },
-    isInHandoffGrace(newestAssistant: SessionMessageAssistant | undefined, graceMs: number): boolean {
+    isTrackedSession(id: string): boolean {
+      return id === sessionID || knownChildSessionIds.has(id);
+    },
+    getChildSessionIds(): string[] {
+      return [...knownChildSessionIds];
+    },
+    isWithinGraceWindow(graceMs: number): boolean {
+      return (
+        sawBackgroundJobs &&
+        backgroundJobsClearedAt !== undefined &&
+        Date.now() - backgroundJobsClearedAt < graceMs
+      );
+    },
+    isInHandoffGrace(
+      newestAssistant: SessionMessageAssistant | undefined,
+      graceMs: number,
+    ): boolean {
       return (
         sawBackgroundJobs &&
         newestAssistant !== undefined &&
@@ -160,17 +188,12 @@ async function runUnifiedWaitLoop(options: WaitLoopOptions): Promise<WaitLoopOut
   let outcome: PromptExecutionStatus = "completed";
   let executionError: string | undefined;
   const deniedPermissions: DeniedPermissionRecord[] = [];
-  const resolvePermission = createPermissionHandler(
-    client,
-    sessionID,
-    effectiveMode,
-    deps,
-    deniedPermissions,
-  );
+  const resolvePermission = createPermissionHandler(client, effectiveMode, deps, deniedPermissions);
   const bgTracker = createBackgroundTracker(client, sessionID, {
     sawBackgroundJobs: options.initialSawBackgroundJobs ?? false,
     lastAssistantId: options.initialLastAssistantId,
     bgClearedAt: options.initialBgClearedAt,
+    ...(options.initialChildIds ? { childIds: options.initialChildIds } : {}),
   });
 
   const onExternalAbort = (): void => {
@@ -220,19 +243,19 @@ async function runUnifiedWaitLoop(options: WaitLoopOptions): Promise<WaitLoopOut
           continue;
         }
         if (event.type === "permission.asked") {
-          if (event.data.sessionID === sessionID) {
-            await resolvePermission(event.data);
+          if (bgTracker.isTrackedSession(event.data.sessionID)) {
+            await resolvePermission(event.data.sessionID, event.data);
           }
           continue;
         }
         if (event.type === "form.created") {
-          if (event.data.form.sessionID === sessionID) {
+          if (bgTracker.isTrackedSession(event.data.form.sessionID)) {
             deps.logger.info("Cancelling interactive OpenCode form in headless mode", {
-              session_id: sessionID,
+              session_id: event.data.form.sessionID,
               form_id: event.data.form.id,
             });
             await client.session.form
-              .cancel({ sessionID, formID: event.data.form.id })
+              .cancel({ sessionID: event.data.form.sessionID, formID: event.data.form.id })
               .catch(() => undefined);
           }
           continue;
@@ -242,9 +265,9 @@ async function runUnifiedWaitLoop(options: WaitLoopOptions): Promise<WaitLoopOut
         if (event.type === "session.execution.succeeded" || event.type === "session.idle") {
           const activeJobs = await listActiveBackgroundJobs(client, sessionID, deps.getSecrets());
           await bgTracker.record(activeJobs);
-          if (activeJobs.length > 0) {
+          if (activeJobs.length > 0 || bgTracker.isWithinGraceWindow(deps.bgHandoffGraceMs)) {
             deps.logger.info(
-              "OpenCode session went idle while background jobs are running; continuing to wait",
+              "OpenCode session went idle while background jobs or handoff grace window active; continuing to wait",
               { session_id: sessionID, active_jobs: activeJobs.length },
             );
             continue;
@@ -329,10 +352,17 @@ async function runUnifiedWaitLoop(options: WaitLoopOptions): Promise<WaitLoopOut
       tick++;
 
       try {
-        const pendingPerms = await client.permission.list({ sessionID }).catch(() => []);
-        for (const req of pendingPerms) {
-          await resolvePermission(req);
-        }
+        const trackedSessions = [sessionID, ...bgTracker.getChildSessionIds()];
+        await Promise.all(
+          trackedSessions.map(async (targetSid) => {
+            const pendingPerms = await client.permission
+              .list({ sessionID: targetSid })
+              .catch(() => []);
+            for (const req of pendingPerms) {
+              await resolvePermission(targetSid, req);
+            }
+          }),
+        );
 
         const activeMap = await client.session.active();
         const isStillActive = Object.prototype.hasOwnProperty.call(activeMap, sessionID);
@@ -534,7 +564,9 @@ export async function enqueueAndWaitForPrompt(
   }
 
   const diffSummary =
-    diffRaw !== undefined ? formatCompactDiff(diffRaw, deps.config.maxDiffChars) : undefined;
+    diffRaw !== undefined
+      ? formatCompactDiff(diffRaw, deps.config.maxDiffChars, secrets)
+      : undefined;
   const modelStr = formatModelRef(finalAssistant?.model ?? sessionInfo.model);
   const agentStr = finalAssistant?.agent ?? sessionInfo.agent;
 
@@ -586,14 +618,20 @@ export async function waitUntilSessionSettles(
     initialLastAssistantId = lastAsst?.id;
   }
 
+  const resolvedMode = inferSessionPermissionMode(initialInfo.permissions, effectiveMode);
+  const initialChildIds = initialJobs
+    .map((j) => j.child_session_id)
+    .filter((id): id is string => typeof id === "string" && id.length > 0);
+
   await runUnifiedWaitLoop({
     client,
     sessionID,
     waitMs,
-    effectiveMode,
+    effectiveMode: resolvedMode,
     hooks,
     deps,
     initialSawBackgroundJobs: initialJobs.length > 0,
     ...(initialLastAssistantId !== undefined ? { initialLastAssistantId } : {}),
+    ...(initialChildIds.length > 0 ? { initialChildIds } : {}),
   });
 }

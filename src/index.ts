@@ -35,16 +35,13 @@ function main(): void {
   const activeBackend = new OpenCodeBridgeService(config, logger, preferences);
   backendRef.current = activeBackend;
 
-  const handle = serveStdio(
-    () => createBridgeServer({ backend: activeBackend, logger }),
-    {
-      onerror: (error) => {
-        logger.error("MCP stdio transport error", {
-          error: redactSecrets(error.message, activeBackend.getActiveSecrets()),
-        });
-      },
+  const handle = serveStdio(() => createBridgeServer({ backend: activeBackend, logger }), {
+    onerror: (error) => {
+      logger.error("MCP stdio transport error", {
+        error: redactSecrets(error.message, activeBackend.getActiveSecrets()),
+      });
     },
-  );
+  });
 
   logger.info("MCP server started on stdio", {
     name: SERVER_NAME,

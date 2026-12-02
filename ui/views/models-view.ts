@@ -176,7 +176,9 @@ export function renderModelCardsInto(listContainer: HTMLElement, data: ModelsDat
 export function renderModelsView(container: HTMLElement): void {
   const data = state.modelsData;
   if (!data) {
-    container.append(el("div", "empty-state", state.loading ? "Loading models…" : "No model data."));
+    container.append(
+      el("div", "empty-state", state.loading ? "Loading models…" : "No model data."),
+    );
     return;
   }
 

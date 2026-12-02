@@ -97,7 +97,11 @@ export function renderNewSessionView(container: HTMLElement): void {
     renderPermissionProfile(),
   );
 
-  const titleLabel = el("label", "field-label", "Session title (optional — OpenCode auto-generates it)");
+  const titleLabel = el(
+    "label",
+    "field-label",
+    "Session title (optional — OpenCode auto-generates it)",
+  );
   const titleInput = el("input", "input");
   titleInput.placeholder = "Leave empty for automatic title…";
   titleInput.value = state.newTitle;

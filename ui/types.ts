@@ -117,7 +117,9 @@ export interface UiState {
   error: string | null;
   notice: string | null;
   sessions: SessionSummary[];
+  knownWorkspaces: string[];
   activeCount: number;
+  daemonConnected: boolean;
   searchQuery: string;
   workspaceFilter: string;
   statusFilter: StatusFilter;

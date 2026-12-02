@@ -15,6 +15,7 @@ import { createRefreshIcon, el } from "./dom";
 import {
   applySessionsPayload,
   extractError,
+  setPatchSessionDetailFn,
   setRefreshButton,
   setRenderFn,
   setRenderSessionCardsFn,
@@ -24,13 +25,17 @@ import {
 import type { ActiveTab, SessionsData } from "./types";
 import { renderModelsView } from "./views/models-view";
 import { renderNewSessionView } from "./views/new-session";
-import { renderSessionDetail } from "./views/session-detail";
+import { patchSessionDetail, renderSessionDetail } from "./views/session-detail";
 import { renderSessionCardsInto, renderSessionsList } from "./views/sessions-list";
 
 function buildTopbar(): HTMLElement {
   const topbar = el("header", "topbar");
   const brand = el("div", "brand");
-  brand.append(el("span", "brand-dot"));
+  const dot = el("span", `brand-dot${state.daemonConnected ? "" : " is-offline"}`);
+  dot.title = state.daemonConnected
+    ? "Connected to OpenCode daemon"
+    : "OpenCode daemon unreachable";
+  brand.append(dot);
   brand.append(el("span", "brand-title", "OpenCode Bridge"));
   if (state.activeCount > 0) {
     brand.append(el("span", "pill pill-running", `${state.activeCount} running`));
@@ -127,6 +132,7 @@ function render(): void {
 
 setRenderFn(render);
 setRenderSessionCardsFn(renderSessionCardsInto);
+setPatchSessionDetailFn(patchSessionDetail);
 
 // Register handlers BEFORE connect() so no initial notification is missed.
 app.ontoolinput = () => {
@@ -163,11 +169,11 @@ async function boot(): Promise<void> {
   state.canMessageHost = Boolean(caps?.message);
   state.canUpdateContext = Boolean(caps?.updateModelContext);
 
-  const tasks: Array<Promise<void>> = [loadModels(true)];
+  // Fetch sessions first so state.newCwd reflects a real user workspace before loading models
   if (state.sessions.length === 0 && !state.error) {
-    tasks.push(refreshSessions());
+    await refreshSessions();
   }
-  await Promise.all(tasks);
+  await loadModels(true);
   render();
 }
 

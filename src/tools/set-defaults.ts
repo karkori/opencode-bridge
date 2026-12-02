@@ -19,7 +19,9 @@ const inputSchema = z.object({
     .enum(["safe", "readonly"])
     .nullable()
     .optional()
-    .describe("Pin default permission mode ('safe' | 'readonly') for new sessions, or null to clear."),
+    .describe(
+      "Pin default permission mode ('safe' | 'readonly') for new sessions, or null to clear.",
+    ),
 });
 
 const outputSchema = z.object({

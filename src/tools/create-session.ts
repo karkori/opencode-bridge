@@ -18,10 +18,7 @@ const inputSchema = z.object({
     .string()
     .optional()
     .describe("Optional model in provider/model or provider/model#variant format."),
-  agent: z
-    .string()
-    .optional()
-    .describe("Optional OpenCode agent ID (e.g. 'build', 'plan')."),
+  agent: z.string().optional().describe("Optional OpenCode agent ID (e.g. 'build', 'plan')."),
   permission_mode: z
     .enum(["safe", "readonly"])
     .optional()
@@ -64,9 +61,7 @@ export function registerCreateSessionTool(server: McpServer, deps: ToolDeps): vo
             : {}),
           ...(args.model !== undefined ? { model: args.model } : {}),
           ...(args.agent !== undefined ? { agent: args.agent } : {}),
-          ...(args.permission_mode !== undefined
-            ? { permission_mode: args.permission_mode }
-            : {}),
+          ...(args.permission_mode !== undefined ? { permission_mode: args.permission_mode } : {}),
         });
 
         const lines = [

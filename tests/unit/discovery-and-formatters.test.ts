@@ -116,13 +116,21 @@ describe("formatters", () => {
     ).toBe("running");
     expect(
       deriveSessionState(
-        { ...base, time: { created: 100, updated: 250, busy: 200, idle: 250 }, outcome: "succeeded" },
+        {
+          ...base,
+          time: { created: 100, updated: 250, busy: 200, idle: 250 },
+          outcome: "succeeded",
+        },
         false,
       ),
     ).toBe("idle");
     expect(
       deriveSessionState(
-        { ...base, time: { created: 100, updated: 250, busy: 200, idle: 250 }, outcome: "succeeded" },
+        {
+          ...base,
+          time: { created: 100, updated: 250, busy: 200, idle: 250 },
+          outcome: "succeeded",
+        },
         false,
         true,
       ),
@@ -211,7 +219,9 @@ describe("formatters", () => {
     expect(messages[1]?.text).toContain("[REDACTED]");
     expect(messages[1]?.tools_used).toEqual(["subagent", "shell"]);
     expect(messages[2]?.text).toContain("Partial draft before timeout");
-    expect(messages[2]?.text).toContain("[aborted with error: Timed out waiting for response data]");
+    expect(messages[2]?.text).toContain(
+      "[aborted with error: Timed out waiting for response data]",
+    );
     expect(messages[3]?.text).toBe("[thinking / streaming…]");
   });
 
@@ -358,5 +368,25 @@ describe("formatters", () => {
     expect(diff.total_deletions).toBe(2);
     expect(diff.truncated).toBe(true);
     expect(renderDiffMarkdown(diff)).toContain("src/a.ts");
+  });
+
+  it("redacts secrets in diff patches", () => {
+    const diff = formatCompactDiff(
+      [
+        {
+          file: "src/config.ts",
+          status: "modified",
+          additions: 1,
+          deletions: 0,
+          patch: '+const tok = "top-secret-token-999";\n+// Authorization: Bearer abcdef123',
+        },
+      ],
+      1_200,
+      ["top-secret-token-999"],
+    );
+
+    expect(diff.files[0]?.patch).not.toContain("top-secret-token-999");
+    expect(diff.files[0]?.patch).not.toContain("abcdef123");
+    expect(diff.files[0]?.patch).toContain("[REDACTED]");
   });
 });

@@ -129,16 +129,17 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
             const activity = j.current_activity ? ` — current: ${j.current_activity}` : "";
             return `- [${j.kind}] ${j.label}${elapsed}${child}${activity}`;
           });
-          lines.push(`Active background jobs (${result.active_background_jobs.length}):`, ...jobLines);
+          lines.push(
+            `Active background jobs (${result.active_background_jobs.length}):`,
+            ...jobLines,
+          );
         }
 
         if (result.recent_messages.length > 0) {
           lines.push("", `Recent messages (${result.recent_messages.length}):`);
           for (const m of result.recent_messages) {
             const tools =
-              m.tools_used && m.tools_used.length > 0
-                ? ` [tools: ${m.tools_used.join(", ")}]`
-                : "";
+              m.tools_used && m.tools_used.length > 0 ? ` [tools: ${m.tools_used.join(", ")}]` : "";
             const errTag = m.error ? ` [error]` : "";
             lines.push(`[${m.role}${tools}${errTag}] ${m.text}`);
           }

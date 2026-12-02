@@ -11,7 +11,9 @@ import {
 } from "./helpers.js";
 
 const inputSchema = z.object({
-  session_id: sessionIdSchema.describe("Explicit OpenCode session ID (ses_...) to send the prompt to."),
+  session_id: sessionIdSchema.describe(
+    "Explicit OpenCode session ID (ses_...) to send the prompt to.",
+  ),
   prompt: z.string().min(1).describe("Instruction or question to send to the OpenCode session."),
   model: z
     .string()

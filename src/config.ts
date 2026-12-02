@@ -158,6 +158,9 @@ export function redactSecrets(
   }
   result = result
     .replace(/(Authorization:\s*(?:Basic|Bearer)\s+)[^\s'",}]+/gi, "$1[REDACTED]")
-    .replace(/("?(?:password|token|authorization|secret)"?\s*[:=]\s*"?)[^",\s}]+/gi, "$1[REDACTED]");
+    .replace(
+      /("?(?:password|token|authorization|secret)"?\s*[:=]\s*"?)[^",\s}]+/gi,
+      "$1[REDACTED]",
+    );
   return result;
 }

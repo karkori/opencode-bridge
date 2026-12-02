@@ -93,21 +93,29 @@ export function renderSessionsList(container: HTMLElement): void {
   searchInput.type = "search";
   searchInput.placeholder = "Filter by title, model, session ID…";
   searchInput.value = state.searchQuery;
+  let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   searchInput.addEventListener("input", () => {
     state.searchQuery = searchInput.value;
     renderSessionCardsInto(resultsContainer);
+    if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      void refreshSessions(true);
+    }, 300);
   });
   searchInput.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter") void refreshSessions();
+    if (ev.key === "Enter") {
+      if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer);
+      void refreshSessions();
+    }
   });
 
   const wsSelect = el("select", "select");
-  const allWsOpt = el("option", undefined, `All workspaces (${state.sessions.length})`);
+  const allWsOpt = el("option", undefined, `All workspaces (${workspaces.length})`);
   allWsOpt.value = "";
   wsSelect.append(allWsOpt);
   for (const ws of workspaces) {
-    if (ws.count === 0) continue;
-    const opt = el("option", undefined, `${ws.label} (${ws.count})`);
+    const label = ws.count > 0 ? `${ws.label} (${ws.count})` : ws.label;
+    const opt = el("option", undefined, label);
     opt.value = ws.cwd;
     wsSelect.append(opt);
   }
@@ -115,6 +123,7 @@ export function renderSessionsList(container: HTMLElement): void {
   wsSelect.addEventListener("change", () => {
     state.workspaceFilter = wsSelect.value;
     renderSessionCardsInto(resultsContainer);
+    void refreshSessions(true);
   });
 
   toolbar.append(searchInput, wsSelect);

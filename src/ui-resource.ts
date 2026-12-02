@@ -43,7 +43,8 @@ export function registerPanelResource(server: McpServer): void {
     OPENCODE_PANEL_URI,
     {
       title: "OpenCode Bridge Panel",
-      description: "Interactive side-pane and full-page panel for OpenCode 2.x sessions and models.",
+      description:
+        "Interactive side-pane and full-page panel for OpenCode 2.x sessions and models.",
       mimeType: MCP_APP_MIME_TYPE,
       _meta: {
         ui: {

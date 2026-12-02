@@ -17,12 +17,14 @@
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.ui.json --noEmit",
     "lint": "eslint src scripts tests ui",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
     "test": "vitest run tests/unit",
     "test:watch": "vitest tests/unit",
     "test:e2e": "vitest run tests/e2e",
     "validate:plugin": "agy plugin validate ./dist/plugin --strict",
     "inspect": "npm run build && npx @modelcontextprotocol/inspector node dist/plugin/dist/server.mjs",
-    "check": "npm run typecheck && npm run lint && npm test && npm run build && npm run validate:plugin"
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm test && npm run build && npm run validate:plugin"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",
@@ -35,6 +37,8 @@
     "@types/node": "^22.19.0",
     "esbuild": "^0.27.0",
     "eslint": "^9.39.1",
+    "eslint-config-prettier": "^10.1.9",
+    "prettier": "^3.10.1",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.48.0",
     "vitest": "^4.0.14"

@@ -133,7 +133,11 @@ function asNonEmptyString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function summarizeInline(raw: string, maxLen: number, secrets: readonly (string | undefined)[]): string {
+function summarizeInline(
+  raw: string,
+  maxLen: number,
+  secrets: readonly (string | undefined)[],
+): string {
   const redacted = redactSecrets(raw, secrets).replace(/\s+/g, " ").trim();
   if (redacted.length <= maxLen) return redacted;
   return `${redacted.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
@@ -364,8 +368,7 @@ export function formatCompactMessages(
         toolStepCount: isPureToolStep ? 1 : 0,
         toolStepSummaries: isPureToolStep ? [...toolSummaries] : [],
         isErroredDraft: safeError !== undefined,
-        isCompletedSuccessAssistant:
-          safeError === undefined && !isInProgress && rawText.length > 0,
+        isCompletedSuccessAssistant: safeError === undefined && !isInProgress && rawText.length > 0,
       });
     } else if (msg.type === "shell") {
       const raw = `$ ${redactSecrets(msg.command, secrets)} (status: ${msg.status}${msg.exit !== undefined ? `, exit: ${msg.exit}` : ""})`;
@@ -451,6 +454,7 @@ export function formatCompactMessages(
 export function formatCompactDiff(
   diffs: readonly FileDiffInfo[],
   maxDiffChars: number,
+  secrets: readonly (string | undefined)[] = [],
 ): CompactDiffSummary {
   let totalAdditions = 0;
   let totalDeletions = 0;
@@ -463,7 +467,7 @@ export function formatCompactDiff(
     totalAdditions += item.additions;
     totalDeletions += item.deletions;
 
-    const patchText = item.patch.trim();
+    const patchText = redactSecrets(item.patch.trim(), secrets);
     if (patchText.length === 0) {
       files.push({
         file: item.file,
@@ -486,7 +490,10 @@ export function formatCompactDiff(
       continue;
     }
 
-    const perFileCap = Math.min(remainingBudget, Math.max(800, Math.floor(maxDiffChars / Math.max(1, diffs.length))));
+    const perFileCap = Math.min(
+      remainingBudget,
+      Math.max(800, Math.floor(maxDiffChars / Math.max(1, diffs.length))),
+    );
     const { text, truncated } = truncateText(patchText, perFileCap);
     remainingBudget = Math.max(0, remainingBudget - text.length);
     if (truncated || item.more) {
@@ -518,7 +525,8 @@ export function renderDiffMarkdown(diff: CompactDiffSummary | undefined): string
   }
   const header = `Files changed (${diff.files_changed}, +${diff.total_additions}/-${diff.total_deletions})${diff.truncated ? " [truncated]" : ""}:`;
   const lines = diff.files.map(
-    (f) => `- [${f.status}] ${f.file} (+${f.additions}/-${f.deletions})${f.truncated ? " (patch truncated)" : ""}`,
+    (f) =>
+      `- [${f.status}] ${f.file} (+${f.additions}/-${f.deletions})${f.truncated ? " (patch truncated)" : ""}`,
   );
   return [header, ...lines].join("\n");
 }

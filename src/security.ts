@@ -91,7 +91,9 @@ export function parseModelSpec(spec: string): ParsedModelRef {
 }
 
 export function formatModelRef(
-  ref: { readonly providerID: string; readonly id: string; readonly variant?: string | undefined } | undefined,
+  ref:
+    | { readonly providerID: string; readonly id: string; readonly variant?: string | undefined }
+    | undefined,
 ): string | undefined {
   if (!ref) return undefined;
   const base = `${ref.providerID}/${ref.id}`;
@@ -155,6 +157,30 @@ export function resolveEffectivePermissionMode(
     );
   }
   return requested;
+}
+
+/**
+ * Infers whether an existing OpenCode session was created in `readonly` mode
+ * from its persisted `permissions` ruleset, so server restarts never downgrade it.
+ */
+export function inferSessionPermissionMode(
+  permissions: readonly SessionPermissionRule[] | undefined,
+  fallbackMode: PermissionMode,
+): PermissionMode {
+  if (!permissions || permissions.length === 0) return fallbackMode;
+  const deniedWildcards = new Set(
+    permissions
+      .filter((r) => r.effect === "deny" && r.resource === "*")
+      .map((r) => r.action.toLowerCase()),
+  );
+  if (
+    deniedWildcards.has("edit") &&
+    deniedWildcards.has("shell") &&
+    deniedWildcards.has("execute")
+  ) {
+    return "readonly";
+  }
+  return fallbackMode;
 }
 
 const SENSITIVE_RESOURCE_PATTERNS = [

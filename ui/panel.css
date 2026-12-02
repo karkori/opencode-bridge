@@ -60,6 +60,10 @@ textarea {
   flex-shrink: 0;
 }
 
+.brand-dot.is-offline {
+  background: var(--color-text-danger, #f87171);
+}
+
 .brand-title {
   font-weight: 600;
   font-size: 13.5px;

@@ -5,6 +5,7 @@ import {
   buildSessionPermissions,
   evaluateRuntimePermission,
   formatModelRef,
+  inferSessionPermissionMode,
   isModelAllowed,
   parseModelSpec,
   resolveEffectivePermissionMode,
@@ -111,8 +112,7 @@ describe("headless permission policy", () => {
     ).toBe("reject");
 
     expect(
-      evaluateRuntimePermission({ action: "edit", resources: ["/repo/a.ts"] }, "readonly")
-        .decision,
+      evaluateRuntimePermission({ action: "edit", resources: ["/repo/a.ts"] }, "readonly").decision,
     ).toBe("reject");
 
     expect(
@@ -153,5 +153,13 @@ describe("headless permission policy", () => {
         "readonly",
       ).decision,
     ).toBe("reject");
+  });
+
+  it("infers readonly mode from persisted SessionInfo.permissions across server restarts", () => {
+    const roRules = buildSessionPermissions("readonly");
+    const safeRules = buildSessionPermissions("safe");
+    expect(inferSessionPermissionMode(roRules, "auto")).toBe("readonly");
+    expect(inferSessionPermissionMode(safeRules, "auto")).toBe("auto");
+    expect(inferSessionPermissionMode(undefined, "safe")).toBe("safe");
   });
 });

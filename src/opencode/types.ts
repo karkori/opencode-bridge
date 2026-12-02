@@ -93,11 +93,7 @@ export interface PromptProgressHooks {
 }
 
 export type PromptExecutionStatus =
-  | "completed"
-  | "running"
-  | "failed"
-  | "interrupted"
-  | "cancelled";
+  "completed" | "running" | "failed" | "interrupted" | "cancelled";
 
 export interface PromptSessionResult {
   readonly session_id: string;
@@ -180,6 +176,19 @@ export interface SummarizeSessionResult {
   readonly diff?: CompactDiffSummary;
 }
 
+export interface ReplyPermissionParams {
+  readonly session_id: string;
+  readonly request_id: string;
+  readonly decision: "once" | "reject";
+  readonly message?: string;
+}
+
+export interface ReplyPermissionResult {
+  readonly session_id: string;
+  readonly request_id: string;
+  readonly decision: "once" | "reject";
+}
+
 export interface BridgeBackend {
   listModels(params: ListModelsParams): Promise<ListModelsResult>;
   listSessions(params: ListSessionsParams): Promise<ListSessionsResult>;
@@ -195,6 +204,7 @@ export interface BridgeBackend {
   forkSession(params: ForkSessionParams): Promise<ForkSessionResult>;
   abortSession(params: AbortSessionParams): Promise<AbortSessionResult>;
   summarizeSession(params: SummarizeSessionParams): Promise<SummarizeSessionResult>;
+  replyPermission(params: ReplyPermissionParams): Promise<ReplyPermissionResult>;
   getBridgeDefaults(): Promise<BridgeDefaults>;
   updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults>;
   getActiveSecrets(): readonly (string | undefined)[];

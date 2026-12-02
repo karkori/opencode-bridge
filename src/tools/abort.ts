@@ -50,9 +50,7 @@ export function registerAbortTool(server: McpServer, deps: ToolDeps): void {
         return toToolSuccess(text, {
           session_id: result.session_id,
           interrupted: result.interrupted,
-          ...(result.cancelled_jobs !== undefined
-            ? { cancelled_jobs: result.cancelled_jobs }
-            : {}),
+          ...(result.cancelled_jobs !== undefined ? { cancelled_jobs: result.cancelled_jobs } : {}),
           ...(result.interrupted_children !== undefined
             ? { interrupted_children: [...result.interrupted_children] }
             : {}),

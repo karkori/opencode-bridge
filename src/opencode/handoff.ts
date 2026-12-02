@@ -1,5 +1,5 @@
 import type { OpenCodeClient } from "@opencode/client";
-import type { BridgeConfig } from "../config.js";
+import { type BridgeConfig, redactSecrets } from "../config.js";
 import {
   formatCompactDiff,
   formatCompactMessages,
@@ -67,7 +67,8 @@ export async function generateSessionSummary(
     client.session.diff({ sessionID }).catch(() => []),
   ]);
 
-  const diffSummary = formatCompactDiff(diffRaw, deps.config.maxDiffChars);
+  const secrets = deps.getSecrets();
+  const diffSummary = formatCompactDiff(diffRaw, deps.config.maxDiffChars, secrets);
   const modelStr = formatModelRef(sessionInfo.model);
 
   let summaryText = "";
@@ -79,13 +80,16 @@ export async function generateSessionSummary(
       prompt: handoffPrompt,
     });
     if (generated.text.trim().length > 0) {
-      summaryText = truncateText(generated.text.trim(), deps.config.maxMessageChars).text;
+      summaryText = truncateText(
+        redactSecrets(generated.text.trim(), secrets),
+        deps.config.maxMessageChars,
+      ).text;
       generatedByModel = true;
     }
   } catch (error) {
     deps.logger.warn("session.generate failed; falling back to compact message excerpt", {
       session_id: sessionID,
-      error: formatSafeError(error, deps.getSecrets()),
+      error: formatSafeError(error, secrets),
     });
   }
 
@@ -96,7 +100,7 @@ export async function generateSessionSummary(
       order: "desc",
     });
     const chronological = [...messagesRes.data].reverse();
-    const compact = formatCompactMessages(chronological, 1_500, 12);
+    const compact = formatCompactMessages(chronological, 1_500, 12, { secrets });
     const fallbackLines = compact.map((m) => {
       const tools =
         m.tools_used && m.tools_used.length > 0 ? ` [tools: ${m.tools_used.join(", ")}]` : "";

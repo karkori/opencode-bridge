@@ -216,9 +216,9 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
             }),
           ),
         ),
-        active: vi.fn().mockImplementation(() =>
-          Promise.resolve(running ? { ses_parent1234: "running" } : {}),
-        ),
+        active: vi
+          .fn()
+          .mockImplementation(() => Promise.resolve(running ? { ses_parent1234: "running" } : {})),
         list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
         diff: vi.fn().mockResolvedValue([]),
       },
@@ -293,9 +293,11 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
       session: {
         interrupt: interruptSpy,
         list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
-        active: vi.fn().mockImplementation(() =>
-          Promise.resolve(parentWokeUp ? { ses_parent1234: "running" } : {}),
-        ),
+        active: vi
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve(parentWokeUp ? { ses_parent1234: "running" } : {}),
+          ),
         get: vi.fn().mockImplementation(() =>
           Promise.resolve(
             baseSession({
@@ -357,9 +359,11 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
       session: {
         get: vi.fn().mockResolvedValue(baseSession()),
         prompt: vi.fn().mockResolvedValue({ time: { created: enqueuedAt } }),
-        active: vi.fn().mockImplementation(() =>
-          Promise.resolve(subagentRunning ? { ses_child9999: "running" } : {}),
-        ),
+        active: vi
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve(subagentRunning ? { ses_child9999: "running" } : {}),
+          ),
         list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
         diff: vi.fn().mockResolvedValue([]),
       },
@@ -414,7 +418,9 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
                     model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "max" },
                     time: { created: enqueuedAt + 100, completed: enqueuedAt + 120 },
                     finish: "stop",
-                    content: [{ type: "text", text: "BUILD SUCCESS: 2699/2699 unit tests passed." }],
+                    content: [
+                      { type: "text", text: "BUILD SUCCESS: 2699/2699 unit tests passed." },
+                    ],
                   },
                   {
                     id: "msg_tool_step",
@@ -575,5 +581,138 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     expect(result.status).toBe("completed");
     expect(result.response).toBe("All unit tests passed.");
     expect(result.tools_used).toEqual(["shell"]);
+  });
+
+  it("preserves readonly permission mode from SessionInfo.permissions and rejects child subagent permissions", async () => {
+    const permReplySpy = vi.fn().mockResolvedValue(undefined);
+    const enqueuedAt = Date.now() - 50;
+
+    async function* sseEvents() {
+      yield { type: "server.connected", data: {} };
+      await new Promise((r) => setTimeout(r, 15));
+      yield {
+        type: "permission.asked",
+        data: {
+          id: "perm_child_1",
+          sessionID: "ses_child_ro",
+          action: "edit",
+          resources: ["/workspace/demo/src/app.ts"],
+        },
+      };
+      await new Promise((r) => setTimeout(r, 20));
+      yield {
+        type: "session.idle",
+        data: { sessionID: "ses_parent1234" },
+      };
+    }
+
+    const fakeClient = {
+      session: {
+        get: vi.fn().mockResolvedValue(
+          baseSession({
+            permissions: [
+              { action: "edit", resource: "*", effect: "deny" },
+              { action: "shell", resource: "*", effect: "deny" },
+              { action: "execute", resource: "*", effect: "deny" },
+            ],
+          }),
+        ),
+        active: vi.fn().mockResolvedValue({}),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+        prompt: vi.fn().mockResolvedValue({ id: "inb_ro", time: { created: enqueuedAt } }),
+      },
+      event: { subscribe: vi.fn(() => sseEvents()) },
+      permission: {
+        list: vi.fn().mockResolvedValue([]),
+        reply: permReplySpy,
+      },
+      experimental: {
+        job: {
+          list: vi
+            .fn()
+            .mockResolvedValueOnce([
+              {
+                kind: "subagent",
+                id: "job_child_1",
+                sessionID: "ses_parent1234",
+                status: "running",
+                agent: "runner",
+                description: "Readonly check",
+                childSessionID: "ses_child_ro",
+                time: { created: enqueuedAt },
+              },
+            ])
+            .mockResolvedValue([]),
+        },
+      },
+      message: {
+        list: vi.fn().mockResolvedValue({
+          data: [
+            {
+              id: "msg_ro_done",
+              type: "assistant",
+              agent: "build",
+              model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+              time: { created: enqueuedAt + 5, completed: enqueuedAt + 10 },
+              finish: "stop",
+              content: [{ type: "text", text: "Review done." }],
+            },
+          ],
+          cursor: {},
+        }),
+      },
+    } as unknown as OpenCodeClient;
+
+    // Even if server config is 'auto', the session's persisted readonly ruleset must win
+    const service = new OpenCodeBridgeService(
+      loadConfig({ OPENCODE_PERMISSION_MODE: "auto" }),
+      silentLogger,
+      undefined,
+      { client: fakeClient, pollIntervalMs: 10, bgHandoffGraceMs: 40 },
+    );
+
+    const result = await service.promptSession({
+      session_id: "ses_parent1234",
+      prompt: "Review",
+      timeout_ms: 5_000,
+    });
+
+    expect(result.status).toBe("completed");
+    expect(result.response).toBe("Review done.");
+  });
+
+  it("redacts secrets in summarizeSession output", async () => {
+    const fakeClient = {
+      session: {
+        get: vi.fn().mockResolvedValue(baseSession()),
+        diff: vi.fn().mockResolvedValue([
+          {
+            file: "src/a.ts",
+            status: "modified",
+            additions: 1,
+            deletions: 0,
+            patch: "+const pw = 'my-ultra-secret-pass';",
+          },
+        ]),
+        generate: vi.fn().mockResolvedValue({
+          text: "Summary mentioning my-ultra-secret-pass",
+          tokens: { input: 10, output: 5, reasoning: 0, cache: { read: 0, write: 0 } },
+          cost: 0,
+        }),
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(
+      loadConfig({ OPENCODE_PASSWORD: "my-ultra-secret-pass" }),
+      silentLogger,
+      undefined,
+      { client: fakeClient },
+    );
+
+    const summary = await service.summarizeSession({ session_id: "ses_parent1234" });
+    expect(summary.summary).not.toContain("my-ultra-secret-pass");
+    expect(summary.summary).toContain("[REDACTED]");
+    expect(summary.diff?.files[0]?.patch).not.toContain("my-ultra-secret-pass");
   });
 });

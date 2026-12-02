@@ -1,4 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -52,6 +53,8 @@ export function resolveDefaultDataDir(
 export class PreferencesStore {
   private readonly filePath: string;
   private cached: BridgeDefaults | undefined;
+  private cachedMtimeMs: number | undefined;
+  private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(
     dataDir: string,
@@ -65,7 +68,17 @@ export class PreferencesStore {
   }
 
   async load(): Promise<BridgeDefaults> {
-    if (this.cached !== undefined) {
+    let mtimeMs: number;
+    try {
+      const info = await stat(this.filePath);
+      mtimeMs = info.mtimeMs;
+    } catch {
+      this.cached = {};
+      this.cachedMtimeMs = undefined;
+      return this.cached;
+    }
+
+    if (this.cached !== undefined && this.cachedMtimeMs === mtimeMs) {
       return this.cached;
     }
 
@@ -75,6 +88,7 @@ export class PreferencesStore {
       if (!parsed.success) {
         this.logger.warn("Ignoring malformed preferences.json; using empty defaults");
         this.cached = {};
+        this.cachedMtimeMs = mtimeMs;
         return this.cached;
       }
       const data = parsed.data;
@@ -86,14 +100,28 @@ export class PreferencesStore {
           : {}),
         ...(data.updated_at !== undefined ? { updated_at: data.updated_at } : {}),
       };
+      this.cachedMtimeMs = mtimeMs;
       return this.cached;
     } catch {
       this.cached = {};
+      this.cachedMtimeMs = undefined;
       return this.cached;
     }
   }
 
   async update(
+    patch: UpdateBridgeDefaultsInput,
+    config: Pick<BridgeConfig, "allowedModels" | "blockedModels" | "permissionMode">,
+  ): Promise<BridgeDefaults> {
+    const result = this.writeQueue.then(() => this.performUpdate(patch, config));
+    this.writeQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private async performUpdate(
     patch: UpdateBridgeDefaultsInput,
     config: Pick<BridgeConfig, "allowedModels" | "blockedModels" | "permissionMode">,
   ): Promise<BridgeDefaults> {
@@ -126,7 +154,6 @@ export class PreferencesStore {
     if (patch.default_permission_mode === null) {
       nextPermMode = undefined;
     } else if (patch.default_permission_mode !== undefined) {
-      // Ensure requested default never escalates above server policy
       resolveEffectivePermissionMode(config.permissionMode, patch.default_permission_mode);
       nextPermMode = patch.default_permission_mode;
     }
@@ -139,14 +166,16 @@ export class PreferencesStore {
     };
 
     await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmpPath = `${this.filePath}.tmp.${process.pid}`;
+    const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
     await writeFile(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
     });
     await rename(tmpPath, this.filePath);
 
+    const fileInfo = await stat(this.filePath).catch(() => undefined);
     this.cached = updated;
+    this.cachedMtimeMs = fileInfo?.mtimeMs;
     this.logger.info("Updated persistent OpenCode bridge defaults", {
       default_model: updated.default_model ?? "(opencode native)",
       default_agent: updated.default_agent ?? "(opencode native)",

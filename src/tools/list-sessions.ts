@@ -4,14 +4,8 @@ import { OPENCODE_PANEL_URI } from "../ui-resource.js";
 import { type ToolDeps, toToolError, toToolSuccess } from "./helpers.js";
 
 const inputSchema = z.object({
-  cwd: z
-    .string()
-    .optional()
-    .describe("Filter sessions by absolute workspace directory path."),
-  search: z
-    .string()
-    .optional()
-    .describe("Optional substring search over session titles."),
+  cwd: z.string().optional().describe("Filter sessions by absolute workspace directory path."),
+  search: z.string().optional().describe("Optional substring search over session titles."),
   limit: z
     .number()
     .int()
@@ -76,8 +70,12 @@ export function registerListSessionsTool(server: McpServer, deps: ToolDeps): voi
           `Sessions (${result.sessions.length}, running: ${result.active_count}):`,
         ];
         for (const s of result.sessions) {
-          const meta = [s.status, s.model ?? "default-model", s.agent ?? "default-agent"].join(" | ");
-          lines.push(`- ${s.session_id} | "${s.title}" | ${meta} | cwd: ${s.cwd} | updated: ${s.updated_at}`);
+          const meta = [s.status, s.model ?? "default-model", s.agent ?? "default-agent"].join(
+            " | ",
+          );
+          lines.push(
+            `- ${s.session_id} | "${s.title}" | ${meta} | cwd: ${s.cwd} | updated: ${s.updated_at}`,
+          );
         }
         if (result.sessions.length === 0) {
           lines.push("(no matching sessions found)");
