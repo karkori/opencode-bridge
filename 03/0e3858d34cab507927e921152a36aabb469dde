@@ -1,0 +1,58 @@
+TODO.md
+  h_cf5ef453a1a9ed 1-185
+src/opencode-client.ts
+  h_cf5ef453a1a9ed 1-2,11-42,60,96-105,386-390,405-413,428,431,503,507-514
+src/opencode/handoff.ts
+  h_cf5ef453a1a9ed 1-123
+src/opencode/jobs.ts
+  h_cf5ef453a1a9ed 1-255
+src/opencode/types.ts
+  h_cf5ef453a1a9ed 1-209
+src/opencode/waiter.ts
+  h_cf5ef453a1a9ed 1-599
+src/security.ts
+  h_cf5ef453a1a9ed 24
+src/tools/abort.ts
+  h_cf5ef453a1a9ed 3,6-8
+src/tools/fork-session.ts
+  h_cf5ef453a1a9ed 3,6
+src/tools/helpers.ts
+  h_cf5ef453a1a9ed 6-10
+src/tools/prompt.ts
+  h_cf5ef453a1a9ed 8,14
+src/tools/session-status.ts
+  h_cf5ef453a1a9ed 8,14
+src/tools/summarize-session.ts
+  h_cf5ef453a1a9ed 3,7,13-15,69
+ui/api.ts
+  h_cf5ef453a1a9ed 1-547
+ui/components/model-selector.ts
+  h_cf5ef453a1a9ed 1-178
+ui/dom.ts
+  h_cf5ef453a1a9ed 1-79
+ui/panel.ts
+  h_cf5ef453a1a9ed 6-30,65,69-70,72,98-99,101-106,116-117,124,128-130
+ui/state.ts
+  h_cf5ef453a1a9ed 1-163
+ui/types.ts
+  h_cf5ef453a1a9ed 1-147
+ui/views/models-view.ts
+  h_cf5ef453a1a9ed 1-214
+ui/views/new-session.ts
+  h_cf5ef453a1a9ed 1-134
+ui/views/session-detail.ts
+  h_cf5ef453a1a9ed 1-227
+ui/views/sessions-list.ts
+  h_cf5ef453a1a9ed 1-157
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "030e3858d34cab507927e921152a36aabb469dde",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
