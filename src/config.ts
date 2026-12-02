@@ -21,7 +21,7 @@ export interface BridgeConfig {
   readonly logLevel: LogLevel;
 }
 
-const DEFAULT_PROMPT_TIMEOUT_MS = 180_000;
+const DEFAULT_PROMPT_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_DIFF_CHARS = 12_000;
 const DEFAULT_MAX_MESSAGE_CHARS = 8_000;
 

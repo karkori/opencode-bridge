@@ -24,6 +24,8 @@ export const activeBackgroundJobSchema = z.object({
   status: z.string(),
   label: z.string(),
   child_session_id: z.string().optional(),
+  elapsed_seconds: z.number().optional(),
+  current_activity: z.string().optional(),
 });
 
 export const compactDiffSummarySchema = z.object({

@@ -110,14 +110,232 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     const status = await service.getSessionStatus({ session_id: "ses_parent1234" });
     expect(status.status).toBe("running");
     expect(status.active_background_jobs).toEqual([
-      {
+      expect.objectContaining({
         id: "job_1",
         kind: "subagent",
         status: "running",
         label: "runner: Build with unit tests",
         child_session_id: "ses_child9999",
-      },
+      }),
     ]);
+  });
+
+  it("enriches active subagent jobs with live current_activity and elapsed_seconds", async () => {
+    const startedMs = Date.now() - 45_000;
+    const fakeClient = {
+      session: {
+        get: vi.fn().mockResolvedValue(baseSession()),
+        active: vi.fn().mockResolvedValue({ ses_child9999: "running" }),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+      },
+      message: {
+        list: vi.fn().mockImplementation(({ sessionID }: { sessionID: string }) => {
+          if (sessionID === "ses_child9999") {
+            return Promise.resolve({
+              data: [
+                {
+                  id: "msg_child_1",
+                  type: "assistant",
+                  agent: "runner",
+                  model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+                  time: { created: startedMs + 5_000 },
+                  content: [
+                    { type: "text", text: "Waiting for build" },
+                    {
+                      type: "tool",
+                      id: "call_1",
+                      name: "shell",
+                      state: {
+                        status: "running",
+                        input: { command: "mvn -B clean verify -DskipITs" },
+                        metadata: {},
+                      },
+                      time: { created: startedMs + 6_000 },
+                    },
+                  ],
+                },
+              ],
+              cursor: {},
+            });
+          }
+          return Promise.resolve({ data: [], cursor: {} });
+        }),
+      },
+      permission: {
+        list: vi.fn().mockResolvedValue([]),
+      },
+      experimental: {
+        job: {
+          list: vi.fn().mockResolvedValue([
+            {
+              kind: "subagent",
+              id: "job_1",
+              sessionID: "ses_parent1234",
+              status: "running",
+              agent: "runner",
+              description: "Maven build",
+              childSessionID: "ses_child9999",
+              time: { started: startedMs },
+            },
+          ]),
+        },
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+    });
+
+    const status = await service.getSessionStatus({ session_id: "ses_parent1234" });
+    expect(status.active_background_jobs?.[0]?.current_activity).toContain(
+      "shell(running): mvn -B clean verify -DskipITs",
+    );
+    expect(status.active_background_jobs?.[0]?.elapsed_seconds).toBeGreaterThanOrEqual(44);
+  });
+
+  it("supports silent wait_ms in getSessionStatus and returns immediately once OpenCode finishes", async () => {
+    let running = true;
+
+    async function* finishSoonEvents() {
+      await Promise.resolve();
+      yield { type: "server.connected" as const, data: {} };
+      await new Promise((r) => setTimeout(r, 30));
+      running = false;
+      yield { type: "session.idle" as const, data: { sessionID: "ses_parent1234" } };
+    }
+
+    const fakeClient = {
+      session: {
+        get: vi.fn().mockImplementation(() =>
+          Promise.resolve(
+            baseSession({
+              time: running
+                ? { created: 1_000, updated: 2_000, busy: 2_000 }
+                : { created: 1_000, updated: 3_000, busy: 2_000, idle: 3_000 },
+            }),
+          ),
+        ),
+        active: vi.fn().mockImplementation(() =>
+          Promise.resolve(running ? { ses_parent1234: "running" } : {}),
+        ),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+      },
+      event: {
+        subscribe: vi.fn().mockImplementation(() => finishSoonEvents()),
+      },
+      message: {
+        list: vi.fn().mockResolvedValue({
+          data: [
+            {
+              id: "msg_done",
+              type: "assistant",
+              agent: "build",
+              model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+              time: { created: 2_500, completed: 3_000 },
+              finish: "stop",
+              content: [{ type: "text", text: "Done in 55s." }],
+            },
+          ],
+          cursor: {},
+        }),
+      },
+      permission: {
+        list: vi.fn().mockResolvedValue([]),
+      },
+      experimental: {
+        job: {
+          list: vi.fn().mockResolvedValue([]),
+        },
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+      pollIntervalMs: 25,
+    });
+
+    const t0 = Date.now();
+    const status = await service.getSessionStatus({
+      session_id: "ses_parent1234",
+      wait_ms: 5_000,
+    });
+    const elapsed = Date.now() - t0;
+
+    expect(status.status).toBe("idle");
+    expect(status.recent_messages[0]?.text).toBe("Done in 55s.");
+    expect(elapsed).toBeLessThan(1_000);
+  });
+
+  it("cascades abortSession to background jobs and child sessions, and suppresses parent wakeup", async () => {
+    let parentInterruptCalls = 0;
+    let parentWokeUp = false;
+
+    const cancelJobSpy = vi.fn().mockResolvedValue(undefined);
+    const interruptSpy = vi.fn().mockImplementation(({ sessionID }: { sessionID: string }) => {
+      if (sessionID === "ses_parent1234") {
+        parentInterruptCalls++;
+        if (parentInterruptCalls === 1) {
+          // Parent was idle waiting on child
+          return Promise.resolve({ interrupted: false });
+        }
+        // Second call interrupts the woken-up parent
+        parentWokeUp = false;
+        return Promise.resolve({ interrupted: true });
+      }
+      // Interrupting child triggers parent wakeup via <background-result state="cancelled">
+      parentWokeUp = true;
+      return Promise.resolve({ interrupted: true });
+    });
+
+    const fakeClient = {
+      session: {
+        interrupt: interruptSpy,
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        active: vi.fn().mockImplementation(() =>
+          Promise.resolve(parentWokeUp ? { ses_parent1234: "running" } : {}),
+        ),
+        get: vi.fn().mockImplementation(() =>
+          Promise.resolve(
+            baseSession({
+              time: parentWokeUp
+                ? { created: 1_000, updated: 3_000, busy: 3_000, idle: 2_000 }
+                : { created: 1_000, updated: 3_000, busy: 2_000, idle: 3_000 },
+            }),
+          ),
+        ),
+      },
+      experimental: {
+        job: {
+          list: vi.fn().mockResolvedValue([
+            {
+              kind: "subagent",
+              id: "job_1",
+              sessionID: "ses_parent1234",
+              status: "running",
+              agent: "runner",
+              description: "Maven build",
+              childSessionID: "ses_child9999",
+              time: { started: Date.now() - 10_000 },
+            },
+          ]),
+          cancel: cancelJobSpy,
+        },
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+      abortSettleMs: 15,
+    });
+
+    const res = await service.abortSession({ session_id: "ses_parent1234" });
+    expect(res.interrupted).toBe(true);
+    expect(res.cancelled_jobs).toBe(1);
+    expect(res.interrupted_children).toEqual(["ses_child9999"]);
+    expect(cancelJobSpy).toHaveBeenCalledWith({ id: "job_1" });
+    expect(parentInterruptCalls).toBe(2);
   });
 
   it("waits past parent session.idle while background subagent is running and aggregates tools_used across the turn", async () => {

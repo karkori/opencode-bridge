@@ -25,6 +25,15 @@ const inputSchema = z.object({
     .boolean()
     .optional()
     .describe("Include compact diff of modified files (default: true)."),
+  wait_ms: z
+    .number()
+    .int()
+    .min(0)
+    .max(540_000)
+    .optional()
+    .describe(
+      "Optional max wait in ms if the session (or its background jobs) is still running (default: 0 = instant snapshot). Returns immediately as soon as OpenCode finishes — never blocks once idle.",
+    ),
 });
 
 const outputSchema = z.object({
@@ -66,7 +75,7 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
     {
       title: "Get OpenCode Session Status",
       description:
-        "Inspect the status, latest clean messages, pending permissions, and compact file diff for an explicit OpenCode session (ses_...).",
+        "Inspect the status, live background subagent activity, latest clean messages, pending permissions, and compact file diff for an explicit OpenCode session (ses_...). Supports optional wait_ms to wait silently until completion (returns immediately when done).",
       inputSchema,
       outputSchema,
       annotations: {
@@ -76,13 +85,32 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
         openWorldHint: false,
       },
     },
-    async (args) => {
+    async (args, ctx) => {
       try {
-        const result = await deps.backend.getSessionStatus({
-          session_id: args.session_id,
-          ...(args.messages_limit !== undefined ? { messages_limit: args.messages_limit } : {}),
-          ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
-        });
+        const progressToken = ctx.mcpReq._meta?.progressToken;
+        const result = await deps.backend.getSessionStatus(
+          {
+            session_id: args.session_id,
+            ...(args.messages_limit !== undefined ? { messages_limit: args.messages_limit } : {}),
+            ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
+            ...(args.wait_ms !== undefined ? { wait_ms: args.wait_ms } : {}),
+          },
+          {
+            signal: ctx.mcpReq.signal,
+            ...(progressToken !== undefined
+              ? {
+                  onProgress: async (progress: number, message: string) => {
+                    await ctx.mcpReq
+                      .notify({
+                        method: "notifications/progress",
+                        params: { progressToken, progress, message },
+                      })
+                      .catch(() => undefined);
+                  },
+                }
+              : {}),
+          },
+        );
 
         const lines: string[] = [
           `Session: ${result.session_id} ("${result.title}")`,
@@ -97,9 +125,13 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
         }
 
         if (result.active_background_jobs && result.active_background_jobs.length > 0) {
-          lines.push(
-            `Active background jobs (${result.active_background_jobs.length}): ${result.active_background_jobs.map((j) => `[${j.kind}] ${j.label}${j.child_session_id ? ` (${j.child_session_id})` : ""}`).join("; ")}`,
-          );
+          const jobLines = result.active_background_jobs.map((j) => {
+            const elapsed = j.elapsed_seconds !== undefined ? ` (${j.elapsed_seconds}s)` : "";
+            const child = j.child_session_id ? ` [${j.child_session_id}]` : "";
+            const activity = j.current_activity ? ` — current: ${j.current_activity}` : "";
+            return `- [${j.kind}] ${j.label}${elapsed}${child}${activity}`;
+          });
+          lines.push(`Active background jobs (${result.active_background_jobs.length}):`, ...jobLines);
         }
 
         if (result.recent_messages.length > 0) {

@@ -215,6 +215,39 @@ describe("formatters", () => {
     expect(messages[3]?.text).toBe("[thinking / streaming…]");
   });
 
+  it("surfaces running or failed tools alongside assistant text so stuck commands are visible", () => {
+    const messages = formatCompactMessages(
+      [
+        {
+          id: "msg_running_tool",
+          type: "assistant",
+          agent: "runner",
+          model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+          time: { created: 1_700_000_001_000 },
+          content: [
+            { type: "text", text: "Real test run started. Waiting for completion." },
+            {
+              type: "tool",
+              id: "call_sleep",
+              name: "shell",
+              state: {
+                status: "running",
+                input: { command: "sleep 240; tail -3 /tmp/opencode/mvn.log" },
+                metadata: {},
+              },
+              time: { created: 1_700_000_001_100 },
+            },
+          ],
+        },
+      ],
+      1_000,
+    );
+
+    expect(messages).toHaveLength(1);
+    expect(messages[0]?.text).toContain("Real test run started.");
+    expect(messages[0]?.text).toContain("shell(running): sleep 240");
+  });
+
   it("enforces maxTotalChars while keeping the newest completed assistant answer intact", () => {
     const messages = formatCompactMessages(
       [

@@ -12,7 +12,7 @@ describe("loadConfig", () => {
     expect(cfg.allowedModels).toEqual([]);
     expect(cfg.blockedModels).toEqual([]);
     expect(cfg.permissionMode).toBe("safe");
-    expect(cfg.promptTimeoutMs).toBe(180_000);
+    expect(cfg.promptTimeoutMs).toBe(300_000);
     expect(cfg.maxDiffChars).toBe(12_000);
     expect(cfg.maxMessageChars).toBe(8_000);
     expect(cfg.logLevel).toBe("info");

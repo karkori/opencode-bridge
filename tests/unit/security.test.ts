@@ -124,5 +124,34 @@ describe("headless permission policy", () => {
       evaluateRuntimePermission({ action: "read", resources: ["/repo/src/app.ts"] }, "auto")
         .decision,
     ).toBe("once");
+
+    // Allows OpenCode's own temp directory in safe mode while still denying arbitrary external dirs
+    expect(
+      evaluateRuntimePermission(
+        { action: "external_directory", resources: ["/tmp/opencode/mvn.log"] },
+        "safe",
+      ).decision,
+    ).toBe("once");
+
+    expect(
+      evaluateRuntimePermission(
+        { action: "external_directory", resources: ["/etc/passwd"] },
+        "safe",
+      ).decision,
+    ).toBe("reject");
+
+    expect(
+      evaluateRuntimePermission(
+        { action: "external_directory", resources: ["/tmp/opencode/../etc/passwd"] },
+        "safe",
+      ).decision,
+    ).toBe("reject");
+
+    expect(
+      evaluateRuntimePermission(
+        { action: "external_directory", resources: ["/tmp/opencode/mvn.log"] },
+        "readonly",
+      ).decision,
+    ).toBe("reject");
   });
 });

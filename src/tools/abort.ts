@@ -12,6 +12,8 @@ const inputSchema = z.object({
 const outputSchema = z.object({
   session_id: z.string(),
   interrupted: z.boolean(),
+  cancelled_jobs: z.number().optional(),
+  interrupted_children: z.array(z.string()).optional(),
 });
 
 export function registerAbortTool(server: McpServer, deps: ToolDeps): void {
@@ -19,7 +21,8 @@ export function registerAbortTool(server: McpServer, deps: ToolDeps): void {
     "opencode_abort",
     {
       title: "Abort OpenCode Execution",
-      description: "Interrupt an in-flight execution on an explicit OpenCode session (ses_...).",
+      description:
+        "Interrupt an in-flight execution on an explicit OpenCode session (ses_...), cascading to any running background jobs and child subagent sessions.",
       inputSchema,
       outputSchema,
       annotations: {
@@ -32,12 +35,28 @@ export function registerAbortTool(server: McpServer, deps: ToolDeps): void {
     async (args) => {
       try {
         const result = await deps.backend.abortSession({ session_id: args.session_id });
+        const extras: string[] = [];
+        if (result.cancelled_jobs && result.cancelled_jobs > 0) {
+          extras.push(`${result.cancelled_jobs} background job(s) cancelled`);
+        }
+        if (result.interrupted_children && result.interrupted_children.length > 0) {
+          extras.push(
+            `${result.interrupted_children.length} child session(s) interrupted (${result.interrupted_children.join(", ")})`,
+          );
+        }
+        const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : "";
         const text = result.interrupted
-          ? `Aborted active execution in session ${result.session_id}.`
+          ? `Aborted active execution in session ${result.session_id}${suffix}.`
           : `No active execution was running in session ${result.session_id}.`;
         return toToolSuccess(text, {
           session_id: result.session_id,
           interrupted: result.interrupted,
+          ...(result.cancelled_jobs !== undefined
+            ? { cancelled_jobs: result.cancelled_jobs }
+            : {}),
+          ...(result.interrupted_children !== undefined
+            ? { interrupted_children: [...result.interrupted_children] }
+            : {}),
         });
       } catch (error) {
         return toToolError("opencode_abort", error, deps);

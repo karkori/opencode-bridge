@@ -122,7 +122,7 @@ Zero configuration is required for local macOS/Linux usage. All overrides are op
 | `OPENCODE_ALLOWED_MODELS` | *(all)* | Comma-separated allowlist with `*` wildcards (e.g. `github-copilot/*,opencode-go/deepseek-*`). |
 | `OPENCODE_BLOCKED_MODELS` | *(none)* | Comma-separated blocklist with `*` wildcards (takes precedence over allowlist). |
 | `OPENCODE_PERMISSION_MODE` | `safe` | Headless permission ceiling: `safe`, `readonly`, or `auto`. |
-| `OPENCODE_PROMPT_TIMEOUT_MS` | `180000` | Wait budget per `opencode_prompt` call (ms). Does not abort OpenCode on expiration. |
+| `OPENCODE_PROMPT_TIMEOUT_MS` | `300000` | Max wait budget per `opencode_prompt` call (ms). Returns immediately on completion; never aborts OpenCode on expiration. |
 | `OPENCODE_MAX_DIFF_CHARS` | `12000` | Maximum characters returned in compact session diffs. |
 | `OPENCODE_MAX_MESSAGE_CHARS` | `8000` | Maximum characters per message excerpt / summary. |
 | `OPENCODE_LOG_LEVEL` | `info` | Diagnostic log level written strictly to `stderr` (`error` \| `warn` \| `info` \| `debug`). |

@@ -130,10 +130,12 @@ export function registerPromptTool(server: McpServer, deps: ToolDeps): void {
           lines.push(
             "",
             `Active background jobs (${result.active_background_jobs.length}):`,
-            ...result.active_background_jobs.map(
-              (j) =>
-                `- [${j.kind}] ${j.label}${j.child_session_id ? ` (${j.child_session_id})` : ""}`,
-            ),
+            ...result.active_background_jobs.map((j) => {
+              const elapsed = j.elapsed_seconds !== undefined ? ` (${j.elapsed_seconds}s)` : "";
+              const child = j.child_session_id ? ` [${j.child_session_id}]` : "";
+              const activity = j.current_activity ? ` — current: ${j.current_activity}` : "";
+              return `- [${j.kind}] ${j.label}${elapsed}${child}${activity}`;
+            }),
           );
         }
         if (result.note) {

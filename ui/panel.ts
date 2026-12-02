@@ -50,6 +50,8 @@ interface ActiveBackgroundJob {
   status: string;
   label: string;
   child_session_id?: string;
+  elapsed_seconds?: number;
+  current_activity?: string;
 }
 
 interface SessionStatusData {
@@ -1296,10 +1298,14 @@ function renderSessionDetail(container: HTMLElement): void {
   if (detail.active_background_jobs && detail.active_background_jobs.length > 0) {
     const jobsRow = el("div", "meta-line");
     for (const job of detail.active_background_jobs) {
+      const elapsed = job.elapsed_seconds !== undefined ? ` (${job.elapsed_seconds}s)` : "";
       const badge = el("span", "pill running");
+      if (job.current_activity) {
+        badge.title = job.current_activity;
+      }
       badge.append(
         el("span", "pill-dot"),
-        document.createTextNode(`${job.kind}: ${job.label}`),
+        document.createTextNode(`${job.kind}: ${job.label}${elapsed}`),
       );
       jobsRow.append(badge);
     }

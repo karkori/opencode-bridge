@@ -14,6 +14,8 @@ export interface ActiveBackgroundJob {
   readonly status: string;
   readonly label: string;
   readonly child_session_id?: string;
+  readonly elapsed_seconds?: number;
+  readonly current_activity?: string;
 }
 
 export interface CompactMessage {
@@ -210,17 +212,23 @@ export function extractAssistantContent(
   readonly text: string;
   readonly toolsUsed: readonly string[];
   readonly toolSummaries: readonly string[];
+  readonly activeOrFailedToolSummaries: readonly string[];
 } {
   const textBlocks: string[] = [];
   const tools = new Set<string>();
   const toolSummaries: string[] = [];
+  const activeOrFailedToolSummaries: string[] = [];
 
   for (const part of message.content) {
     if (part.type === "text" && part.text.trim().length > 0) {
       textBlocks.push(part.text.trim());
     } else if (part.type === "tool") {
       tools.add(part.name);
-      toolSummaries.push(summarizeToolPart(part, secrets));
+      const summary = summarizeToolPart(part, secrets);
+      toolSummaries.push(summary);
+      if (part.state.status !== "completed") {
+        activeOrFailedToolSummaries.push(summary);
+      }
     }
   }
 
@@ -228,6 +236,7 @@ export function extractAssistantContent(
     text: textBlocks.join("\n\n"),
     toolsUsed: [...tools],
     toolSummaries,
+    activeOrFailedToolSummaries,
   };
 }
 
@@ -280,7 +289,12 @@ export function formatCompactMessages(
         isCompletedSuccessAssistant: false,
       });
     } else if (msg.type === "assistant") {
-      const { text: rawText, toolsUsed, toolSummaries } = extractAssistantContent(msg, secrets);
+      const {
+        text: rawText,
+        toolsUsed,
+        toolSummaries,
+        activeOrFailedToolSummaries,
+      } = extractAssistantContent(msg, secrets);
       const isInProgress = msg.time.completed === undefined;
       const isPureToolStep =
         rawText.length === 0 && msg.error === undefined && toolsUsed.length > 0;
@@ -318,7 +332,11 @@ export function formatCompactMessages(
             ? `[aborted with error: ${safeError}]\n\n${redactSecrets(rawText, secrets)}`
             : `[error: ${safeError}]`;
       } else if (rawText.length > 0) {
-        composedText = redactSecrets(rawText, secrets);
+        const safeText = redactSecrets(rawText, secrets);
+        composedText =
+          activeOrFailedToolSummaries.length > 0
+            ? `${safeText}\n[${activeOrFailedToolSummaries.join("; ")}]`
+            : safeText;
       } else if (toolSummaries.length > 0) {
         composedText = formatCollapsedToolSteps(toolSummaries, 1);
       } else if (isInProgress) {

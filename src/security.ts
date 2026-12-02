@@ -1,5 +1,7 @@
+import { realpathSync } from "node:fs";
 import { stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import type { BridgeConfig, PermissionMode } from "./config.js";
 
 export interface ParsedModelRef {
@@ -176,8 +178,47 @@ const DANGEROUS_SHELL_PATTERNS = [
   /:\(\)\s*\{\s*:\|:\s*&\s*\}\s*;/,
 ];
 
-const ALWAYS_BLOCKED_ACTIONS = new Set(["question", "browser", "external_directory"]);
+const ALWAYS_BLOCKED_ACTIONS = new Set(["question", "browser"]);
 const WRITE_OR_EXEC_ACTIONS = new Set(["edit", "shell", "execute"]);
+
+/**
+ * Returns OpenCode's approved system temp directory prefixes (portable across macOS & Linux)
+ * so headless runs can read/write OpenCode's own temp build logs while all other external
+ * directories remain denied.
+ */
+export function getApprovedTempDirPrefixes(): string[] {
+  const roots = new Set<string>();
+  const rawTmp = tmpdir().replace(/\/+$/, "");
+  if (rawTmp.length > 0) {
+    roots.add(rawTmp);
+    try {
+      roots.add(realpathSync(rawTmp).replace(/\/+$/, ""));
+    } catch {
+      // ignore if tmpdir cannot be resolved
+    }
+  }
+  roots.add("/tmp");
+  try {
+    roots.add(realpathSync("/tmp").replace(/\/+$/, ""));
+  } catch {
+    // ignore on platforms without /tmp
+  }
+
+  const prefixes = new Set<string>();
+  for (const root of roots) {
+    prefixes.add(join(root, "opencode").replace(/\\/g, "/"));
+  }
+  return [...prefixes];
+}
+
+export function isApprovedOpenCodeTempPath(resourcePath: string): boolean {
+  const normalized = resourcePath.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (normalized.length === 0) return false;
+  if (normalized.includes("..")) return false;
+  return getApprovedTempDirPrefixes().some(
+    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`),
+  );
+}
 
 /**
  * Builds deterministic OpenCode 2.x session permissions so headless sessions
@@ -188,7 +229,12 @@ export function buildSessionPermissions(mode: PermissionMode): SessionPermission
     // Never block headless execution waiting for interactive questions or browser actions
     { action: "question", resource: "*", effect: "deny" },
     { action: "browser", resource: "*", effect: "deny" },
+    // Deny arbitrary external directories, but allow OpenCode's own temp log directory
     { action: "external_directory", resource: "*", effect: "deny" },
+    ...getApprovedTempDirPrefixes().flatMap((prefix) => [
+      { action: "external_directory", resource: prefix, effect: "allow" as const },
+      { action: "external_directory", resource: `${prefix}/*`, effect: "allow" as const },
+    ]),
     // Protect local secrets while still allowing .env.example templates
     { action: "read", resource: "*.env", effect: "deny" },
     { action: "read", resource: "*.env.*", effect: "deny" },
@@ -243,6 +289,23 @@ export function evaluateRuntimePermission(
         reason: `Potentially destructive shell command blocked by opencode-bridge security policy.`,
       };
     }
+  }
+
+  if (action === "external_directory") {
+    if (
+      mode !== "readonly" &&
+      request.resources.length > 0 &&
+      request.resources.every((res) => isApprovedOpenCodeTempPath(res))
+    ) {
+      return {
+        decision: "once",
+        reason: "Approved access to OpenCode temporary directory.",
+      };
+    }
+    return {
+      decision: "reject",
+      reason: `Action "${request.action}" outside the workspace is blocked in headless mode.`,
+    };
   }
 
   if (mode === "readonly" && WRITE_OR_EXEC_ACTIONS.has(action)) {
