@@ -1,0 +1,38 @@
+src/opencode-client.ts
+  h_cf5ef453a1a9ed 14,406,411
+src/opencode/git.ts
+  h_cf5ef453a1a9ed 1-58
+src/opencode/models.ts
+  h_cf5ef453a1a9ed 1-6,18,48-62,77-87,159,170
+src/opencode/types.ts
+  h_cf5ef453a1a9ed 59-68,78
+src/tools/list-models.ts
+  h_cf5ef453a1a9ed 89-99
+tests/ui/components-and-detail.test.ts
+  h_cf5ef453a1a9ed 27,247-285
+tests/unit/opencode-client.test.ts
+  h_cf5ef453a1a9ed 5,948-1008
+ui/api/sessions.ts
+  h_cf5ef453a1a9ed 1,67-69,293,400,406-413,415-416
+ui/dom.ts
+  h_cf5ef453a1a9ed 74-101,103-109
+ui/state.ts
+  h_cf5ef453a1a9ed 39
+ui/types.ts
+  h_cf5ef453a1a9ed 130-139,149,170-176,205
+ui/views/models-view.ts
+  h_cf5ef453a1a9ed 3,222-223,227-228,232-252
+ui/views/session-detail.ts
+  h_cf5ef453a1a9ed 37,48,449-492,502-504,519,545,555
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "b2882e92ec89159dc572c88ef0bd63b3e6710514",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
