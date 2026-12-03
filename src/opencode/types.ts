@@ -56,6 +56,16 @@ export interface CompactUsageLimits {
   };
 }
 
+export interface CompactUsageStats {
+  readonly sessions: number;
+  readonly subagents: number;
+  readonly prompts: number;
+  readonly cost_usd: number;
+  readonly total_tokens: number;
+  readonly active_days: number;
+  readonly streak_days: number;
+}
+
 export interface ListModelsResult {
   readonly cwd: string;
   readonly default_model?: string;
@@ -65,6 +75,7 @@ export interface ListModelsResult {
   readonly filtered_out_count: number;
   readonly agents?: readonly CompactAgentInfo[];
   readonly usage_limits?: CompactUsageLimits;
+  readonly usage_stats?: CompactUsageStats;
 }
 
 export interface ListSessionsParams {

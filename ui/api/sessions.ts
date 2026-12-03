@@ -1,3 +1,4 @@
+import { copyTextReliable } from "../dom";
 import {
   applySessionsPayload,
   composeModelString,
@@ -63,6 +64,9 @@ export function loadMoreSessions(): Promise<void> {
 
 export async function openSessionDetail(sessionId: string): Promise<void> {
   stopSessionPolling();
+  if (state.selectedSessionId !== sessionId) {
+    state.exportedTranscript = null;
+  }
   state.selectedSessionId = sessionId;
   state.loading = true;
   state.error = null;
@@ -286,6 +290,7 @@ export async function handleDeleteSession(sessionId: string): Promise<void> {
       state.confirmDeleteSessionId = null;
       state.selectedSessionId = null;
       state.sessionDetail = null;
+      state.exportedTranscript = null;
       state.notice = `Deleted session ${sessionId}.`;
       await refreshSessions(true);
     }
@@ -392,23 +397,23 @@ export async function handleExportSession(sessionId: string): Promise<void> {
       state.error = err ?? "Failed to export session transcript.";
     } else {
       const payload = res.structuredContent as {
+        title?: string;
         message_count?: number;
         markdown?: string;
       };
       const markdown = payload.markdown ?? "";
       const count = payload.message_count ?? 0;
-      let copied = false;
-      try {
-        if (markdown && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(markdown);
-          copied = true;
-        }
-      } catch {
-        copied = false;
-      }
+      const title = payload.title ?? sessionId;
+      state.exportedTranscript = {
+        session_id: sessionId,
+        title,
+        message_count: count,
+        markdown,
+      };
+      const copied = markdown ? await copyTextReliable(markdown) : false;
       state.notice = copied
-        ? `Exported ${count} message(s) to clipboard as Markdown.`
-        : `Exported ${count} message(s) (${markdown.length} chars) — clipboard unavailable in this host.`;
+        ? `Exported ${count} message(s) — copied to clipboard (preview open below).`
+        : `Exported ${count} message(s) — use Copy, Download .md, or Cmd+C below.`;
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);

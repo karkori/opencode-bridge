@@ -36,6 +36,7 @@ export const state: UiState = {
   groupByWorkspace: true,
   selectedSessionId: null,
   sessionDetail: null,
+  exportedTranscript: null,
   promptDraft: "",
   promptSel: emptySelection(),
   sendingPrompt: false,

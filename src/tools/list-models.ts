@@ -86,6 +86,17 @@ const outputSchema = z.object({
         .optional(),
     })
     .optional(),
+  usage_stats: z
+    .object({
+      sessions: z.number(),
+      subagents: z.number(),
+      prompts: z.number(),
+      cost_usd: z.number(),
+      total_tokens: z.number(),
+      active_days: z.number(),
+      streak_days: z.number(),
+    })
+    .optional(),
 });
 
 export function registerListModelsTool(server: McpServer, deps: ToolDeps): void {

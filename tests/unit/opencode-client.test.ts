@@ -2,6 +2,7 @@ import type { OpenCodeClient } from "@opencode/client";
 import { describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import { createLogger } from "../../src/logger.js";
+import { resolveGitBranchFromFs } from "../../src/opencode/git.js";
 import { OpenCodeBridgeService } from "../../src/opencode-client.js";
 
 const silentLogger = createLogger({ level: "error", write: () => undefined });
@@ -943,5 +944,66 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     expect(exported.markdown).toContain("## User");
     expect(exported.markdown).toContain("[REDACTED]");
     expect(exported.markdown).not.toContain("topsecret123");
+  });
+
+  it("maps experimental.session.stats in listModels and falls back to .git/HEAD when vcs.get returns empty branch", async () => {
+    const repoBranch = await resolveGitBranchFromFs(process.cwd());
+    expect(repoBranch).toBeTruthy();
+
+    const fakeClient = {
+      model: {
+        list: vi.fn().mockResolvedValue({ data: [], location: { directory: process.cwd() } }),
+        default: vi.fn().mockResolvedValue({ data: undefined }),
+      },
+      provider: { list: vi.fn().mockResolvedValue({ data: [] }) },
+      agent: { list: vi.fn().mockResolvedValue({ data: [] }) },
+      session: {
+        get: vi.fn().mockResolvedValue(baseSession({ location: { directory: process.cwd() } })),
+        active: vi.fn().mockResolvedValue({}),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+      },
+      message: { list: vi.fn().mockResolvedValue({ data: [], cursor: {} }) },
+      permission: { list: vi.fn().mockResolvedValue([]) },
+      vcs: {
+        get: vi.fn().mockResolvedValue({
+          location: { directory: process.cwd() },
+          data: { branch: {} },
+        }),
+      },
+      experimental: {
+        job: { list: vi.fn().mockResolvedValue([]) },
+        session: {
+          stats: vi.fn().mockResolvedValue({
+            sessions: 42,
+            subagents: 7,
+            prompts: 120,
+            cost: 12.5,
+            tokens: { input: 1000, output: 500, reasoning: 100, cache: { read: 200, write: 50 } },
+            activeDays: 10,
+            streak: 3,
+          }),
+        },
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+      modelListRetryDelayMs: 0,
+    });
+
+    const models = await service.listModels({ cwd: process.cwd() });
+    expect(models.usage_stats).toEqual({
+      sessions: 42,
+      subagents: 7,
+      prompts: 120,
+      cost_usd: 12.5,
+      total_tokens: 1850,
+      active_days: 10,
+      streak_days: 3,
+    });
+
+    const status = await service.getSessionStatus({ session_id: "ses_parent1234" });
+    expect(status.git_branch).toBe(repoBranch);
   });
 });

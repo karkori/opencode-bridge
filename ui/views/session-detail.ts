@@ -34,6 +34,7 @@ let navSlot: HTMLElement | null = null;
 let summarySlot: HTMLElement | null = null;
 let jobsSlot: HTMLElement | null = null;
 let permissionsSlot: HTMLElement | null = null;
+let exportSlot: HTMLElement | null = null;
 let diffsSlot: HTMLElement | null = null;
 let messagesSlot: HTMLElement | null = null;
 
@@ -44,6 +45,7 @@ function buildDetailNav(detail: SessionStatusData): HTMLElement {
     stopSessionPolling();
     state.selectedSessionId = null;
     state.sessionDetail = null;
+    state.exportedTranscript = null;
     state.notice = null;
     state.renamingSessionId = null;
     state.confirmDeleteSessionId = null;
@@ -444,6 +446,50 @@ function buildDetailMessages(detail: SessionStatusData): HTMLElement {
   return msgsCard;
 }
 
+function buildExportCard(detail: SessionStatusData): HTMLElement | null {
+  const exported = state.exportedTranscript;
+  if (!exported || exported.session_id !== detail.session_id) return null;
+
+  const card = el("div", "card card-highlight");
+  const header = el("div", "row");
+  header.append(el("span", "title-text", `Exported Markdown (${exported.message_count} messages)`));
+
+  const btns = el("div", "inline-bar");
+  const copyBtn = el("button", "btn btn-sm btn-primary", "Copy");
+  copyBtn.addEventListener("click", () => copyToClipboard(exported.markdown, copyBtn, "Copy"));
+
+  const downloadBtn = el("button", "btn btn-sm", "Download .md");
+  downloadBtn.addEventListener("click", () => {
+    const blob = new Blob([exported.markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `opencode-${exported.session_id}.md`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  });
+
+  const closeBtn = el("button", "btn btn-sm", "Close");
+  closeBtn.addEventListener("click", () => {
+    state.exportedTranscript = null;
+    requestRender();
+  });
+
+  btns.append(copyBtn, downloadBtn, closeBtn);
+  header.append(btns);
+
+  const preview = el("textarea", "textarea mono");
+  preview.readOnly = true;
+  preview.rows = 8;
+  preview.value = exported.markdown;
+  preview.addEventListener("focus", () => preview.select());
+
+  card.append(header, preview);
+  return card;
+}
+
 function fillDynamicSlots(detail: SessionStatusData): void {
   navSlot?.replaceChildren(buildDetailNav(detail));
   summarySlot?.replaceChildren(buildDetailSummary(detail));
@@ -453,6 +499,9 @@ function fillDynamicSlots(detail: SessionStatusData): void {
   const permsCard = buildPendingPermissionsCard(detail);
   if (permsCard) permissionsSlot?.replaceChildren(permsCard);
   else permissionsSlot?.replaceChildren();
+  const exportCard = buildExportCard(detail);
+  if (exportCard) exportSlot?.replaceChildren(exportCard);
+  else exportSlot?.replaceChildren();
   const diffCard = buildDetailDiffs(detail);
   if (diffCard) diffsSlot?.replaceChildren(diffCard);
   else diffsSlot?.replaceChildren();
@@ -467,6 +516,7 @@ export function patchSessionDetail(): boolean {
     !summarySlot?.isConnected ||
     !jobsSlot?.isConnected ||
     !permissionsSlot?.isConnected ||
+    !exportSlot?.isConnected ||
     !diffsSlot?.isConnected ||
     !messagesSlot?.isConnected
   ) {
@@ -492,6 +542,7 @@ export function renderSessionDetail(container: HTMLElement): void {
   summarySlot = el("div");
   jobsSlot = el("div");
   permissionsSlot = el("div");
+  exportSlot = el("div");
   diffsSlot = el("div");
   messagesSlot = el("div");
 
@@ -501,6 +552,7 @@ export function renderSessionDetail(container: HTMLElement): void {
     summarySlot,
     jobsSlot,
     permissionsSlot,
+    exportSlot,
     buildDetailComposer(detail),
     diffsSlot,
     messagesSlot,

@@ -127,6 +127,16 @@ export interface CompactUsageLimits {
   };
 }
 
+export interface CompactUsageStats {
+  sessions: number;
+  subagents: number;
+  prompts: number;
+  cost_usd: number;
+  total_tokens: number;
+  active_days: number;
+  streak_days: number;
+}
+
 export interface ModelsData {
   cwd: string;
   default_model?: string;
@@ -136,6 +146,7 @@ export interface ModelsData {
   filtered_out_count: number;
   agents?: AgentItem[];
   usage_limits?: CompactUsageLimits;
+  usage_stats?: CompactUsageStats;
 }
 
 export interface SessionsData {
@@ -155,6 +166,13 @@ export interface ModelSelection {
 
 export type ActiveTab = "sessions" | "models" | "new";
 export type StatusFilter = "all" | "running" | "idle" | "failed";
+
+export interface ExportedTranscript {
+  session_id: string;
+  title: string;
+  message_count: number;
+  markdown: string;
+}
 
 export interface UiState {
   tab: ActiveTab;
@@ -184,6 +202,7 @@ export interface UiState {
   groupByWorkspace: boolean;
   selectedSessionId: string | null;
   sessionDetail: SessionStatusData | null;
+  exportedTranscript: ExportedTranscript | null;
   promptDraft: string;
   promptSel: ModelSelection;
   sendingPrompt: boolean;

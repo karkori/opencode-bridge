@@ -1,6 +1,6 @@
 import { saveBridgeDefaults } from "../api";
 import { buildModelSelectorGrid } from "../components/model-selector";
-import { el, formatCompactTokens } from "../dom";
+import { el, formatCompactTokens, formatCostUsd } from "../dom";
 import { composeModelString, parseModelString, requestRender, state } from "../state";
 import type { ModelsData } from "../types";
 
@@ -219,25 +219,37 @@ export function renderModelsView(container: HTMLElement): void {
 
 function renderUsageLimitsCard(data: ModelsData): HTMLElement | null {
   const go = data.usage_limits?.go;
-  if (!go) return null;
+  const stats = data.usage_stats;
+  if (!go && !stats) return null;
 
   const card = el("div", "card");
   const title = data.usage_limits?.workspace_name
-    ? `OpenCode Go Quota (${data.usage_limits.workspace_name})`
-    : "OpenCode Go Quota";
+    ? `OpenCode Usage & Quota (${data.usage_limits.workspace_name})`
+    : "OpenCode Usage & Activity";
   card.append(el("div", "title-text", title));
 
   const row = el("div", "chip-row");
-  const meters = [
-    { label: "Rolling", meter: go.rolling },
-    { label: "Weekly", meter: go.weekly },
-    { label: "Monthly", meter: go.monthly },
-  ];
-  for (const entry of meters) {
-    const cls = entry.meter.limited ? "pill pill-failed" : "pill";
-    const pill = el("span", cls, `${entry.label}: ${Math.round(entry.meter.percent)}%`);
-    pill.title = `Resets at ${entry.meter.resets_at}`;
-    row.append(pill);
+  if (stats) {
+    row.append(
+      el("span", "pill", `${stats.sessions} sessions`),
+      el("span", "pill", `${stats.prompts} prompts`),
+      el("span", "pill", `${formatCompactTokens(stats.total_tokens)} tok`),
+      el("span", "pill", formatCostUsd(stats.cost_usd)),
+      el("span", "pill", `Streak: ${stats.streak_days}d`),
+    );
+  }
+  if (go) {
+    const meters = [
+      { label: "Rolling", meter: go.rolling },
+      { label: "Weekly", meter: go.weekly },
+      { label: "Monthly", meter: go.monthly },
+    ];
+    for (const entry of meters) {
+      const cls = entry.meter.limited ? "pill pill-failed" : "pill";
+      const pill = el("span", cls, `${entry.label}: ${Math.round(entry.meter.percent)}%`);
+      pill.title = `Resets at ${entry.meter.resets_at}`;
+      row.append(pill);
+    }
   }
   card.append(row);
   return card;

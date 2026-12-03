@@ -24,6 +24,7 @@ import { buildModelSelectorGrid } from "../../ui/components/model-selector";
 import { buildPromptPresetChips } from "../../ui/components/prompt-presets";
 import { buildSubagentInspector } from "../../ui/components/subagent-inspector";
 import { emptySelection, state } from "../../ui/state";
+import { renderModelsView } from "../../ui/views/models-view";
 import { patchSessionDetail, renderSessionDetail } from "../../ui/views/session-detail";
 
 const sampleModelsData: ModelsData = {
@@ -242,5 +243,44 @@ describe("ui/views/session-detail non-destructive patching", () => {
     const diffDetailsAfter = root.querySelector<HTMLDetailsElement>("details");
     expect(diffDetailsAfter?.open).toBe(true);
     expect(root.textContent).toContain("$0.08");
+  });
+
+  it("renders Exported Markdown preview card and OpenCode Usage & Activity card", () => {
+    state.sessionDetail = baseDetail();
+    state.exportedTranscript = {
+      session_id: "ses_ui_detail_1",
+      title: "Test Session",
+      message_count: 2,
+      markdown: "# Test Session\n\n## User\n\nHello",
+    };
+
+    const detailRoot = document.createElement("div");
+    document.body.append(detailRoot);
+    renderSessionDetail(detailRoot);
+
+    expect(detailRoot.textContent).toContain("Exported Markdown (2 messages)");
+    expect(detailRoot.textContent).toContain("Download .md");
+    expect(detailRoot.textContent).toContain("Close");
+    const previews = [...detailRoot.querySelectorAll<HTMLTextAreaElement>("textarea")];
+    expect(previews.some((ta) => ta.value.includes("# Test Session"))).toBe(true);
+
+    state.modelsData = {
+      ...sampleModelsData,
+      usage_stats: {
+        sessions: 10,
+        subagents: 2,
+        prompts: 35,
+        cost_usd: 1.5,
+        total_tokens: 50_000,
+        active_days: 4,
+        streak_days: 2,
+      },
+    };
+    const modelsRoot = document.createElement("div");
+    document.body.append(modelsRoot);
+    renderModelsView(modelsRoot);
+    expect(modelsRoot.textContent).toContain("OpenCode Usage & Activity");
+    expect(modelsRoot.textContent).toContain("10 sessions");
+    expect(modelsRoot.textContent).toContain("$1.50");
   });
 });

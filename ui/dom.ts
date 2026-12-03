@@ -71,16 +71,42 @@ export function formatCostUsd(usd: number): string {
   return `$${usd.toFixed(2)}`;
 }
 
+export async function copyTextReliable(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below for sandboxed iframes without Clipboard Permissions-Policy
+  }
+
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    ta.style.top = "0";
+    document.body.append(ta);
+    ta.focus();
+    ta.select();
+    const ok = typeof document.execCommand === "function" && document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export function copyToClipboard(text: string, btn: HTMLButtonElement, defaultLabel: string): void {
-  void navigator.clipboard
-    ?.writeText(text)
-    .then(() => {
-      btn.textContent = "Copied!";
-      setTimeout(() => {
-        if (btn.isConnected) btn.textContent = defaultLabel;
-      }, 1_400);
-    })
-    .catch(() => undefined);
+  void copyTextReliable(text).then((ok) => {
+    if (!ok) return;
+    btn.textContent = "Copied!";
+    setTimeout(() => {
+      if (btn.isConnected) btn.textContent = defaultLabel;
+    }, 1_400);
+  });
 }
 
 export function renderDiffPatch(patch: string): HTMLElement {

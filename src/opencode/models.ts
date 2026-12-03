@@ -1,4 +1,9 @@
-import type { OpenCodeClient, UsageLimitsInfo, UsageLimitsMeter } from "@opencode/client";
+import type {
+  OpenCodeClient,
+  SessionStatsInfo,
+  UsageLimitsInfo,
+  UsageLimitsMeter,
+} from "@opencode/client";
 import type { BridgeConfig } from "../config.js";
 import { toIsoTimestamp } from "../formatters.js";
 import type { Logger } from "../logger.js";
@@ -10,6 +15,7 @@ import type {
   CompactProviderInfo,
   CompactUsageLimits,
   CompactUsageMeter,
+  CompactUsageStats,
   ListModelsParams,
   ListModelsResult,
 } from "./types.js";
@@ -39,6 +45,21 @@ function mapUsageLimits(raw: UsageLimitsInfo | null | undefined): CompactUsageLi
   };
 }
 
+function mapUsageStats(raw: SessionStatsInfo | undefined): CompactUsageStats | undefined {
+  if (!raw) return undefined;
+  const t = raw.tokens;
+  const totalTokens = t.input + t.output + t.reasoning + t.cache.read + t.cache.write;
+  return {
+    sessions: raw.sessions,
+    subagents: raw.subagents,
+    prompts: raw.prompts,
+    cost_usd: raw.cost,
+    total_tokens: totalTokens,
+    active_days: raw.activeDays,
+    streak_days: raw.streak,
+  };
+}
+
 export async function listModelsCatalog(
   client: OpenCodeClient,
   params: ListModelsParams,
@@ -53,14 +74,17 @@ export async function listModelsCatalog(
   const includeAgents = params.include_agents ?? true;
   const location = { directory: deps.cwd };
 
-  const [initialModelsRes, defaultRes, providersRes, agentsRes, usageRes] = await Promise.all([
-    client.model.list({ location, types: ["chat"] }),
-    client.model.default({ location }),
-    client.provider.list({ location }),
-    includeAgents ? client.agent.list({ location }) : Promise.resolve(undefined),
-    client.experimental?.usage?.limits?.({ location }).catch(() => undefined) ??
-      Promise.resolve(undefined),
-  ]);
+  const [initialModelsRes, defaultRes, providersRes, agentsRes, usageRes, statsRes] =
+    await Promise.all([
+      client.model.list({ location, types: ["chat"] }),
+      client.model.default({ location }),
+      client.provider.list({ location }),
+      includeAgents ? client.agent.list({ location }) : Promise.resolve(undefined),
+      client.experimental?.usage?.limits?.({ location }).catch(() => undefined) ??
+        Promise.resolve(undefined),
+      client.experimental?.session?.stats?.({ tools: "none" }).catch(() => undefined) ??
+        Promise.resolve(undefined),
+    ]);
 
   let modelsRes = initialModelsRes;
   for (let attempt = 1; attempt <= 2 && modelsRes.data.length === 0; attempt++) {
@@ -132,6 +156,7 @@ export async function listModelsCatalog(
     bridgeDefaults.default_permission_mode !== undefined;
 
   const usageLimits = mapUsageLimits(usageRes?.data);
+  const usageStats = mapUsageStats(statsRes);
 
   return {
     cwd: modelsRes.location.directory,
@@ -142,5 +167,6 @@ export async function listModelsCatalog(
     filtered_out_count: filteredOutCount,
     ...(agents !== undefined ? { agents } : {}),
     ...(usageLimits !== undefined ? { usage_limits: usageLimits } : {}),
+    ...(usageStats !== undefined ? { usage_stats: usageStats } : {}),
   };
 }
