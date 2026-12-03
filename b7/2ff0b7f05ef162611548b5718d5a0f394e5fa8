@@ -1,0 +1,48 @@
+AGENTS.md
+  h_cf5ef453a1a9ed 22
+docs/roadmaps/002-v0.3.0-sdk-insights-and-refactors.md
+  h_cf5ef453a1a9ed 1-27
+docs/roadmaps/README.md
+  h_cf5ef453a1a9ed 1-8
+src/opencode-client.ts
+  h_cf5ef453a1a9ed 13,16,23,166-174,402-409,446,642-648
+src/opencode/export.ts
+  h_cf5ef453a1a9ed 1-95
+src/opencode/models.ts
+  h_cf5ef453a1a9ed 1-146
+src/opencode/types.ts
+  h_cf5ef453a1a9ed 43-58,67,153,252-258,295
+src/tools/list-models.ts
+  h_cf5ef453a1a9ed 20-25,76-88
+src/tools/manage-session.ts
+  h_cf5ef453a1a9ed 47-50,63,78-79,180-192
+src/tools/session-status.ts
+  h_cf5ef453a1a9ed 48
+tests/ui/components-and-detail.test.ts
+  h_cf5ef453a1a9ed 10,201,209-211
+tests/unit/mcp-server.test.ts
+  h_cf5ef453a1a9ed 147-153,316-323
+tests/unit/opencode-client.test.ts
+  h_cf5ef453a1a9ed 854-946
+ui/api.ts
+  h_cf5ef453a1a9ed 15
+ui/api/sessions.ts
+  h_cf5ef453a1a9ed 383-418
+ui/types.ts
+  h_cf5ef453a1a9ed 20,74,114-129,138
+ui/views/models-view.ts
+  h_cf5ef453a1a9ed 214-215,220-245
+ui/views/session-detail.ts
+  h_cf5ef453a1a9ed 5,62-66,231
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "b72ff0b7f05ef162611548b5718d5a0f394e5fa8",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
