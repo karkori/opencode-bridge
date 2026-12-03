@@ -851,4 +851,97 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     expect(modelListSpy).toHaveBeenCalledTimes(2);
     expect(result.models.map((m) => m.model)).toEqual(["opencode-go/deepseek-v4.1-flash"]);
   });
+
+  it("maps experimental.usage.limits in listModels, git_branch in getSessionStatus, and redacts secrets in exportSession", async () => {
+    const fakeClient = {
+      model: {
+        list: vi.fn().mockResolvedValue({
+          data: [],
+          location: { directory: process.cwd() },
+        }),
+        default: vi.fn().mockResolvedValue({ data: undefined }),
+      },
+      provider: {
+        list: vi.fn().mockResolvedValue({ data: [] }),
+      },
+      agent: {
+        list: vi.fn().mockResolvedValue({ data: [] }),
+      },
+      session: {
+        get: vi.fn().mockResolvedValue(baseSession()),
+        active: vi.fn().mockResolvedValue({}),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+      },
+      message: {
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+      },
+      permission: {
+        list: vi.fn().mockResolvedValue([]),
+      },
+      vcs: {
+        get: vi.fn().mockResolvedValue({
+          location: { directory: "/workspace/demo" },
+          data: { branch: { current: "feat/phase-5", default: "main" } },
+        }),
+      },
+      experimental: {
+        job: { list: vi.fn().mockResolvedValue([]) },
+        usage: {
+          limits: vi.fn().mockResolvedValue({
+            location: { directory: process.cwd() },
+            data: {
+              workspace: { id: "ws_1", name: "Team Go", usageURL: "https://opencode.ai/usage" },
+              go: {
+                rolling: { percent: 18, limited: false, resetsAt: 1_700_000_000_000 },
+                weekly: { percent: 42, limited: false, resetsAt: 1_700_100_000_000 },
+                monthly: { percent: 65, limited: false, resetsAt: 1_700_200_000_000 },
+              },
+              budgets: [],
+            },
+          }),
+        },
+        session: {
+          export: vi.fn().mockResolvedValue({
+            info: baseSession({ title: "Exportable Session" }),
+            messages: [
+              {
+                id: "msg_u1",
+                sessionID: "ses_parent1234",
+                type: "user",
+                time: { created: 1_000 },
+                text: "Check Authorization: Bearer topsecret123",
+              },
+              {
+                id: "msg_a1",
+                sessionID: "ses_parent1234",
+                type: "assistant",
+                time: { created: 2_000, completed: 2_500 },
+                content: [{ type: "text", text: "Done cleanly." }],
+              },
+            ],
+          }),
+        },
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+      modelListRetryDelayMs: 0,
+    });
+
+    const models = await service.listModels({ cwd: process.cwd() });
+    expect(models.usage_limits?.workspace_name).toBe("Team Go");
+    expect(models.usage_limits?.go?.rolling.percent).toBe(18);
+
+    const status = await service.getSessionStatus({ session_id: "ses_parent1234" });
+    expect(status.git_branch).toBe("feat/phase-5");
+
+    const exported = await service.exportSession({ session_id: "ses_parent1234" });
+    expect(exported.message_count).toBe(2);
+    expect(exported.markdown).toContain("# Exportable Session");
+    expect(exported.markdown).toContain("## User");
+    expect(exported.markdown).toContain("[REDACTED]");
+    expect(exported.markdown).not.toContain("topsecret123");
+  });
 });

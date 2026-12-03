@@ -17,6 +17,7 @@ export interface SessionSummary {
   cost_usd?: number;
   tokens?: CompactTokenUsage;
   archived?: boolean;
+  git_branch?: string;
   updated_at: string;
   created_at: string;
 }
@@ -70,6 +71,7 @@ export interface SessionStatusData {
   cost_usd?: number;
   tokens?: CompactTokenUsage;
   archived?: boolean;
+  git_branch?: string;
   updated_at: string;
   pending_permissions: Array<{ id: string; action: string; resources: string[] }>;
   active_background_jobs?: ActiveBackgroundJob[];
@@ -109,6 +111,22 @@ export interface AgentItem {
   description?: string;
 }
 
+export interface CompactUsageMeter {
+  percent: number;
+  limited: boolean;
+  resets_at: string;
+}
+
+export interface CompactUsageLimits {
+  workspace_name?: string;
+  usage_url?: string;
+  go?: {
+    rolling: CompactUsageMeter;
+    weekly: CompactUsageMeter;
+    monthly: CompactUsageMeter;
+  };
+}
+
 export interface ModelsData {
   cwd: string;
   default_model?: string;
@@ -117,6 +135,7 @@ export interface ModelsData {
   models: ModelItem[];
   filtered_out_count: number;
   agents?: AgentItem[];
+  usage_limits?: CompactUsageLimits;
 }
 
 export interface SessionsData {

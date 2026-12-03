@@ -211,8 +211,36 @@ export function renderModelsView(container: HTMLElement): void {
   });
 
   toolbar.append(search, providerSelect);
+  const quotaCard = renderUsageLimitsCard(data);
+  if (quotaCard) container.append(quotaCard);
   container.append(toolbar, renderPresetsManagerCard(), modelListContainer);
   renderModelCardsInto(modelListContainer, data);
+}
+
+function renderUsageLimitsCard(data: ModelsData): HTMLElement | null {
+  const go = data.usage_limits?.go;
+  if (!go) return null;
+
+  const card = el("div", "card");
+  const title = data.usage_limits?.workspace_name
+    ? `OpenCode Go Quota (${data.usage_limits.workspace_name})`
+    : "OpenCode Go Quota";
+  card.append(el("div", "title-text", title));
+
+  const row = el("div", "chip-row");
+  const meters = [
+    { label: "Rolling", meter: go.rolling },
+    { label: "Weekly", meter: go.weekly },
+    { label: "Monthly", meter: go.monthly },
+  ];
+  for (const entry of meters) {
+    const cls = entry.meter.limited ? "pill pill-failed" : "pill";
+    const pill = el("span", cls, `${entry.label}: ${Math.round(entry.meter.percent)}%`);
+    pill.title = `Resets at ${entry.meter.resets_at}`;
+    row.append(pill);
+  }
+  card.append(row);
+  return card;
 }
 
 function renderPresetsManagerCard(): HTMLElement {

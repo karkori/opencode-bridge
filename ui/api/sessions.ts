@@ -380,6 +380,42 @@ export async function handleCancelJob(
   requestRender();
 }
 
+export async function handleExportSession(sessionId: string): Promise<void> {
+  state.error = null;
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: { action: "export", session_id: sessionId },
+    });
+    const err = extractError(res);
+    if (err || !res.structuredContent) {
+      state.error = err ?? "Failed to export session transcript.";
+    } else {
+      const payload = res.structuredContent as {
+        message_count?: number;
+        markdown?: string;
+      };
+      const markdown = payload.markdown ?? "";
+      const count = payload.message_count ?? 0;
+      let copied = false;
+      try {
+        if (markdown && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(markdown);
+          copied = true;
+        }
+      } catch {
+        copied = false;
+      }
+      state.notice = copied
+        ? `Exported ${count} message(s) to clipboard as Markdown.`
+        : `Exported ${count} message(s) (${markdown.length} chars) — clipboard unavailable in this host.`;
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+  }
+  requestRender();
+}
+
 export async function handleImportContext(sessionId: string, focus?: string): Promise<void> {
   if (state.importingContext) return;
   state.importingContext = true;

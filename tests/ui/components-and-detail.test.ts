@@ -7,6 +7,7 @@ vi.mock("../../ui/api", () => ({
   handleAbortSession: vi.fn(),
   handleCancelJob: vi.fn(),
   handleDeleteSession: vi.fn(),
+  handleExportSession: vi.fn(),
   handleForkSession: vi.fn(),
   handleImportContext: vi.fn(),
   handleRenameSession: vi.fn(),
@@ -197,6 +198,7 @@ describe("ui/views/session-detail non-destructive patching", () => {
 
   it("renders pending permissions & message errors and preserves composer + open diffs on patchSessionDetail", () => {
     state.sessionDetail = baseDetail({
+      git_branch: "feat/phase-5",
       pending_permissions: [{ id: "perm_1", action: "shell", resources: ["npm test"] }],
     });
 
@@ -204,6 +206,9 @@ describe("ui/views/session-detail non-destructive patching", () => {
     document.body.append(root);
     renderSessionDetail(root);
 
+    // Export button & git_branch badge rendered
+    expect(root.textContent).toContain("Export");
+    expect(root.textContent).toContain("git: feat/phase-5");
     // Pending permission actions rendered
     expect(root.textContent).toContain("Allow once");
     expect(root.textContent).toContain("Reject");

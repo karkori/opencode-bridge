@@ -10,17 +10,17 @@ import {
   toIsoTimestamp,
 } from "./formatters.js";
 import type { Logger } from "./logger.js";
+import { exportSessionMarkdown } from "./opencode/export.js";
 import { generateSessionSummary } from "./opencode/handoff.js";
 import { cascadeAbortSession, listActiveBackgroundJobs } from "./opencode/jobs.js";
+import { listModelsCatalog } from "./opencode/models.js";
 import type {
   AbortSessionParams,
   AbortSessionResult,
   BridgeBackend,
-  CompactAgentInfo,
-  CompactModelInfo,
-  CompactProviderInfo,
   CreateSessionParams,
   CreateSessionResult,
+  ExportSessionResult,
   ForkSessionParams,
   ForkSessionResult,
   ListModelsParams,
@@ -52,7 +52,6 @@ import {
   buildSessionPermissions,
   formatModelRef,
   inferSessionPermissionMode,
-  isModelAllowed,
   parseModelSpec,
   resolveAndValidateCwd,
   resolveEffectivePermissionMode,
@@ -164,96 +163,15 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
   async listModels(params: ListModelsParams): Promise<ListModelsResult> {
     const cwd = params.cwd ? await resolveAndValidateCwd(params.cwd) : process.cwd();
-    const includeAgents = params.include_agents ?? true;
-
-    return this.withClient(async (client) => {
-      const location = { directory: cwd };
-      const [initialModelsRes, defaultRes, providersRes, agentsRes] = await Promise.all([
-        client.model.list({ location, types: ["chat"] }),
-        client.model.default({ location }),
-        client.provider.list({ location }),
-        includeAgents ? client.agent.list({ location }) : Promise.resolve(undefined),
-      ]);
-
-      let modelsRes = initialModelsRes;
-      for (let attempt = 1; attempt <= 2 && modelsRes.data.length === 0; attempt++) {
-        this.logger.debug("OpenCode returned empty model list; retrying cold-start fetch", {
-          attempt,
-        });
-        if (this.modelListRetryDelayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, this.modelListRetryDelayMs));
-        }
-        modelsRes = await client.model.list({ location, types: ["chat"] });
-      }
-
-      const providerFilter = params.provider?.trim().toLowerCase();
-      let filteredOutCount = 0;
-      const models: CompactModelInfo[] = [];
-
-      for (const m of modelsRes.data) {
-        if (!m.enabled) continue;
-        if (providerFilter && m.providerID.toLowerCase() !== providerFilter) continue;
-
-        const fullSpec = `${m.providerID}/${m.modelID}`;
-        if (!isModelAllowed(fullSpec, this.config)) {
-          filteredOutCount++;
-          continue;
-        }
-
-        models.push({
-          model: fullSpec,
-          provider: m.providerID,
-          name: m.name,
-          status: m.status,
-          variants: m.variants.map((v) => v.id),
-          context_limit: m.limit.context,
-          output_limit: m.limit.output,
-        });
-      }
-
-      models.sort((a, b) => a.model.localeCompare(b.model));
-
-      const defaultSpec = defaultRes.data
-        ? `${defaultRes.data.providerID}/${defaultRes.data.modelID}`
-        : undefined;
-      const visibleDefault =
-        defaultSpec && isModelAllowed(defaultSpec, this.config) ? defaultSpec : undefined;
-
-      const providers: CompactProviderInfo[] = providersRes.data
-        .filter((p) => !providerFilter || p.id.toLowerCase() === providerFilter)
-        .map((p) => ({
-          id: p.id,
-          name: p.name,
-          activation: p.activation,
-        }));
-
-      const agents: CompactAgentInfo[] | undefined = agentsRes
-        ? agentsRes.data
-            .filter((a) => !a.hidden && (a.mode === "primary" || a.mode === "all"))
-            .map((a) => ({
-              id: a.id,
-              name: a.name,
-              mode: a.mode,
-              ...(a.description !== undefined ? { description: a.description } : {}),
-            }))
-        : undefined;
-
-      const bridgeDefaults = await this.getBridgeDefaults();
-      const hasBridgeDefaults =
-        bridgeDefaults.default_model !== undefined ||
-        bridgeDefaults.default_agent !== undefined ||
-        bridgeDefaults.default_permission_mode !== undefined;
-
-      return {
-        cwd: modelsRes.location.directory,
-        ...(visibleDefault !== undefined ? { default_model: visibleDefault } : {}),
-        ...(hasBridgeDefaults ? { bridge_defaults: bridgeDefaults } : {}),
-        providers,
-        models,
-        filtered_out_count: filteredOutCount,
-        ...(agents !== undefined ? { agents } : {}),
-      };
-    });
+    return this.withClient((client) =>
+      listModelsCatalog(client, params, {
+        cwd,
+        config: this.config,
+        logger: this.logger,
+        modelListRetryDelayMs: this.modelListRetryDelayMs,
+        getBridgeDefaults: () => this.getBridgeDefaults(),
+      }),
+    );
   }
 
   async listSessions(params: ListSessionsParams): Promise<ListSessionsResult> {
@@ -481,6 +399,14 @@ export class OpenCodeBridgeService implements BridgeBackend {
         activeMap,
         true,
       );
+      const vcsRes = await (client.vcs
+        ?.get?.({ location: { directory: sessionInfo.location.directory } })
+        .catch(() => undefined) ?? Promise.resolve(undefined));
+      const gitBranch =
+        typeof vcsRes?.data?.branch?.current === "string" &&
+        vcsRes.data.branch.current.trim().length > 0
+          ? vcsRes.data.branch.current.trim()
+          : undefined;
       const isActive = Object.prototype.hasOwnProperty.call(activeMap, sessionID);
       const chronological = [...messagesRes.data].reverse();
       const recentMessages = formatCompactMessages(
@@ -517,6 +443,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
         ...(costUsd !== undefined ? { cost_usd: costUsd } : {}),
         ...(tokens !== undefined ? { tokens } : {}),
         ...(archived !== undefined ? { archived } : {}),
+        ...(gitBranch !== undefined ? { git_branch: gitBranch } : {}),
         updated_at: toIsoTimestamp(sessionInfo.time.updated),
         pending_permissions: pendingPermissions.map((p) => ({
           id: p.id,
@@ -711,5 +638,12 @@ export class OpenCodeBridgeService implements BridgeBackend {
         cancelled: jobCancelled || childInterrupted,
       };
     });
+  }
+
+  async exportSession(params: { readonly session_id: string }): Promise<ExportSessionResult> {
+    const sessionID = assertValidSessionId(params.session_id);
+    return this.withClient((client) =>
+      exportSessionMarkdown(client, sessionID, this.getActiveSecrets()),
+    );
   }
 }

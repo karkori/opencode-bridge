@@ -17,6 +17,12 @@ const inputSchema = z.object({
     .describe("Include available primary OpenCode agents (default: true)."),
 });
 
+const usageMeterSchema = z.object({
+  percent: z.number(),
+  limited: z.boolean(),
+  resets_at: z.string(),
+});
+
 const outputSchema = z.object({
   cwd: z.string(),
   default_model: z.string().optional(),
@@ -66,6 +72,19 @@ const outputSchema = z.object({
         description: z.string().optional(),
       }),
     )
+    .optional(),
+  usage_limits: z
+    .object({
+      workspace_name: z.string().optional(),
+      usage_url: z.string().optional(),
+      go: z
+        .object({
+          rolling: usageMeterSchema,
+          weekly: usageMeterSchema,
+          monthly: usageMeterSchema,
+        })
+        .optional(),
+    })
     .optional(),
 });
 

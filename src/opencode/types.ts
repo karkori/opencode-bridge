@@ -40,6 +40,22 @@ export interface CompactAgentInfo {
   readonly description?: string;
 }
 
+export interface CompactUsageMeter {
+  readonly percent: number;
+  readonly limited: boolean;
+  readonly resets_at: string;
+}
+
+export interface CompactUsageLimits {
+  readonly workspace_name?: string;
+  readonly usage_url?: string;
+  readonly go?: {
+    readonly rolling: CompactUsageMeter;
+    readonly weekly: CompactUsageMeter;
+    readonly monthly: CompactUsageMeter;
+  };
+}
+
 export interface ListModelsResult {
   readonly cwd: string;
   readonly default_model?: string;
@@ -48,6 +64,7 @@ export interface ListModelsResult {
   readonly models: readonly CompactModelInfo[];
   readonly filtered_out_count: number;
   readonly agents?: readonly CompactAgentInfo[];
+  readonly usage_limits?: CompactUsageLimits;
 }
 
 export interface ListSessionsParams {
@@ -133,6 +150,7 @@ export interface SessionStatusResult {
   readonly cost_usd?: number;
   readonly tokens?: CompactTokenUsage;
   readonly archived?: boolean;
+  readonly git_branch?: string;
   readonly updated_at: string;
   readonly pending_permissions: readonly {
     readonly id: string;
@@ -231,6 +249,13 @@ export interface CancelJobResult {
   readonly cancelled: boolean;
 }
 
+export interface ExportSessionResult {
+  readonly session_id: string;
+  readonly title: string;
+  readonly message_count: number;
+  readonly markdown: string;
+}
+
 export interface BridgeBackend {
   listModels(params: ListModelsParams): Promise<ListModelsResult>;
   listSessions(params: ListSessionsParams): Promise<ListSessionsResult>;
@@ -267,6 +292,7 @@ export interface BridgeBackend {
     readonly job_id: string;
     readonly child_session_id?: string;
   }): Promise<CancelJobResult>;
+  exportSession(params: { readonly session_id: string }): Promise<ExportSessionResult>;
   getBridgeDefaults(): Promise<BridgeDefaults>;
   updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults>;
   getActiveSecrets(): readonly (string | undefined)[];

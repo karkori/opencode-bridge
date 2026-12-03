@@ -45,6 +45,7 @@ const outputSchema = z.object({
   cost_usd: z.number().optional(),
   tokens: tokenUsageSchema.optional(),
   archived: z.boolean().optional(),
+  git_branch: z.string().optional(),
   updated_at: z.string(),
   pending_permissions: z.array(
     z.object({

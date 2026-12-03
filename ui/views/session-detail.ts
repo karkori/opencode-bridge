@@ -2,6 +2,7 @@ import {
   app,
   handleAbortSession,
   handleDeleteSession,
+  handleExportSession,
   handleForkSession,
   handleImportContext,
   handleRenameSession,
@@ -57,6 +58,11 @@ function buildDetailNav(detail: SessionStatusData): HTMLElement {
   const forkBtn = el("button", "btn btn-sm", "Fork");
   forkBtn.addEventListener("click", () => void handleForkSession(detail.session_id));
   actions.append(forkBtn);
+
+  const exportBtn = el("button", "btn btn-sm", "Export");
+  exportBtn.title = "Export clean Markdown transcript to clipboard";
+  exportBtn.addEventListener("click", () => void handleExportSession(detail.session_id));
+  actions.append(exportBtn);
 
   const renameBtn = el("button", "btn btn-sm", "Rename");
   renameBtn.addEventListener("click", () => {
@@ -222,6 +228,7 @@ function buildDetailSummary(detail: SessionStatusData): HTMLElement {
 
   if (detail.model) meta.append(el("span", undefined, `• ${detail.model}`));
   if (detail.agent) meta.append(el("span", undefined, `• ${detail.agent}`));
+  if (detail.git_branch) meta.append(el("span", "pill mono", `git: ${detail.git_branch}`));
   if (detail.tokens && detail.tokens.total > 0) {
     meta.append(el("span", undefined, `• ${formatCompactTokens(detail.tokens.total)} tok`));
   }

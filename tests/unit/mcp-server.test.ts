@@ -144,6 +144,13 @@ function createStubBackend(): BridgeBackend {
         job_id: params.job_id,
         cancelled: true,
       }),
+    exportSession: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        title: "Demo",
+        message_count: 2,
+        markdown: "# Demo\n\n## User\n\nHello",
+      }),
     getBridgeDefaults: () => Promise.resolve({}),
     updateBridgeDefaults: (patch) =>
       Promise.resolve({
@@ -305,6 +312,14 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
     expect(
       (cancelJobRes.result?.["structuredContent"] as Record<string, unknown>)["cancelled"],
     ).toBe(true);
+
+    const exportRes = await rpcCall(clientTransport, 31, "tools/call", {
+      name: "opencode_manage_session",
+      arguments: { action: "export", session_id: "ses_created999" },
+    });
+    expect(
+      (exportRes.result?.["structuredContent"] as Record<string, unknown>)["message_count"],
+    ).toBe(2);
 
     const summarizeRes = await rpcCall(clientTransport, 23, "tools/call", {
       name: "opencode_summarize_session",

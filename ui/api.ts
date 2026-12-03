@@ -12,6 +12,7 @@ export {
   handleCancelJob,
   handleCreateSession,
   handleDeleteSession,
+  handleExportSession,
   handleForkSession,
   handleImportContext,
   handleReconnectDaemon,

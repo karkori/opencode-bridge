@@ -44,6 +44,10 @@ const inputSchema = z.discriminatedUnion("action", [
       .optional()
       .describe("Optional child subagent session ID to interrupt."),
   }),
+  z.object({
+    action: z.literal("export"),
+    session_id: sessionIdSchema.describe("Explicit OpenCode session ID (ses_...)."),
+  }),
 ]);
 
 const outputSchema = z.object({
@@ -56,6 +60,7 @@ const outputSchema = z.object({
     "reconnect",
     "revert",
     "cancel_job",
+    "export",
   ]),
   session_id: z.string().optional(),
   request_id: z.string().optional(),
@@ -70,6 +75,8 @@ const outputSchema = z.object({
   reverted_files: z.number().optional(),
   job_id: z.string().optional(),
   cancelled: z.boolean().optional(),
+  message_count: z.number().optional(),
+  markdown: z.string().optional(),
 });
 
 type ManageArgs = z.infer<typeof inputSchema>;
@@ -168,6 +175,19 @@ async function executeManageAction(args: ManageArgs, deps: ToolDeps) {
           session_id: res.session_id,
           job_id: res.job_id,
           cancelled: res.cancelled,
+        },
+      );
+    }
+    case "export": {
+      const res = await deps.backend.exportSession({ session_id: args.session_id });
+      return toToolSuccess(
+        `Exported ${res.message_count} message(s) from session ${res.session_id}.`,
+        {
+          action: "export" as const,
+          session_id: res.session_id,
+          title: res.title,
+          message_count: res.message_count,
+          markdown: res.markdown,
         },
       );
     }
