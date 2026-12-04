@@ -290,7 +290,11 @@ export async function handleSetSessionArchived(
       state.error = err;
     } else {
       state.notice = archived ? `Archived ${sessionId}.` : `Unarchived ${sessionId}.`;
-      await Promise.all([openSessionDetail(sessionId), refreshSessions(true)]);
+      if (state.selectedSessionId === sessionId) {
+        await Promise.all([openSessionDetail(sessionId), refreshSessions(true)]);
+      } else {
+        await refreshSessions(true);
+      }
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);

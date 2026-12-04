@@ -1,48 +1,176 @@
 import {
+  app,
+  handleDeleteSession,
+  handleForkSession,
+  handleSetSessionArchived,
   loadMoreSessions,
   maybeStartSessionsListPolling,
   openSessionDetail,
   refreshSessions,
 } from "../api";
+import { buildOverflowButton } from "../components/overflow-menu";
+import { openPopover } from "../components/popover";
+import { openSheet } from "../components/sheet";
+import { showToast } from "../components/toast";
 import {
-  createStatusPill,
+  copyTextReliable,
   disambiguatedWorkspaceLabel,
   el,
   formatCompactTokens,
   formatCostUsd,
   formatRelativeTime,
+  shortWorkspaceName,
 } from "../dom";
 import { getKnownWorkspaces, setSessionsListContainer, state } from "../state";
 import type { SessionSummary, StatusFilter } from "../types";
 
+export function countActiveFilters(): number {
+  let count = 0;
+  if (state.statusFilter !== "all") count += 1;
+  if (state.workspaceFilter !== "") count += 1;
+  if (state.showArchived) count += 1;
+  return count;
+}
+
+export function groupSessionsBySection(
+  sessions: readonly SessionSummary[],
+  nowMs = Date.now(),
+): Array<{ readonly label: string; readonly items: SessionSummary[] }> {
+  const attention: SessionSummary[] = [];
+  const running: SessionSummary[] = [];
+  const today: SessionSummary[] = [];
+  const earlier: SessionSummary[] = [];
+
+  const todayStart = new Date(nowMs);
+  todayStart.setHours(0, 0, 0, 0);
+  const todayStartMs = todayStart.getTime();
+
+  for (const s of sessions) {
+    if (s.status === "failed" || s.status === "interrupted") {
+      attention.push(s);
+    } else if (s.status === "running") {
+      running.push(s);
+    } else {
+      const updatedMs = Date.parse(s.updated_at);
+      if (!Number.isNaN(updatedMs) && updatedMs >= todayStartMs) {
+        today.push(s);
+      } else {
+        earlier.push(s);
+      }
+    }
+  }
+
+  const out: Array<{ readonly label: string; readonly items: SessionSummary[] }> = [];
+  if (attention.length > 0) out.push({ label: "Needs attention", items: attention });
+  if (running.length > 0) out.push({ label: "Running", items: running });
+  if (today.length > 0) out.push({ label: "Today", items: today });
+  if (earlier.length > 0) out.push({ label: "Earlier", items: earlier });
+  return out;
+}
+
+function shortModelName(model: string): string {
+  const slash = model.indexOf("/");
+  return slash >= 0 ? model.slice(slash + 1) : model;
+}
+
+function openRowDeleteSheet(s: SessionSummary): void {
+  const body = el(
+    "p",
+    "muted",
+    `Delete session "${s.title}" (${s.session_id})? This cannot be undone.`,
+  );
+  let closeFn: (() => void) | null = null;
+  const cancelBtn = el("button", "btn btn-sm", "Cancel");
+  cancelBtn.type = "button";
+  cancelBtn.addEventListener("click", () => closeFn?.());
+
+  const deleteBtn = el("button", "btn btn-sm btn-danger", "Delete");
+  deleteBtn.type = "button";
+  deleteBtn.addEventListener("click", () => {
+    closeFn?.();
+    void handleDeleteSession(s.session_id);
+  });
+
+  closeFn = openSheet({
+    title: "Delete session?",
+    body,
+    actions: [cancelBtn, deleteBtn],
+  });
+}
+
 export function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElement {
-  const card = el("div", "card card-clickable");
-  card.addEventListener("click", () => void openSessionDetail(s.session_id));
+  const row = el("div", "card card-clickable session-row");
+  row.title = [
+    s.session_id,
+    s.agent,
+    s.tokens && s.tokens.total > 0 ? `${formatCompactTokens(s.tokens.total)} tok` : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  row.addEventListener("click", () => void openSessionDetail(s.session_id));
 
-  const header = el("div", "row");
-  header.append(el("span", "title-text", s.title));
-  header.append(createStatusPill(s.status));
+  const top = el("div", "session-row-top");
+  const left = el("div", "session-row-left");
+  left.append(el("span", `row-dot row-dot-${s.status}`), el("span", "session-row-title", s.title));
 
-  const meta = el("div", "meta-line");
-  meta.append(el("span", "mono", s.session_id));
-  if (s.model) meta.append(el("span", undefined, `• ${s.model}`));
-  if (s.agent) meta.append(el("span", undefined, `• ${s.agent}`));
-  if (s.tokens && s.tokens.total > 0) {
-    meta.append(el("span", undefined, `• ${formatCompactTokens(s.tokens.total)} tok`));
-  }
-  if (s.cost_usd !== undefined && s.cost_usd > 0) {
-    meta.append(el("span", undefined, `• ${formatCostUsd(s.cost_usd)}`));
-  }
-  if (s.archived) {
-    meta.append(el("span", "pill", "archived"));
-  }
-  meta.append(el("span", undefined, `• ${formatRelativeTime(s.updated_at)}`));
+  const right = el("div", "session-row-right");
+  right.append(el("span", "muted session-row-time", formatRelativeTime(s.updated_at)));
+  right.append(
+    buildOverflowButton([
+      {
+        label: "Open",
+        onSelect: () => void openSessionDetail(s.session_id),
+      },
+      {
+        label: "Copy session ID",
+        onSelect: () => {
+          void copyTextReliable(s.session_id).then((ok) => {
+            if (ok) showToast(`Copied ${s.session_id}`);
+          });
+        },
+      },
+      {
+        label: "Fork",
+        onSelect: () => void handleForkSession(s.session_id),
+      },
+      {
+        label: "Resume in OpenCode",
+        hidden: !state.canMessageHost,
+        onSelect: () => {
+          void app.sendMessage({
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: `/opencode Inspect and stay bound to existing OpenCode session ${s.session_id} ("${s.title}" in ${s.cwd}) using opencode_session_status so we can continue working in that same OpenCode session.`,
+              },
+            ],
+          });
+        },
+      },
+      {
+        label: s.archived ? "Unarchive" : "Archive",
+        onSelect: () => void handleSetSessionArchived(s.session_id, !s.archived),
+      },
+      {
+        label: "Delete…",
+        danger: true,
+        onSelect: () => openRowDeleteSheet(s),
+      },
+    ]),
+  );
 
-  card.append(header, meta);
-  if (showCwd) {
-    card.append(el("div", "muted mono", s.cwd));
-  }
-  return card;
+  top.append(left, right);
+
+  const metaParts: string[] = [];
+  if (showCwd) metaParts.push(shortWorkspaceName(s.cwd));
+  if (s.model) metaParts.push(shortModelName(s.model));
+  if (s.cost_usd !== undefined && s.cost_usd > 0) metaParts.push(formatCostUsd(s.cost_usd));
+  if (s.archived) metaParts.push("archived");
+
+  const meta = el("div", "session-row-meta muted", metaParts.join(" · ") || s.cwd);
+  row.append(top, meta);
+  return row;
 }
 
 export function renderSessionCardsInto(resultsContainer: HTMLElement): void {
@@ -98,8 +226,12 @@ export function renderSessionCardsInto(resultsContainer: HTMLElement): void {
       resultsContainer.append(details);
     }
   } else {
-    for (const s of filtered) {
-      resultsContainer.append(renderSessionCard(s, true));
+    const sections = groupSessionsBySection(filtered);
+    for (const sec of sections) {
+      resultsContainer.append(el("div", "section-label", sec.label));
+      for (const s of sec.items) {
+        resultsContainer.append(renderSessionCard(s, true));
+      }
     }
   }
 
@@ -115,15 +247,19 @@ export function renderSessionCardsInto(resultsContainer: HTMLElement): void {
   }
 }
 
+function updateFilterButtonLabel(btn: HTMLButtonElement): void {
+  const active = countActiveFilters();
+  btn.textContent = active > 0 ? `Filters (${active}) ▾` : "Filters ▾";
+}
+
 export function renderSessionsList(container: HTMLElement): void {
-  const workspaces = getKnownWorkspaces();
   const resultsContainer = el("div", "workspace-cards");
   setSessionsListContainer(resultsContainer);
 
   const toolbar = el("div", "toolbar");
   const searchInput = el("input", "input input-grow");
   searchInput.type = "search";
-  searchInput.placeholder = "Filter by title, model, session ID…";
+  searchInput.placeholder = "Search sessions…";
   searchInput.value = state.searchQuery;
   let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   searchInput.addEventListener("input", () => {
@@ -141,71 +277,80 @@ export function renderSessionsList(container: HTMLElement): void {
     }
   });
 
-  const wsSelect = el("select", "select");
-  const allWsOpt = el("option", undefined, `All workspaces (${workspaces.length})`);
-  allWsOpt.value = "";
-  wsSelect.append(allWsOpt);
-  for (const ws of workspaces) {
-    const label = ws.count > 0 ? `${ws.label} (${ws.count})` : ws.label;
-    const opt = el("option", undefined, label);
-    opt.value = ws.cwd;
-    wsSelect.append(opt);
-  }
-  wsSelect.value = state.workspaceFilter;
-  wsSelect.addEventListener("change", () => {
-    state.workspaceFilter = wsSelect.value;
-    renderSessionCardsInto(resultsContainer);
-    void refreshSessions(true);
-  });
+  const filtersBtn = el("button", "btn btn-sm");
+  filtersBtn.type = "button";
+  updateFilterButtonLabel(filtersBtn);
 
-  toolbar.append(searchInput, wsSelect);
-  container.append(toolbar);
+  filtersBtn.addEventListener("click", () => {
+    const popBody = el("div", "picker");
 
-  const filterBar = el("div", "row");
-  const statusChips = el("div", "chip-row");
-  const statuses: Array<{ id: StatusFilter; label: string }> = [
-    { id: "all", label: "All" },
-    { id: "running", label: "Running" },
-    { id: "idle", label: "Idle" },
-    { id: "failed", label: "Failed" },
-  ];
-  for (const st of statuses) {
-    const chip = el("button", `chip${state.statusFilter === st.id ? " active" : ""}`, st.label);
-    chip.addEventListener("click", () => {
-      state.statusFilter = st.id;
-      for (const sibling of statusChips.children) {
-        sibling.classList.toggle("active", sibling === chip);
-      }
+    const statusChips = el("div", "chip-row");
+    const statuses: Array<{ id: StatusFilter; label: string }> = [
+      { id: "all", label: "All" },
+      { id: "running", label: "Running" },
+      { id: "idle", label: "Idle" },
+      { id: "failed", label: "Failed" },
+    ];
+    for (const st of statuses) {
+      const chip = el("button", `chip${state.statusFilter === st.id ? " active" : ""}`, st.label);
+      chip.type = "button";
+      chip.addEventListener("click", () => {
+        state.statusFilter = st.id;
+        for (const sibling of statusChips.children) {
+          sibling.classList.toggle("active", sibling === chip);
+        }
+        updateFilterButtonLabel(filtersBtn);
+        renderSessionCardsInto(resultsContainer);
+      });
+      statusChips.append(chip);
+    }
+
+    const workspaces = getKnownWorkspaces();
+    const wsSelect = el("select", "select select-full");
+    const allWsOpt = el("option", undefined, `All workspaces (${workspaces.length})`);
+    allWsOpt.value = "";
+    wsSelect.append(allWsOpt);
+    for (const ws of workspaces) {
+      const label = ws.count > 0 ? `${ws.label} (${ws.count})` : ws.label;
+      const opt = el("option", undefined, label);
+      opt.value = ws.cwd;
+      wsSelect.append(opt);
+    }
+    wsSelect.value = state.workspaceFilter;
+    wsSelect.addEventListener("change", () => {
+      state.workspaceFilter = wsSelect.value;
+      updateFilterButtonLabel(filtersBtn);
+      renderSessionCardsInto(resultsContainer);
+      void refreshSessions(true);
+    });
+
+    const archToggle = el("label", "toggle-label");
+    const archCheckbox = document.createElement("input");
+    archCheckbox.type = "checkbox";
+    archCheckbox.checked = state.showArchived;
+    archCheckbox.addEventListener("change", () => {
+      state.showArchived = archCheckbox.checked;
+      updateFilterButtonLabel(filtersBtn);
+      void refreshSessions();
+    });
+    archToggle.append(archCheckbox, document.createTextNode("Show archived"));
+
+    const groupToggle = el("label", "toggle-label");
+    const groupCheckbox = document.createElement("input");
+    groupCheckbox.type = "checkbox";
+    groupCheckbox.checked = state.groupByWorkspace;
+    groupCheckbox.addEventListener("change", () => {
+      state.groupByWorkspace = groupCheckbox.checked;
       renderSessionCardsInto(resultsContainer);
     });
-    statusChips.append(chip);
-  }
+    groupToggle.append(groupCheckbox, document.createTextNode("Group by workspace"));
 
-  const toggles = el("div", "inline-bar");
-
-  const archToggle = el("label", "toggle-label");
-  const archCheckbox = document.createElement("input");
-  archCheckbox.type = "checkbox";
-  archCheckbox.checked = state.showArchived;
-  archCheckbox.addEventListener("change", () => {
-    state.showArchived = archCheckbox.checked;
-    void refreshSessions();
+    popBody.append(statusChips, wsSelect, archToggle, groupToggle);
+    openPopover(filtersBtn, popBody, { placement: "down" });
   });
-  archToggle.append(archCheckbox, document.createTextNode("Archived"));
 
-  const groupToggle = el("label", "toggle-label");
-  const checkbox = document.createElement("input");
-  checkbox.type = "checkbox";
-  checkbox.checked = state.groupByWorkspace;
-  checkbox.addEventListener("change", () => {
-    state.groupByWorkspace = checkbox.checked;
-    renderSessionCardsInto(resultsContainer);
-  });
-  groupToggle.append(checkbox, document.createTextNode("Group by workspace"));
-
-  toggles.append(archToggle, groupToggle);
-  filterBar.append(statusChips, toggles);
-  container.append(filterBar, resultsContainer);
+  toolbar.append(searchInput, filtersBtn);
+  container.append(toolbar, resultsContainer);
   renderSessionCardsInto(resultsContainer);
   maybeStartSessionsListPolling();
 }
