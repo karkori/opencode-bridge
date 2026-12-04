@@ -146,7 +146,7 @@ export function renderModelCardsInto(listContainer: HTMLElement, data: ModelsDat
     const actions = el("div", "row");
     const pinBtn = el(
       "button",
-      isPinnedExact ? "btn btn-sm btn-success" : "btn btn-sm",
+      isPinnedExact ? "btn btn-sm btn-ghost" : "btn btn-sm",
       isPinnedExact ? "★ Pinned as Default" : "Pin as Default",
     );
     pinBtn.disabled = state.savingDefaults || isPinnedExact;

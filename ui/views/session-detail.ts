@@ -134,7 +134,7 @@ function buildDetailNav(detail: SessionStatusData): HTMLElement {
 
     const importBtn = el(
       "button",
-      "btn btn-sm btn-success",
+      "btn btn-sm btn-ghost",
       state.importingContext ? "Summarizing…" : "AI Summary → Chat",
     );
     importBtn.disabled = state.importingContext;
@@ -248,7 +248,7 @@ function buildDetailSummary(detail: SessionStatusData): HTMLElement {
     focusInput.addEventListener("input", () => {
       state.handoffFocusDraft = focusInput.value;
     });
-    const goBtn = el("button", "btn btn-sm btn-success", "Generate & Attach");
+    const goBtn = el("button", "btn btn-sm btn-ghost", "Generate & Attach");
     goBtn.disabled = state.importingContext;
     goBtn.addEventListener("click", () => {
       const focus = state.handoffFocusDraft;
@@ -282,7 +282,7 @@ function buildPendingPermissionsCard(detail: SessionStatusData): HTMLElement | n
       info.append(el("div", "muted mono", perm.resources.join(", ")));
     }
     const btns = el("div", "topbar-actions");
-    const allowBtn = el("button", "btn btn-sm btn-success", "Allow once");
+    const allowBtn = el("button", "btn btn-sm btn-ghost", "Allow once");
     allowBtn.addEventListener(
       "click",
       () => void handleReplyPermission(detail.session_id, perm.id, "once"),
