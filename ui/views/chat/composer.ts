@@ -1,0 +1,230 @@
+import { handleAbortSession, handleReplyPermission, handleSendPrompt } from "../../api";
+import { buildModelSelectorGrid } from "../../components/model-selector";
+import { openPopover } from "../../components/popover";
+import { BUILTIN_PROMPT_PRESETS } from "../../components/prompt-presets";
+import { buildSubagentInspector } from "../../components/subagent-inspector";
+import { el, renderDiffPatch } from "../../dom";
+import { composeModelString, requestRender, state } from "../../state";
+import type { SessionStatusData } from "../../types";
+
+const openDiffFiles = new Set<string>();
+let permsSlot: HTMLElement | null = null;
+let jobsSlot: HTMLElement | null = null;
+let changesSlot: HTMLElement | null = null;
+let actionsSlot: HTMLElement | null = null;
+let modelGridVisible = false;
+let modelGridSlot: HTMLElement | null = null;
+let currentDetail: SessionStatusData | null = null;
+
+export function clearComposerCaches(): void {
+  openDiffFiles.clear();
+  modelGridVisible = false;
+}
+
+function buildPendingPermissionsBar(detail: SessionStatusData): HTMLElement | null {
+  if (detail.pending_permissions.length === 0) return null;
+  const wrap = el("div", "composer-perms");
+  for (const perm of detail.pending_permissions) {
+    const row = el("div", "perm-bar");
+    const info = el("div", "perm-info");
+    info.append(el("span", "pill pill-running", perm.action));
+    if (perm.resources.length > 0) {
+      info.append(el("span", "muted mono", perm.resources.join(", ")));
+    }
+    const btns = el("div", "inline-bar");
+    const allowBtn = el("button", "btn btn-sm btn-primary", "Allow once");
+    allowBtn.type = "button";
+    allowBtn.addEventListener(
+      "click",
+      () => void handleReplyPermission(detail.session_id, perm.id, "once"),
+    );
+    const rejectBtn = el("button", "btn btn-sm btn-danger", "Reject");
+    rejectBtn.type = "button";
+    rejectBtn.addEventListener(
+      "click",
+      () => void handleReplyPermission(detail.session_id, perm.id, "reject"),
+    );
+    btns.append(allowBtn, rejectBtn);
+    row.append(info, btns);
+    wrap.append(row);
+  }
+  return wrap;
+}
+
+function buildSubagentsCollapsible(detail: SessionStatusData): HTMLElement | null {
+  const inspector = buildSubagentInspector(detail);
+  if (!inspector) return null;
+  const count = detail.active_background_jobs?.length ?? 0;
+  const det = document.createElement("details");
+  det.className = "step";
+  const sum = document.createElement("summary");
+  sum.textContent = count === 1 ? "1 subagent running" : `${count} subagents running`;
+  det.append(sum, inspector);
+  return det;
+}
+
+function buildChangesCollapsible(detail: SessionStatusData): HTMLElement | null {
+  if (!detail.diff || detail.diff.files_changed === 0) return null;
+  const det = document.createElement("details");
+  det.className = "step";
+  const sum = document.createElement("summary");
+  sum.textContent = `◧ ${detail.diff.files_changed} files changed +${detail.diff.total_additions} −${detail.diff.total_deletions}`;
+  det.append(sum);
+
+  const list = el("div", "step-body");
+  for (const f of detail.diff.files) {
+    const fileDet = document.createElement("details");
+    fileDet.open = openDiffFiles.has(f.file);
+    fileDet.addEventListener("toggle", () => {
+      if (fileDet.open) openDiffFiles.add(f.file);
+      else openDiffFiles.delete(f.file);
+    });
+    const fileSum = document.createElement("summary");
+    fileSum.className = "mono";
+    fileSum.textContent = `[${f.status}] ${f.file} (+${f.additions}/-${f.deletions})`;
+    fileDet.append(fileSum);
+    if (f.patch) {
+      fileDet.append(renderDiffPatch(f.patch));
+    }
+    list.append(fileDet);
+  }
+  det.append(list);
+  return det;
+}
+
+function openPresetsPopover(anchor: HTMLElement, textarea: HTMLTextAreaElement): void {
+  const allPresets = [...BUILTIN_PROMPT_PRESETS, ...(state.bridgeDefaults.prompt_presets ?? [])];
+  const menu = el("div", "menu");
+  let closeFn: (() => void) | null = null;
+  for (const preset of allPresets) {
+    const btn = el("button", "menu-item", preset.label);
+    btn.type = "button";
+    btn.title = preset.prompt;
+    btn.addEventListener("click", () => {
+      state.promptDraft = preset.prompt;
+      textarea.value = preset.prompt;
+      autoGrowTextarea(textarea);
+      textarea.focus();
+      closeFn?.();
+    });
+    menu.append(btn);
+  }
+  closeFn = openPopover(anchor, menu, { placement: "up" });
+}
+
+function autoGrowTextarea(ta: HTMLTextAreaElement): void {
+  ta.style.height = "auto";
+  const maxPx = 200;
+  ta.style.height = `${Math.min(maxPx, Math.max(44, ta.scrollHeight))}px`;
+}
+
+function renderComposerActions(detail: SessionStatusData): void {
+  if (!actionsSlot) return;
+  const isRunning = detail.status === "running";
+  const sendBtn = el(
+    "button",
+    "btn btn-sm btn-primary",
+    state.sendingPrompt ? "Sending…" : isRunning ? "Queue" : "Send",
+  );
+  sendBtn.type = "button";
+  sendBtn.disabled = state.sendingPrompt;
+  sendBtn.addEventListener("click", () => void handleSendPrompt());
+
+  const nodes: HTMLElement[] = [];
+  if (isRunning) {
+    const stopBtn = el("button", "btn btn-sm btn-danger", "Stop");
+    stopBtn.type = "button";
+    stopBtn.addEventListener("click", () => void handleAbortSession(detail.session_id));
+    nodes.push(stopBtn);
+  }
+  nodes.push(sendBtn);
+  actionsSlot.replaceChildren(...nodes);
+}
+
+export function patchComposerDynamic(detail: SessionStatusData): void {
+  currentDetail = detail;
+  const perms = buildPendingPermissionsBar(detail);
+  if (perms) permsSlot?.replaceChildren(perms);
+  else permsSlot?.replaceChildren();
+
+  const jobs = buildSubagentsCollapsible(detail);
+  if (jobs) jobsSlot?.replaceChildren(jobs);
+  else jobsSlot?.replaceChildren();
+
+  const changes = buildChangesCollapsible(detail);
+  if (changes) changesSlot?.replaceChildren(changes);
+  else changesSlot?.replaceChildren();
+
+  renderComposerActions(detail);
+}
+
+export function buildChatComposer(detail: SessionStatusData): HTMLElement {
+  currentDetail = detail;
+  const composer = el("div", "chat-composer");
+
+  permsSlot = el("div");
+  jobsSlot = el("div");
+  changesSlot = el("div");
+  modelGridSlot = el("div");
+  actionsSlot = el("div", "inline-bar");
+
+  const box = el("div", "composer-box");
+  const textarea = el("textarea", "textarea composer-textarea");
+  textarea.rows = 2;
+  textarea.placeholder = "Message OpenCode… (Enter to send, Shift+Enter for newline)";
+  textarea.value = state.promptDraft;
+
+  textarea.addEventListener("input", () => {
+    const prev = state.promptDraft;
+    state.promptDraft = textarea.value;
+    autoGrowTextarea(textarea);
+    if (prev.length === 0 && textarea.value === "/") {
+      openPresetsPopover(presetsBtn, textarea);
+    }
+  });
+
+  textarea.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !state.sendingPrompt) {
+      ev.preventDefault();
+      void handleSendPrompt();
+    }
+  });
+
+  const chipsRow = el("div", "composer-chips");
+  const leftChips = el("div", "inline-bar");
+
+  const modelLabel = composeModelString(state.promptSel) || detail.model || "Model";
+  const modelChip = el("button", "chip", `${modelLabel} ▾`);
+  modelChip.type = "button";
+  modelChip.addEventListener("click", () => {
+    modelGridVisible = !modelGridVisible;
+    if (modelGridVisible && modelGridSlot) {
+      modelGridSlot.replaceChildren(
+        buildModelSelectorGrid(
+          state.promptSel,
+          (next) => {
+            state.promptSel = next;
+            modelChip.textContent = `${composeModelString(next) || detail.model || "Model"} ▾`;
+            requestRender();
+          },
+          { allowInherit: true, inheritLabel: "(Keep session model)" },
+        ),
+      );
+    } else {
+      modelGridSlot?.replaceChildren();
+    }
+  });
+
+  const presetsBtn = el("button", "chip", "Presets ▾");
+  presetsBtn.type = "button";
+  presetsBtn.addEventListener("click", () => openPresetsPopover(presetsBtn, textarea));
+
+  leftChips.append(modelChip, presetsBtn);
+  chipsRow.append(leftChips, actionsSlot);
+
+  box.append(textarea, modelGridSlot, chipsRow);
+  composer.append(permsSlot, jobsSlot, changesSlot, box);
+
+  patchComposerDynamic(currentDetail);
+  return composer;
+}

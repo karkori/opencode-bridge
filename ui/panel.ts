@@ -12,6 +12,8 @@ import {
   stopSessionPolling,
   stopSessionsListPolling,
 } from "./api";
+import { closeAllOverlays, hasOpenOverlay } from "./components/overlay";
+import { showToast } from "./components/toast";
 import { createRefreshIcon, el } from "./dom";
 import {
   applySessionsPayload,
@@ -23,24 +25,51 @@ import {
   state,
   syncDraftsFromDefaults,
 } from "./state";
-import type { ActiveTab, SessionsData } from "./types";
+import type { Route, SessionsData } from "./types";
 import { renderModelsView } from "./views/models-view";
 import { renderNewSessionView } from "./views/new-session";
 import { patchSessionDetail, renderSessionDetail } from "./views/session-detail";
 import { renderSessionCardsInto, renderSessionsList } from "./views/sessions-list";
 
+let lastToastNotice: string | null = null;
+
+function navigateTo(route: Route): void {
+  closeAllOverlays();
+  stopSessionPolling();
+  stopSessionsListPolling();
+  state.route = route;
+  state.error = null;
+  if (route === "list") {
+    state.selectedSessionId = null;
+    state.sessionDetail = null;
+    state.timeline = null;
+    state.optimisticPrompt = null;
+    void refreshSessions(true);
+  } else if (route === "new") {
+    if (!state.modelsData) void loadModels();
+    else if (!state.newSelFromCard) syncDraftsFromDefaults(true);
+  } else if (route === "settings") {
+    if (!state.modelsData) void loadModels();
+  }
+  render();
+}
+
 function buildTopbar(): HTMLElement {
   const topbar = el("header", "topbar");
   const brand = el("div", "brand");
+
   const dot = el("span", `brand-dot${state.daemonConnected ? "" : " is-offline"}`);
   dot.title = state.daemonConnected
     ? `Connected to OpenCode daemon${state.serverVersion ? ` v${state.serverVersion}` : ""}`
-    : "OpenCode daemon unreachable";
+    : "OpenCode daemon unreachable — click Reconnect";
   brand.append(dot);
-  brand.append(el("span", "brand-title", "OpenCode Bridge"));
+
+  const titleEl = el("span", "brand-title", "OpenCode");
   if (state.daemonConnected && state.serverVersion) {
-    brand.append(el("span", "muted mono", `v${state.serverVersion}`));
+    titleEl.title = `OpenCode Bridge v${state.serverVersion}`;
   }
+  brand.append(titleEl);
+
   if (!state.daemonConnected) {
     const reconnectBtn = el("button", "btn btn-sm btn-danger", "Reconnect");
     reconnectBtn.disabled = state.loading;
@@ -52,20 +81,26 @@ function buildTopbar(): HTMLElement {
   }
 
   const topActions = el("div", "topbar-actions");
-  const defaultLabel = state.bridgeDefaults.default_model
-    ? `★ ${state.bridgeDefaults.default_model}`
-    : "Default: OpenCode native";
-  const defaultChip = el("button", "default-chip", defaultLabel);
-  defaultChip.title = "Click to change default model & effort level for new Antigravity sessions";
-  defaultChip.addEventListener("click", () => {
-    state.tab = "models";
-    if (!state.modelsData) void loadModels();
-    render();
+
+  const newBtn = el("button", "btn btn-sm btn-primary", "+ New");
+  newBtn.type = "button";
+  newBtn.addEventListener("click", () => navigateTo("new"));
+
+  const settingsBtn = el(
+    "button",
+    `btn btn-sm btn-ghost btn-icon${state.route === "settings" ? " active" : ""}`,
+    "⚙",
+  );
+  settingsBtn.type = "button";
+  settingsBtn.title = "Settings & Defaults";
+  settingsBtn.setAttribute("aria-label", "Settings");
+  settingsBtn.addEventListener("click", () => {
+    navigateTo(state.route === "settings" ? "list" : "settings");
   });
 
   const refreshBtn = el(
     "button",
-    `btn btn-sm btn-icon${state.loading || state.syncing ? " is-spinning" : ""}`,
+    `btn btn-sm btn-ghost btn-icon${state.loading || state.syncing ? " is-spinning" : ""}`,
   );
   refreshBtn.type = "button";
   refreshBtn.title = "Refresh";
@@ -73,78 +108,79 @@ function buildTopbar(): HTMLElement {
   refreshBtn.disabled = state.loading;
   refreshBtn.append(createRefreshIcon());
   refreshBtn.addEventListener("click", () => {
-    if (state.tab === "models") void loadModels();
-    else if (state.selectedSessionId) void openSessionDetail(state.selectedSessionId);
-    else void refreshSessions();
+    if (state.route === "settings") void loadModels();
+    else if (state.route === "chat" && state.selectedSessionId) {
+      void openSessionDetail(state.selectedSessionId);
+    } else {
+      void refreshSessions();
+    }
   });
   setRefreshButton(refreshBtn);
 
-  topActions.append(defaultChip, refreshBtn);
+  topActions.append(newBtn, settingsBtn, refreshBtn);
   topbar.append(brand, topActions);
   return topbar;
-}
-
-function buildTabs(): HTMLElement {
-  const tabs = el("nav", "tabs");
-  const tabDefs: Array<{ id: ActiveTab; label: string }> = [
-    { id: "sessions", label: `Sessions (${state.sessions.length})` },
-    { id: "models", label: "Models & Defaults" },
-    { id: "new", label: "+ New Session" },
-  ];
-  for (const t of tabDefs) {
-    const btn = el("button", `tab-btn${state.tab === t.id ? " active" : ""}`, t.label);
-    btn.addEventListener("click", () => {
-      stopSessionPolling();
-      stopSessionsListPolling();
-      state.tab = t.id;
-      state.error = null;
-      if (t.id === "sessions") {
-        state.selectedSessionId = null;
-      } else if (t.id === "new") {
-        if (!state.modelsData) void loadModels();
-        else if (!state.newSelFromCard) syncDraftsFromDefaults(true);
-      } else if (!state.modelsData) {
-        void loadModels();
-      }
-      render();
-    });
-    tabs.append(btn);
-  }
-  return tabs;
 }
 
 function render(): void {
   const root = document.getElementById("app");
   if (!root) return;
+
+  if (state.notice && state.notice !== lastToastNotice) {
+    lastToastNotice = state.notice;
+    showToast(state.notice, "info");
+  } else if (!state.notice) {
+    lastToastNotice = null;
+  }
+
   root.replaceChildren();
 
   const shell = el("div", "app-shell");
-  const content = el("main", "content");
+  const content = el("main", `content${state.route === "chat" ? " content-chat" : ""}`);
+
   if (state.error) {
-    content.append(el("div", "banner banner-error", state.error));
-  }
-  if (state.notice) {
-    content.append(el("div", "banner banner-info", state.notice));
+    const errBanner = el("div", "banner banner-error banner-dismissible");
+    errBanner.append(el("span", undefined, state.error));
+    const dismissBtn = el("button", "btn btn-sm btn-ghost btn-icon", "✕");
+    dismissBtn.type = "button";
+    dismissBtn.setAttribute("aria-label", "Dismiss error");
+    dismissBtn.addEventListener("click", () => {
+      state.error = null;
+      render();
+    });
+    errBanner.append(dismissBtn);
+    content.append(errBanner);
   }
 
-  if (state.tab === "sessions") {
-    if (state.selectedSessionId) renderSessionDetail(content);
-    else renderSessionsList(content);
-  } else if (state.tab === "models") {
+  if (state.route === "chat" && state.selectedSessionId) {
+    renderSessionDetail(content);
+  } else if (state.route === "settings") {
     renderModelsView(content);
-  } else {
+  } else if (state.route === "new") {
     renderNewSessionView(content);
+  } else {
+    renderSessionsList(content);
   }
 
-  shell.append(buildTopbar(), buildTabs(), content);
+  shell.append(buildTopbar(), content);
   root.append(shell);
 }
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  if (hasOpenOverlay()) return;
+  const active = document.activeElement?.tagName;
+  if (active === "INPUT" || active === "TEXTAREA" || active === "SELECT") return;
+  if (state.route !== "list") {
+    ev.preventDefault();
+    navigateTo("list");
+  }
+});
 
 setRenderFn(render);
 setRenderSessionCardsFn(renderSessionCardsInto);
 setPatchSessionDetailFn(patchSessionDetail);
 
-// Register handlers BEFORE connect() so no initial notification is missed.
 app.ontoolinput = () => {
   state.loading = true;
   render();
@@ -179,7 +215,6 @@ async function boot(): Promise<void> {
   state.canMessageHost = Boolean(caps?.message);
   state.canUpdateContext = Boolean(caps?.updateModelContext);
 
-  // Fetch sessions first so state.newCwd reflects a real user workspace before loading models
   if (state.sessions.length === 0 && !state.error) {
     await refreshSessions();
   }

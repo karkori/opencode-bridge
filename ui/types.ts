@@ -162,8 +162,89 @@ export interface ModelSelection {
   agent: string;
 }
 
-export type ActiveTab = "sessions" | "models" | "new";
+export type Route = "list" | "chat" | "new" | "settings";
 export type StatusFilter = "all" | "running" | "idle" | "failed";
+
+export interface TimelineTool {
+  id: string;
+  name: string;
+  status: "streaming" | "running" | "completed" | "error";
+  summary?: string;
+  output_preview?: string;
+  output_truncated?: boolean;
+  error?: string;
+  duration_ms?: number;
+}
+
+export interface TimelineReasoning {
+  text: string;
+  truncated: boolean;
+  duration_ms?: number;
+}
+
+export interface TimelineTokens {
+  input: number;
+  output: number;
+  reasoning: number;
+  total: number;
+}
+
+export type TimelineItem =
+  | {
+      kind: "user";
+      id: string;
+      created_at: string;
+      text: string;
+      truncated: boolean;
+    }
+  | {
+      kind: "assistant";
+      id: string;
+      created_at: string;
+      completed_at?: string;
+      in_progress: boolean;
+      model?: string;
+      agent?: string;
+      finish?: string;
+      error?: string;
+      cost_usd?: number;
+      tokens?: TimelineTokens;
+      reasoning: TimelineReasoning[];
+      tools: TimelineTool[];
+      text: string;
+      text_truncated: boolean;
+    }
+  | {
+      kind: "shell";
+      id: string;
+      created_at: string;
+      command: string;
+      status: "running" | "exited" | "timeout" | "killed";
+      exit?: number;
+      output_preview?: string;
+      output_truncated?: boolean;
+    }
+  | {
+      kind: "compaction";
+      id: string;
+      created_at: string;
+      status: "running" | "completed" | "failed";
+      summary?: string;
+    };
+
+export interface TimelineState {
+  session_id: string;
+  items: TimelineItem[];
+  next_cursor?: string;
+  has_more: boolean;
+  loading_older: boolean;
+}
+
+export interface OptimisticPrompt {
+  session_id: string;
+  text: string;
+  created_at_ms: number;
+}
 
 export interface ExportedTranscript {
   session_id: string;
@@ -173,7 +254,7 @@ export interface ExportedTranscript {
 }
 
 export interface UiState {
-  tab: ActiveTab;
+  route: Route;
   loading: boolean;
   syncing: boolean;
   error: string | null;
@@ -200,6 +281,8 @@ export interface UiState {
   groupByWorkspace: boolean;
   selectedSessionId: string | null;
   sessionDetail: SessionStatusData | null;
+  timeline: TimelineState | null;
+  optimisticPrompt: OptimisticPrompt | null;
   exportedTranscript: ExportedTranscript | null;
   promptDraft: string;
   promptSel: ModelSelection;

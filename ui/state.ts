@@ -9,7 +9,7 @@ export const emptySelection = (): ModelSelection => ({
 });
 
 export const state: UiState = {
-  tab: "sessions",
+  route: "list",
   loading: true,
   syncing: false,
   error: null,
@@ -36,6 +36,8 @@ export const state: UiState = {
   groupByWorkspace: true,
   selectedSessionId: null,
   sessionDetail: null,
+  timeline: null,
+  optimisticPrompt: null,
   exportedTranscript: null,
   promptDraft: "",
   promptSel: emptySelection(),

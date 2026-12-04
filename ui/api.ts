@@ -7,6 +7,7 @@ export {
   type SessionPollOptions,
 } from "./api/client";
 export { loadModels, saveBridgeDefaults } from "./api/models";
+export { loadTimeline } from "./api/timeline";
 export {
   handleAbortSession,
   handleCancelJob,

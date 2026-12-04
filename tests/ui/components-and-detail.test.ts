@@ -3,11 +3,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ModelsData, SessionStatusData } from "../../ui/types";
 
 vi.mock("../../ui/api", () => ({
-  app: { updateModelContext: vi.fn().mockResolvedValue(undefined) },
+  app: {
+    updateModelContext: vi.fn().mockResolvedValue(undefined),
+    openLink: vi.fn().mockResolvedValue({ isError: false }),
+  },
   handleAbortSession: vi.fn(),
   handleCancelJob: vi.fn(),
   handleDeleteSession: vi.fn(),
-  handleExportSession: vi.fn(),
+  handleExportSession: vi.fn().mockResolvedValue(undefined),
   handleForkSession: vi.fn(),
   handleImportContext: vi.fn(),
   handleRenameSession: vi.fn(),
@@ -15,12 +18,15 @@ vi.mock("../../ui/api", () => ({
   handleRevertSession: vi.fn(),
   handleSendPrompt: vi.fn(),
   handleSetSessionArchived: vi.fn(),
+  loadTimeline: vi.fn().mockResolvedValue(undefined),
   openSessionDetail: vi.fn(),
   refreshSessions: vi.fn().mockResolvedValue(undefined),
   stopSessionPolling: vi.fn(),
 }));
 
+import { handleExportSession, handleReplyPermission } from "../../ui/api";
 import { buildModelSelectorGrid } from "../../ui/components/model-selector";
+import { closeAllOverlays, getOverlayRoot } from "../../ui/components/overlay";
 import { buildPromptPresetChips } from "../../ui/components/prompt-presets";
 import { buildSubagentInspector } from "../../ui/components/subagent-inspector";
 import { emptySelection, state } from "../../ui/state";
@@ -191,13 +197,62 @@ describe("ui components", () => {
 
 describe("ui/views/session-detail non-destructive patching", () => {
   beforeEach(() => {
+    closeAllOverlays();
     document.body.replaceChildren();
     state.modelsData = sampleModelsData;
     state.selectedSessionId = "ses_ui_detail_1";
     state.promptDraft = "Draft in progress";
+    state.optimisticPrompt = null;
+    state.exportedTranscript = null;
+    state.timeline = {
+      session_id: "ses_ui_detail_1",
+      has_more: false,
+      loading_older: false,
+      items: [
+        {
+          kind: "user",
+          id: "m1",
+          created_at: "2026-12-01T19:00:00.000Z",
+          text: "Run tests",
+          truncated: false,
+        },
+        {
+          kind: "assistant",
+          id: "m2",
+          created_at: "2026-12-01T19:00:01.000Z",
+          completed_at: "2026-12-01T19:00:02.000Z",
+          in_progress: false,
+          reasoning: [{ text: "Need to run vitest", truncated: false, duration_ms: 400 }],
+          tools: [
+            {
+              id: "t1",
+              name: "bash",
+              status: "completed",
+              summary: "npm test",
+              output_preview: "61 passed",
+              duration_ms: 600,
+            },
+          ],
+          text: "",
+          text_truncated: false,
+        },
+        {
+          kind: "assistant",
+          id: "m3",
+          created_at: "2026-12-01T19:00:03.000Z",
+          completed_at: "2026-12-01T19:00:04.000Z",
+          in_progress: false,
+          error: "Permission denied for shell",
+          reasoning: [],
+          tools: [],
+          text: "All **done**.",
+          text_truncated: false,
+        },
+      ],
+    };
   });
 
-  it("renders pending permissions & message errors and preserves composer + open diffs on patchSessionDetail", () => {
+  it("groups consecutive assistant items, keeps steps closed by default, preserves composer & open steps on patch, and handles permissions", () => {
     state.sessionDetail = baseDetail({
       pending_permissions: [{ id: "perm_1", action: "shell", resources: ["npm test"] }],
     });
@@ -206,22 +261,35 @@ describe("ui/views/session-detail non-destructive patching", () => {
     document.body.append(root);
     renderSessionDetail(root);
 
-    // Export button rendered
-    expect(root.textContent).toContain("Export");
-    // Pending permission actions rendered
-    expect(root.textContent).toContain("Allow once");
-    expect(root.textContent).toContain("Reject");
-    // Message error rendered
+    // 2 consecutive assistant items grouped into 1 .turn block
+    const turns = root.querySelectorAll(".turn");
+    expect(turns).toHaveLength(1);
+
+    // Steps collapsible is closed by default
+    const stepsDetails = turns[0]?.querySelector<HTMLDetailsElement>("details.step");
+    expect(stepsDetails).not.toBeNull();
+    expect(stepsDetails?.open).toBe(false);
+    stepsDetails!.open = true;
+    stepsDetails!.dispatchEvent(new Event("toggle"));
+
+    // Markdown rendered in turn
+    expect(turns[0]?.querySelector("strong")?.textContent).toBe("done");
     expect(root.textContent).toContain("Permission denied for shell");
 
-    const textareaBefore = root.querySelector("textarea");
+    // Pending permission actions rendered and wired
+    const allowBtn = [...root.querySelectorAll("button")].find(
+      (b) => b.textContent === "Allow once",
+    );
+    const rejectBtn = [...root.querySelectorAll("button")].find((b) => b.textContent === "Reject");
+    expect(allowBtn).toBeDefined();
+    expect(rejectBtn).toBeDefined();
+    allowBtn?.click();
+    expect(handleReplyPermission).toHaveBeenCalledWith("ses_ui_detail_1", "perm_1", "once");
+
+    const textareaBefore = root.querySelector<HTMLTextAreaElement>("textarea.composer-textarea");
     expect(textareaBefore).not.toBeNull();
     textareaBefore!.value = "Keep my draft";
-
-    const diffDetailsBefore = root.querySelector<HTMLDetailsElement>("details");
-    expect(diffDetailsBefore).not.toBeNull();
-    diffDetailsBefore!.open = true;
-    diffDetailsBefore!.dispatchEvent(new Event("toggle"));
+    textareaBefore!.focus();
 
     // Simulate a polling tick update
     state.sessionDetail = baseDetail({
@@ -234,16 +302,18 @@ describe("ui/views/session-detail non-destructive patching", () => {
     expect(patched).toBe(true);
 
     // Textarea DOM node and unsaved value are preserved
-    expect(root.querySelector("textarea")).toBe(textareaBefore);
-    expect(root.querySelector("textarea")?.value).toBe("Keep my draft");
+    expect(root.querySelector("textarea.composer-textarea")).toBe(textareaBefore);
+    expect(root.querySelector<HTMLTextAreaElement>("textarea.composer-textarea")?.value).toBe(
+      "Keep my draft",
+    );
 
-    // Open diff <details> remains open after patch
-    const diffDetailsAfter = root.querySelector<HTMLDetailsElement>("details");
-    expect(diffDetailsAfter?.open).toBe(true);
+    // Open steps <details> remains open after patch
+    const stepsAfter = root.querySelector<HTMLDetailsElement>(".turn details.step");
+    expect(stepsAfter?.open).toBe(true);
     expect(root.textContent).toContain("$0.08");
   });
 
-  it("renders Exported Markdown preview card and OpenCode Usage & Activity card", () => {
+  it("opens Export sheet from overflow menu and toggles optimistic user bubble", async () => {
     state.sessionDetail = baseDetail();
     state.exportedTranscript = {
       session_id: "ses_ui_detail_1",
@@ -256,11 +326,43 @@ describe("ui/views/session-detail non-destructive patching", () => {
     document.body.append(detailRoot);
     renderSessionDetail(detailRoot);
 
-    expect(detailRoot.textContent).toContain("Exported Markdown (2 messages)");
-    expect(detailRoot.textContent).toContain("Save .md");
-    expect(detailRoot.textContent).toContain("Close");
-    const previews = [...detailRoot.querySelectorAll<HTMLTextAreaElement>("textarea")];
-    expect(previews.some((ta) => ta.value.includes("# Test Session"))).toBe(true);
+    const overflowBtn = detailRoot.querySelector<HTMLButtonElement>(
+      'button[aria-label="More actions"]',
+    );
+    expect(overflowBtn).not.toBeNull();
+    overflowBtn!.click();
+
+    const exportMenuItem = [
+      ...getOverlayRoot().querySelectorAll<HTMLButtonElement>(".menu-item"),
+    ].find((b) => b.textContent === "Export Markdown…");
+    expect(exportMenuItem).toBeDefined();
+    exportMenuItem!.click();
+    await Promise.resolve();
+
+    expect(handleExportSession).toHaveBeenCalledWith("ses_ui_detail_1");
+    expect(getOverlayRoot().textContent).toContain("Exported Markdown (2 messages)");
+    expect(getOverlayRoot().querySelector<HTMLTextAreaElement>("textarea")?.value).toContain(
+      "# Test Session",
+    );
+
+    // Optimistic bubble appears when pending and disappears once matched in timeline
+    state.optimisticPrompt = {
+      session_id: "ses_ui_detail_1",
+      text: "Next prompt",
+      created_at_ms: Date.now(),
+    };
+    patchSessionDetail();
+    expect(detailRoot.querySelector(".msg-user-optimistic")?.textContent).toContain("Next prompt");
+
+    state.timeline!.items.push({
+      kind: "user",
+      id: "m4",
+      created_at: new Date().toISOString(),
+      text: "Next prompt",
+      truncated: false,
+    });
+    patchSessionDetail();
+    expect(detailRoot.querySelector(".msg-user-optimistic")).toBeNull();
 
     state.modelsData = {
       ...sampleModelsData,

@@ -15,6 +15,7 @@ import {
   stopSessionPolling,
 } from "./client";
 import { loadModels } from "./models";
+import { loadTimeline } from "./timeline";
 
 export async function refreshSessions(silent = false, append = false): Promise<void> {
   if (append) {
@@ -66,16 +67,22 @@ export async function openSessionDetail(sessionId: string): Promise<void> {
   stopSessionPolling();
   if (state.selectedSessionId !== sessionId) {
     state.exportedTranscript = null;
+    state.timeline = null;
+    state.optimisticPrompt = null;
   }
+  state.route = "chat";
   state.selectedSessionId = sessionId;
   state.loading = true;
   state.error = null;
   requestRender();
   try {
-    const res = await app.callServerTool({
-      name: "opencode_session_status",
-      arguments: { session_id: sessionId, messages_limit: 8, include_diff: true },
-    });
+    const [res] = await Promise.all([
+      app.callServerTool({
+        name: "opencode_session_status",
+        arguments: { session_id: sessionId, messages_limit: 2, include_diff: true },
+      }),
+      loadTimeline(sessionId),
+    ]);
     const err = extractError(res);
     if (err) {
       state.error = err;
@@ -98,17 +105,26 @@ export async function openSessionDetail(sessionId: string): Promise<void> {
 export async function handleSendPrompt(): Promise<void> {
   if (!state.selectedSessionId || !state.promptDraft.trim() || state.sendingPrompt) return;
   const targetSessionId = state.selectedSessionId;
+  const promptText = state.promptDraft.trim();
   const previousAssistantCount =
-    state.sessionDetail?.recent_messages.filter((m) => m.role === "assistant").length ?? 0;
+    state.timeline?.session_id === targetSessionId
+      ? state.timeline.items.filter((m) => m.kind === "assistant").length
+      : (state.sessionDetail?.recent_messages.filter((m) => m.role === "assistant").length ?? 0);
   state.sendingPrompt = true;
   state.error = null;
   state.notice = null;
+  state.optimisticPrompt = {
+    session_id: targetSessionId,
+    text: promptText,
+    created_at_ms: Date.now(),
+  };
+  state.promptDraft = "";
   requestRender();
   try {
     const chosenModel = composeModelString(state.promptSel);
     const args: Record<string, unknown> = {
       session_id: targetSessionId,
-      prompt: state.promptDraft.trim(),
+      prompt: promptText,
       wait: false,
     };
     if (chosenModel) args["model"] = chosenModel;
@@ -119,8 +135,9 @@ export async function handleSendPrompt(): Promise<void> {
     if (err) {
       state.error = err;
       state.notice = null;
+      state.optimisticPrompt = null;
+      state.promptDraft = promptText;
     } else {
-      state.promptDraft = "";
       await openSessionDetail(targetSessionId);
       startSessionPolling(targetSessionId, {
         previousAssistantCount,
@@ -132,6 +149,8 @@ export async function handleSendPrompt(): Promise<void> {
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
     state.notice = null;
+    state.optimisticPrompt = null;
+    state.promptDraft = promptText;
   } finally {
     state.sendingPrompt = false;
     requestRender();
@@ -141,6 +160,7 @@ export async function handleSendPrompt(): Promise<void> {
 export async function handleForkSession(
   sessionId: string,
   beforeMessageId?: string,
+  prefillText?: string,
 ): Promise<void> {
   state.loading = true;
   state.error = null;
@@ -161,6 +181,9 @@ export async function handleForkSession(
       const forkedId = typeof payload?.["session_id"] === "string" ? payload["session_id"] : null;
       if (forkedId) {
         state.notice = `Forked into ${forkedId}`;
+        if (prefillText !== undefined) {
+          state.promptDraft = prefillText;
+        }
         await refreshSessions();
         await openSessionDetail(forkedId);
       }
@@ -290,7 +313,10 @@ export async function handleDeleteSession(sessionId: string): Promise<void> {
       state.confirmDeleteSessionId = null;
       state.selectedSessionId = null;
       state.sessionDetail = null;
+      state.timeline = null;
+      state.optimisticPrompt = null;
       state.exportedTranscript = null;
+      if (state.route === "chat") state.route = "list";
       state.notice = `Deleted session ${sessionId}.`;
       await refreshSessions(true);
     }
@@ -578,7 +604,7 @@ export async function handleCreateSession(sendInitialPrompt: boolean): Promise<v
 
     state.newTitle = "";
     state.newPrompt = "";
-    state.tab = "sessions";
+    state.route = "chat";
     state.notice = null;
     await refreshSessions(true);
     await openSessionDetail(createdId);

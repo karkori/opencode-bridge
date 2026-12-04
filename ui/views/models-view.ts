@@ -163,7 +163,7 @@ export function renderModelCardsInto(listContainer: HTMLElement, data: ModelsDat
         agent: state.bridgeDefaults.default_agent ?? "",
       };
       state.newSelFromCard = true;
-      state.tab = "new";
+      state.route = "new";
       requestRender();
     });
 

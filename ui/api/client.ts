@@ -11,6 +11,7 @@ import {
 } from "../state";
 import type { SessionStatusData, SessionsData } from "../types";
 import { refreshSessions } from "./sessions";
+import { loadTimeline } from "./timeline";
 
 export const app = new App({ name: "OpenCode Bridge", version: "0.2.0" }, {});
 
@@ -37,7 +38,7 @@ export function stopSessionsListPolling(): void {
 
 export function maybeStartSessionsListPolling(): void {
   const hasRunning = state.activeCount > 0 || state.sessions.some((s) => s.status === "running");
-  if (!hasRunning || state.tab !== "sessions" || state.selectedSessionId !== null) {
+  if (!hasRunning || state.route !== "list" || state.selectedSessionId !== null) {
     stopSessionsListPolling();
     return;
   }
@@ -45,7 +46,7 @@ export function maybeStartSessionsListPolling(): void {
 
   sessionsListPollTimer = setInterval(() => {
     if (sessionsListPollInFlight) return;
-    if (state.tab !== "sessions" || state.selectedSessionId !== null) {
+    if (state.route !== "list" || state.selectedSessionId !== null) {
       stopSessionsListPolling();
       return;
     }
@@ -61,7 +62,7 @@ export function maybeStartSessionsListPolling(): void {
         },
       })
       .then((res) => {
-        if (state.tab !== "sessions" || state.selectedSessionId !== null) return;
+        if (state.route !== "list" || state.selectedSessionId !== null) return;
         const err = extractError(res);
         if (!err && res.structuredContent) {
           applySessionsPayload(res.structuredContent as unknown as SessionsData);
@@ -102,27 +103,30 @@ export function startSessionPolling(sessionId: string, options: SessionPollOptio
 
   sessionPollTimer = setInterval(() => {
     if (pollInFlight) return;
-    if (state.tab !== "sessions" || state.selectedSessionId !== sessionId) {
+    if (state.route !== "chat" || state.selectedSessionId !== sessionId) {
       stopSessionPolling();
       return;
     }
     pollInFlight = true;
     setSyncing(true);
-    void app
-      .callServerTool({
+    void Promise.all([
+      app.callServerTool({
         name: "opencode_session_status",
-        arguments: { session_id: sessionId, messages_limit: 8, include_diff: true },
-      })
-      .then((res) => {
+        arguments: { session_id: sessionId, messages_limit: 2, include_diff: true },
+      }),
+      loadTimeline(sessionId),
+    ])
+      .then(([res]) => {
         if (state.selectedSessionId !== sessionId) return;
         const err = extractError(res);
         if (!err && res.structuredContent) {
           const detail = res.structuredContent as unknown as SessionStatusData;
           state.sessionDetail = detail;
 
-          const assistantCount = detail.recent_messages.filter(
-            (m) => m.role === "assistant",
-          ).length;
+          const assistantCount =
+            state.timeline?.session_id === sessionId
+              ? state.timeline.items.filter((m) => m.kind === "assistant").length
+              : detail.recent_messages.filter((m) => m.role === "assistant").length;
 
           if (detail.status === "running") {
             sawRunning = true;
