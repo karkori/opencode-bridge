@@ -2,6 +2,18 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
+## [0.3.0] — 2026-12-04
+
+### Added
+
+- **Session Markdown Export:** `opencode_manage_session` (`action: "export"`, app-only) with preview card, **Copy**, **Save `.md`** to `<cwd>/.opencode/exports/opencode-<session_id>.md`, and **Close**.
+- **OpenCode Usage & Activity:** sessions, prompts, tokens, USD cost and quotas in _Models & Defaults_ (`experimental.session.stats` + `experimental.usage.limits`).
+- **Roadmap history:** `docs/roadmaps/`.
+
+### Changed
+
+- Further backend modularization (`src/opencode/{models,export}.ts`). Git branch indicator deferred.
+
 ## [0.2.0] — 2026-12-02
 
 ### Added

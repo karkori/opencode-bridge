@@ -14,6 +14,7 @@ Delegate coding tasks, code reviews, second opinions, and multi-turn engineering
   - Live daemon health badge (`Connected v2.x` / `Disconnected`) with one-click **Reconnect**.
   - Workspace-grouped & filterable session list (with `cursor` pagination, **Load more…**, **Archived** toggle, live pulsing `running` status, USD cost & token/context usage).
   - Non-destructive session detail view with pending permission approval buttons (**Allow once** / **Reject**), syntax-colored file diffs (`+`/`-`/`@@`, zero `innerHTML`), per-message **Fork here**, safe **Revert**, live **Subagent Inspector**, **Rename / Archive / Delete**, and **Quick Prompt Presets** (`Cmd/Ctrl+Enter` to submit).
+  - **Export session to Markdown** (preview, **Copy**, **Save `.md`** to `<cwd>/.opencode/exports/`) and **OpenCode Usage & Activity** card (sessions, tokens, cost, quotas).
   - Cascading **Provider → Model → Effort / Variant → Agent** selectors.
   - **Pinned Bridge Defaults:** pin a default model + effort level + agent + permission profile + custom prompt presets (`${PLUGIN_DATA}/preferences.json`, or shared via `OPENCODE_BRIDGE_DATA_DIR`) that Antigravity automatically uses for all new OpenCode sessions.
   - **Non-Mutating AI Context Handoff (`AI Summary → Chat`):** uses OpenCode's out-of-band `session.generate` API (with optional `focus` prompt) to distill a full OpenCode session into a concise orchestration brief for Antigravity without running `/compact` or altering OpenCode history.

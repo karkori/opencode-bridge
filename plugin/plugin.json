@@ -1,7 +1,7 @@
 {
   "name": "opencode-bridge",
   "displayName": "OpenCode Bridge",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Connect Google Antigravity to your local OpenCode 2.x daemon to delegate tasks to configured models and manage persistent multi-turn sessions via MCP.",
   "author": {
     "name": "karkori",
