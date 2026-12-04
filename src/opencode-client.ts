@@ -14,6 +14,7 @@ import { exportSessionMarkdown } from "./opencode/export.js";
 import { generateSessionSummary } from "./opencode/handoff.js";
 import { cascadeAbortSession, listActiveBackgroundJobs } from "./opencode/jobs.js";
 import { listModelsCatalog } from "./opencode/models.js";
+import { fetchSessionTimeline } from "./opencode/timeline.js";
 import type {
   AbortSessionParams,
   AbortSessionResult,
@@ -35,6 +36,8 @@ import type {
   ReplyPermissionResult,
   SessionStatusParams,
   SessionStatusResult,
+  SessionTimelineParams,
+  SessionTimelineResult,
   SummarizeSessionParams,
   SummarizeSessionResult,
 } from "./opencode/types.js";
@@ -638,6 +641,26 @@ export class OpenCodeBridgeService implements BridgeBackend {
     const sessionID = assertValidSessionId(params.session_id);
     return this.withClient((client) =>
       exportSessionMarkdown(client, sessionID, this.getActiveSecrets(), params.save_to_file),
+    );
+  }
+
+  async getSessionTimeline(params: SessionTimelineParams): Promise<SessionTimelineResult> {
+    const sessionID = assertValidSessionId(params.session_id);
+    const limit = Math.min(Math.max(1, params.limit ?? 40), 100);
+    const cursor =
+      params.cursor !== undefined && params.cursor.trim().length > 0
+        ? params.cursor.trim()
+        : undefined;
+    return this.withClient((client) =>
+      fetchSessionTimeline(
+        client,
+        {
+          sessionID,
+          limit,
+          ...(cursor !== undefined ? { cursor } : {}),
+        },
+        this.getActiveSecrets(),
+      ),
     );
   }
 }

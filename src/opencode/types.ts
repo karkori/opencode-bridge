@@ -267,6 +267,86 @@ export interface ExportSessionResult {
   readonly saved_path?: string;
 }
 
+export interface TimelineTool {
+  readonly id: string;
+  readonly name: string;
+  readonly status: "streaming" | "running" | "completed" | "error";
+  readonly summary?: string;
+  readonly output_preview?: string;
+  readonly output_truncated?: boolean;
+  readonly error?: string;
+  readonly duration_ms?: number;
+}
+
+export interface TimelineReasoning {
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly duration_ms?: number;
+}
+
+export interface TimelineTokens {
+  readonly input: number;
+  readonly output: number;
+  readonly reasoning: number;
+  readonly total: number;
+}
+
+export type TimelineItem =
+  | {
+      readonly kind: "user";
+      readonly id: string;
+      readonly created_at: string;
+      readonly text: string;
+      readonly truncated: boolean;
+    }
+  | {
+      readonly kind: "assistant";
+      readonly id: string;
+      readonly created_at: string;
+      readonly completed_at?: string;
+      readonly in_progress: boolean;
+      readonly model?: string;
+      readonly agent?: string;
+      readonly finish?: string;
+      readonly error?: string;
+      readonly cost_usd?: number;
+      readonly tokens?: TimelineTokens;
+      readonly reasoning: readonly TimelineReasoning[];
+      readonly tools: readonly TimelineTool[];
+      readonly text: string;
+      readonly text_truncated: boolean;
+    }
+  | {
+      readonly kind: "shell";
+      readonly id: string;
+      readonly created_at: string;
+      readonly command: string;
+      readonly status: "running" | "exited" | "timeout" | "killed";
+      readonly exit?: number;
+      readonly output_preview?: string;
+      readonly output_truncated?: boolean;
+    }
+  | {
+      readonly kind: "compaction";
+      readonly id: string;
+      readonly created_at: string;
+      readonly status: "running" | "completed" | "failed";
+      readonly summary?: string;
+    };
+
+export interface SessionTimelineParams {
+  readonly session_id: string;
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+export interface SessionTimelineResult {
+  readonly session_id: string;
+  readonly items: readonly TimelineItem[];
+  readonly next_cursor?: string;
+  readonly has_more: boolean;
+}
+
 export interface BridgeBackend {
   listModels(params: ListModelsParams): Promise<ListModelsResult>;
   listSessions(params: ListSessionsParams): Promise<ListSessionsResult>;
@@ -307,6 +387,7 @@ export interface BridgeBackend {
     readonly session_id: string;
     readonly save_to_file?: boolean;
   }): Promise<ExportSessionResult>;
+  getSessionTimeline(params: SessionTimelineParams): Promise<SessionTimelineResult>;
   getBridgeDefaults(): Promise<BridgeDefaults>;
   updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults>;
   getActiveSecrets(): readonly (string | undefined)[];

@@ -179,10 +179,10 @@ function summarizeInline(
   return `${redacted.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
 }
 
-export function summarizeToolPart(
+export function toolInputPreview(
   part: SessionMessageAssistantTool,
   secrets: readonly (string | undefined)[] = [],
-): string {
+): string | undefined {
   const status = part.state.status;
   let preview: string | undefined;
 
@@ -228,6 +228,16 @@ export function summarizeToolPart(
     }
   }
 
+  return preview ? summarizeInline(preview, 85, secrets) : undefined;
+}
+
+export function summarizeToolPart(
+  part: SessionMessageAssistantTool,
+  secrets: readonly (string | undefined)[] = [],
+): string {
+  const status = part.state.status;
+  const preview = toolInputPreview(part, secrets);
+
   if (status === "error") {
     const errMsg = summarizeInline(part.state.error.message, 60, secrets);
     return preview
@@ -236,10 +246,9 @@ export function summarizeToolPart(
   }
 
   if (preview) {
-    const compactPreview = summarizeInline(preview, 85, secrets);
     return status === "completed"
-      ? `${part.name}: ${compactPreview}`
-      : `${part.name}(${status}): ${compactPreview}`;
+      ? `${part.name}: ${preview}`
+      : `${part.name}(${status}): ${preview}`;
   }
 
   return status === "completed" ? part.name : `${part.name}(${status})`;

@@ -163,6 +163,34 @@ function createStubBackend(): BridgeBackend {
           ? { saved_path: `/workspace/demo/.opencode/exports/opencode-${params.session_id}.md` }
           : {}),
       }),
+    getSessionTimeline: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        items: [
+          {
+            kind: "user",
+            id: "msg_1",
+            created_at: "2026-12-01T19:00:00.000Z",
+            text: "Hello",
+            truncated: false,
+          },
+          {
+            kind: "assistant",
+            id: "msg_2",
+            created_at: "2026-12-01T19:00:01.000Z",
+            completed_at: "2026-12-01T19:00:03.000Z",
+            in_progress: false,
+            model: "opencode-go/deepseek-v4.1-flash",
+            agent: "build",
+            finish: "stop",
+            reasoning: [{ text: "Checking", truncated: false, duration_ms: 500 }],
+            tools: [],
+            text: "Hi!",
+            text_truncated: false,
+          },
+        ],
+        has_more: false,
+      }),
     getBridgeDefaults: () => Promise.resolve({}),
     updateBridgeDefaults: (patch) =>
       Promise.resolve({
@@ -245,6 +273,7 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
       "opencode_manage_session",
       "opencode_prompt",
       "opencode_session_status",
+      "opencode_session_timeline",
       "opencode_set_defaults",
       "opencode_summarize_session",
     ]);
@@ -263,6 +292,19 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
     expect(manageTool?._meta).toMatchObject({
       ui: { visibility: ["app"] },
     });
+
+    const timelineTool = tools.find((t) => t.name === "opencode_session_timeline");
+    expect(timelineTool?._meta).toMatchObject({
+      ui: { visibility: ["app"] },
+    });
+
+    const timelineRes = await rpcCall(clientTransport, 23, "tools/call", {
+      name: "opencode_session_timeline",
+      arguments: { session_id: "ses_created999", limit: 20 },
+    });
+    expect(
+      (timelineRes.result?.["structuredContent"] as { items: unknown[] })["items"],
+    ).toHaveLength(2);
 
     const manageRes = await rpcCall(clientTransport, 24, "tools/call", {
       name: "opencode_manage_session",

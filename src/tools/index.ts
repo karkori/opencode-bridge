@@ -8,6 +8,7 @@ import { registerListSessionsTool } from "./list-sessions.js";
 import { registerManageSessionTool } from "./manage-session.js";
 import { registerPromptTool } from "./prompt.js";
 import { registerSessionStatusTool } from "./session-status.js";
+import { registerSessionTimelineTool } from "./session-timeline.js";
 import { registerSetDefaultsTool } from "./set-defaults.js";
 import { registerSummarizeSessionTool } from "./summarize-session.js";
 
@@ -23,4 +24,5 @@ export function registerBridgeTools(server: McpServer, deps: ToolDeps): void {
   registerSetDefaultsTool(server, deps);
   registerSummarizeSessionTool(server, deps);
   registerManageSessionTool(server, deps);
+  registerSessionTimelineTool(server, deps);
 }
