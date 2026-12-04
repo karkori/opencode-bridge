@@ -1,10 +1,10 @@
 import { handleAbortSession, handleReplyPermission, handleSendPrompt } from "../../api";
-import { buildModelSelectorGrid } from "../../components/model-selector";
+import { buildAgentChip, buildModelChip } from "../../components/model-picker";
 import { openPopover } from "../../components/popover";
 import { BUILTIN_PROMPT_PRESETS } from "../../components/prompt-presets";
 import { buildSubagentInspector } from "../../components/subagent-inspector";
 import { el, renderDiffPatch } from "../../dom";
-import { composeModelString, requestRender, state } from "../../state";
+import { state } from "../../state";
 import type { SessionStatusData } from "../../types";
 
 const openDiffFiles = new Set<string>();
@@ -12,13 +12,10 @@ let permsSlot: HTMLElement | null = null;
 let jobsSlot: HTMLElement | null = null;
 let changesSlot: HTMLElement | null = null;
 let actionsSlot: HTMLElement | null = null;
-let modelGridVisible = false;
-let modelGridSlot: HTMLElement | null = null;
 let currentDetail: SessionStatusData | null = null;
 
 export function clearComposerCaches(): void {
   openDiffFiles.clear();
-  modelGridVisible = false;
 }
 
 function buildPendingPermissionsBar(detail: SessionStatusData): HTMLElement | null {
@@ -165,7 +162,6 @@ export function buildChatComposer(detail: SessionStatusData): HTMLElement {
   permsSlot = el("div");
   jobsSlot = el("div");
   changesSlot = el("div");
-  modelGridSlot = el("div");
   actionsSlot = el("div", "inline-bar");
 
   const box = el("div", "composer-box");
@@ -192,37 +188,41 @@ export function buildChatComposer(detail: SessionStatusData): HTMLElement {
 
   const chipsRow = el("div", "composer-chips");
   const leftChips = el("div", "inline-bar");
+  const pickerSlot = el("div", "inline-bar");
 
-  const modelLabel = composeModelString(state.promptSel) || detail.model || "Model";
-  const modelChip = el("button", "chip", `${modelLabel} ▾`);
-  modelChip.type = "button";
-  modelChip.addEventListener("click", () => {
-    modelGridVisible = !modelGridVisible;
-    if (modelGridVisible && modelGridSlot) {
-      modelGridSlot.replaceChildren(
-        buildModelSelectorGrid(
-          state.promptSel,
-          (next) => {
-            state.promptSel = next;
-            modelChip.textContent = `${composeModelString(next) || detail.model || "Model"} ▾`;
-            requestRender();
-          },
-          { allowInherit: true, inheritLabel: "(Keep session model)" },
-        ),
-      );
-    } else {
-      modelGridSlot?.replaceChildren();
-    }
-  });
+  const renderPickers = (): void => {
+    const modelChip = buildModelChip(
+      state.promptSel,
+      (next) => {
+        state.promptSel = next;
+        renderPickers();
+      },
+      {
+        allowInherit: true,
+        inheritLabel: detail.model || "Keep model",
+        placement: "up",
+      },
+    );
+    const agentChip = buildAgentChip(
+      state.promptSel,
+      (next) => {
+        state.promptSel = next;
+        renderPickers();
+      },
+      { inheritLabel: detail.agent || "Default agent", placement: "up" },
+    );
+    pickerSlot.replaceChildren(modelChip, agentChip);
+  };
+  renderPickers();
 
   const presetsBtn = el("button", "chip", "Presets ▾");
   presetsBtn.type = "button";
   presetsBtn.addEventListener("click", () => openPresetsPopover(presetsBtn, textarea));
 
-  leftChips.append(modelChip, presetsBtn);
+  leftChips.append(pickerSlot, presetsBtn);
   chipsRow.append(leftChips, actionsSlot);
 
-  box.append(textarea, modelGridSlot, chipsRow);
+  box.append(textarea, chipsRow);
   composer.append(permsSlot, jobsSlot, changesSlot, box);
 
   patchComposerDynamic(currentDetail);

@@ -1,108 +1,196 @@
 import { handleCreateSession } from "../api";
-import { buildModelSelectorGrid } from "../components/model-selector";
+import { buildAgentChip, buildModelChip } from "../components/model-picker";
+import { openPopover } from "../components/popover";
 import { buildPromptPresetChips } from "../components/prompt-presets";
-import { el } from "../dom";
+import { el, shortWorkspaceName } from "../dom";
 import { getKnownWorkspaces, requestRender, state } from "../state";
 
-function appendWorkspaceField(card: HTMLElement): void {
+function buildWorkspaceChip(): HTMLButtonElement {
   const workspaces = getKnownWorkspaces();
-  const wsLabel = el("label", "field-label", "Workspace");
-  const wsSelect = el("select", "select select-full");
-  for (const ws of workspaces) {
-    const opt = el("option", undefined, `${ws.label} — ${ws.cwd}`);
-    opt.value = ws.cwd;
-    wsSelect.append(opt);
-  }
-  const customOpt = el("option", undefined, "Custom directory path…");
-  customOpt.value = "__custom__";
-  wsSelect.append(customOpt);
+  const current = workspaces.find((w) => w.cwd === state.newCwd);
+  const label = current
+    ? current.label
+    : state.newCwd
+      ? shortWorkspaceName(state.newCwd)
+      : "Select workspace";
 
-  const isKnown = workspaces.some((w) => w.cwd === state.newCwd);
-  if (!isKnown && state.newCwd) {
-    state.newWorkspaceMode = "custom";
-  }
-  wsSelect.value = state.newWorkspaceMode === "custom" ? "__custom__" : state.newCwd;
-  wsSelect.addEventListener("change", () => {
-    if (wsSelect.value === "__custom__") {
-      state.newWorkspaceMode = "custom";
-    } else {
-      state.newWorkspaceMode = "recent";
-      state.newCwd = wsSelect.value;
+  const chip = el("button", "chip", `📁 ${label} ▾`);
+  chip.type = "button";
+  chip.title = state.newCwd || "Choose workspace directory";
+
+  chip.addEventListener("click", () => {
+    const content = el("div", "picker");
+    const list = el("div", "menu");
+    let closeFn: (() => void) | null = null;
+
+    for (const ws of workspaces) {
+      const btn = el(
+        "button",
+        `menu-item${state.newCwd === ws.cwd ? " active" : ""}`,
+        `${ws.label} — ${ws.cwd}`,
+      );
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        state.newWorkspaceMode = "recent";
+        state.newCwd = ws.cwd;
+        closeFn?.();
+        requestRender();
+      });
+      list.append(btn);
     }
-    requestRender();
-  });
-  wsLabel.append(wsSelect);
-  card.append(wsLabel);
 
-  if (state.newWorkspaceMode === "custom" || workspaces.length === 0) {
-    const cwdInput = el("input", "input mono");
-    cwdInput.placeholder = "/absolute/path/to/repository";
-    cwdInput.value = state.newCwd;
-    cwdInput.addEventListener("input", () => {
-      state.newCwd = cwdInput.value;
+    const customWrap = el("div", "picker-footer");
+    const customInput = el("input", "input mono");
+    customInput.placeholder = "Custom path (/abs/path)…";
+    customInput.value = state.newWorkspaceMode === "custom" ? state.newCwd : "";
+    const applyBtn = el("button", "btn btn-sm btn-primary", "Use path");
+    applyBtn.type = "button";
+    const applyCustom = (): void => {
+      const val = customInput.value.trim();
+      if (!val) return;
+      state.newWorkspaceMode = "custom";
+      state.newCwd = val;
+      closeFn?.();
+      requestRender();
+    };
+    applyBtn.addEventListener("click", applyCustom);
+    customInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        applyCustom();
+      }
     });
-    card.append(cwdInput);
-  }
+    customWrap.append(customInput, applyBtn);
+
+    content.append(list, customWrap);
+    closeFn = openPopover(chip, content, { placement: "down" });
+  });
+
+  return chip;
 }
 
-function renderPermissionProfile(): HTMLElement {
-  const permLabel = el("div", "field-label", "Permission profile");
-  const seg = el("div", "segmented");
+function buildPermissionChip(): HTMLButtonElement {
+  const label = state.newPermissionMode === "readonly" ? "👁 Read-only ▾" : "🛡 Safe ▾";
+  const chip = el("button", "chip", label);
+  chip.type = "button";
 
-  const safeBtn = el("button", `seg-btn${state.newPermissionMode === "safe" ? " active" : ""}`);
-  safeBtn.type = "button";
-  safeBtn.append(
-    el("span", "seg-title", "Safe (default)"),
-    el("span", "seg-desc", "Edits & tools in workspace; blocks secrets & hangs"),
-  );
-  safeBtn.addEventListener("click", () => {
-    state.newPermissionMode = "safe";
-    requestRender();
+  chip.addEventListener("click", () => {
+    const menu = el("div", "menu");
+    let closeFn: (() => void) | null = null;
+
+    const options: Array<{
+      mode: "safe" | "readonly";
+      title: string;
+      desc: string;
+    }> = [
+      {
+        mode: "safe",
+        title: "🛡 Safe (default)",
+        desc: "Edits & tools in workspace; blocks secrets & hangs",
+      },
+      {
+        mode: "readonly",
+        title: "👁 Read-only",
+        desc: "Code reviews & analysis only; no edits or shell",
+      },
+    ];
+
+    for (const opt of options) {
+      const btn = el(
+        "button",
+        `menu-item picker-row${state.newPermissionMode === opt.mode ? " active" : ""}`,
+      );
+      btn.type = "button";
+      btn.append(el("div", undefined, opt.title), el("div", "muted", opt.desc));
+      btn.addEventListener("click", () => {
+        state.newPermissionMode = opt.mode;
+        closeFn?.();
+        requestRender();
+      });
+      menu.append(btn);
+    }
+
+    closeFn = openPopover(chip, menu, { placement: "down" });
   });
 
-  const roBtn = el("button", `seg-btn${state.newPermissionMode === "readonly" ? " active" : ""}`);
-  roBtn.type = "button";
-  roBtn.append(
-    el("span", "seg-title", "Read-only"),
-    el("span", "seg-desc", "Code reviews & analysis only; no edits or shell"),
-  );
-  roBtn.addEventListener("click", () => {
-    state.newPermissionMode = "readonly";
-    requestRender();
-  });
+  return chip;
+}
 
-  seg.append(safeBtn, roBtn);
-  permLabel.append(seg);
-  return permLabel;
+function autoGrow(ta: HTMLTextAreaElement): void {
+  ta.style.height = "auto";
+  ta.style.height = `${Math.min(240, Math.max(72, ta.scrollHeight))}px`;
 }
 
 export function renderNewSessionView(container: HTMLElement): void {
-  const card = el("div", "card form-grid");
-  card.append(el("div", "title-text", "New Persistent OpenCode Session"));
+  const wrap = el("div", "new-session-wrap");
 
-  appendWorkspaceField(card);
+  const top = el("div", "inline-bar");
+  const backBtn = el("button", "btn btn-sm btn-ghost btn-icon", "←");
+  backBtn.type = "button";
+  backBtn.setAttribute("aria-label", "Back to sessions");
+  backBtn.addEventListener("click", () => {
+    state.route = "list";
+    requestRender();
+  });
+  top.append(backBtn, el("h2", "new-session-heading", "What should OpenCode do?"));
+
+  const promptArea = el("textarea", "textarea new-session-textarea");
+  promptArea.placeholder = "Describe the task… (Enter to start, Shift+Enter for newline)";
+  promptArea.value = state.newPrompt;
+  promptArea.addEventListener("input", () => {
+    state.newPrompt = promptArea.value;
+    autoGrow(promptArea);
+  });
+  promptArea.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !state.loading) {
+      ev.preventDefault();
+      void handleCreateSession(true);
+    }
+  });
+
+  const presets = buildPromptPresetChips((preset) => {
+    state.newPrompt = preset.prompt;
+    promptArea.value = preset.prompt;
+    if (preset.permission_mode) {
+      state.newPermissionMode = preset.permission_mode;
+    }
+    requestRender();
+  });
 
   const defaultHint = state.bridgeDefaults.default_model
-    ? `(Bridge default: ${state.bridgeDefaults.default_model})`
-    : `(OpenCode default: ${state.modelsData?.default_model ?? "auto"})`;
+    ? `Default (${state.bridgeDefaults.default_model})`
+    : `Native (${state.modelsData?.default_model ?? "auto"})`;
 
-  card.append(
-    buildModelSelectorGrid(
+  const chipsRow = el("div", "composer-chips");
+  const leftChips = el("div", "inline-bar");
+  leftChips.append(
+    buildWorkspaceChip(),
+    buildModelChip(
       state.newSel,
       (next) => {
         state.newSel = next;
         requestRender();
       },
-      { allowInherit: true, inheritLabel: defaultHint },
+      { allowInherit: true, inheritLabel: defaultHint, placement: "down" },
     ),
-    renderPermissionProfile(),
+    buildPermissionChip(),
   );
 
-  const titleLabel = el(
-    "label",
-    "field-label",
-    "Session title (optional — OpenCode auto-generates it)",
-  );
+  const startBtn = el("button", "btn btn-primary", state.loading ? "Starting…" : "Start");
+  startBtn.type = "button";
+  startBtn.disabled = state.loading;
+  startBtn.addEventListener("click", () => void handleCreateSession(true));
+
+  chipsRow.append(leftChips, startBtn);
+
+  const optionsDetails = document.createElement("details");
+  optionsDetails.className = "step";
+  const optionsSummary = document.createElement("summary");
+  optionsSummary.textContent = "Options";
+  optionsDetails.append(optionsSummary);
+
+  const optionsBody = el("div", "step-body");
+  const titleLabel = el("label", "field-label", "Session title (optional)");
   const titleInput = el("input", "input");
   titleInput.placeholder = "Leave empty for automatic title…";
   titleInput.value = state.newTitle;
@@ -111,45 +199,32 @@ export function renderNewSessionView(container: HTMLElement): void {
   });
   titleLabel.append(titleInput);
 
-  const promptLabel = el("label", "field-label", "Initial prompt (optional)");
-  const promptArea = el("textarea", "textarea");
-  promptArea.placeholder = "Optionally start Turn 1 right away… (Cmd/Ctrl+Enter to send)";
-  promptArea.value = state.newPrompt;
-  promptArea.addEventListener("input", () => {
-    state.newPrompt = promptArea.value;
-  });
-  promptArea.addEventListener("keydown", (ev) => {
-    if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter" && !state.loading) {
-      ev.preventDefault();
-      void handleCreateSession(true);
+  const optsRow = el("div", "row");
+  optsRow.append(
+    buildAgentChip(
+      state.newSel,
+      (next) => {
+        state.newSel = next;
+        requestRender();
+      },
+      { inheritLabel: "Default agent", placement: "down" },
+    ),
+  );
+  const emptyBtn = el("button", "btn btn-sm btn-ghost", "Create empty session");
+  emptyBtn.type = "button";
+  emptyBtn.disabled = state.loading;
+  emptyBtn.addEventListener("click", () => void handleCreateSession(false));
+  optsRow.append(emptyBtn);
+
+  optionsBody.append(titleLabel, optsRow);
+  optionsDetails.append(optionsBody);
+
+  wrap.append(top, presets, promptArea, chipsRow, optionsDetails);
+  container.append(wrap);
+
+  setTimeout(() => {
+    if (promptArea.isConnected && document.activeElement !== titleInput) {
+      promptArea.focus();
     }
-  });
-  promptLabel.append(
-    buildPromptPresetChips((preset) => {
-      state.newPrompt = preset.prompt;
-      promptArea.value = preset.prompt;
-      if (preset.permission_mode) {
-        state.newPermissionMode = preset.permission_mode;
-      }
-      requestRender();
-    }),
-    promptArea,
-  );
-
-  const actions = el("div", "row");
-  const createEmptyBtn = el("button", "btn", "Create Empty Session");
-  createEmptyBtn.disabled = state.loading;
-  createEmptyBtn.addEventListener("click", () => void handleCreateSession(false));
-
-  const createAndSendBtn = el(
-    "button",
-    "btn btn-primary",
-    state.loading ? "Working…" : "Create & Send Prompt",
-  );
-  createAndSendBtn.disabled = state.loading;
-  createAndSendBtn.addEventListener("click", () => void handleCreateSession(true));
-
-  actions.append(createEmptyBtn, createAndSendBtn);
-  card.append(titleLabel, promptLabel, actions);
-  container.append(card);
+  }, 0);
 }

@@ -587,7 +587,22 @@ export async function handleCreateSession(sendInitialPrompt: boolean): Promise<v
       return;
     }
 
+    state.newTitle = "";
+    state.newPrompt = "";
+    state.notice = null;
+
     if (sendInitialPrompt) {
+      state.optimisticPrompt = {
+        session_id: createdId,
+        text: initialPrompt,
+        created_at_ms: Date.now(),
+      };
+      state.route = "chat";
+      state.selectedSessionId = createdId;
+      state.sessionDetail = null;
+      state.timeline = null;
+      requestRender();
+
       const promptRes = await app.callServerTool({
         name: "opencode_prompt",
         arguments: {
@@ -598,14 +613,11 @@ export async function handleCreateSession(sendInitialPrompt: boolean): Promise<v
       });
       const promptErr = extractError(promptRes);
       if (promptErr) {
+        state.optimisticPrompt = null;
         state.error = promptErr;
       }
     }
 
-    state.newTitle = "";
-    state.newPrompt = "";
-    state.route = "chat";
-    state.notice = null;
     await refreshSessions(true);
     await openSessionDetail(createdId);
     if (sendInitialPrompt) {
