@@ -1,0 +1,20 @@
+CHANGELOG.md
+  h_cf5ef453a1a9ed 5-16
+README.md
+  h_cf5ef453a1a9ed 17
+package.json
+  h_cf5ef453a1a9ed 3
+plugin/plugin.json
+  h_cf5ef453a1a9ed 4
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "06aace105aa843cc11c9c25b7ab7b81e67413693",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
