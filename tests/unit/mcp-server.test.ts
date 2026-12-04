@@ -88,7 +88,6 @@ function createStubBackend(): BridgeBackend {
         status: "idle",
         model: "opencode-go/deepseek-v4.1-flash",
         agent: "build",
-        git_branch: "main",
         updated_at: "2026-12-01T10:00:00.000Z",
         pending_permissions: [],
         recent_messages: [],
@@ -160,6 +159,9 @@ function createStubBackend(): BridgeBackend {
         title: "Demo",
         message_count: 2,
         markdown: "# Demo\n\n## User\n\nHello",
+        ...(params.save_to_file
+          ? { saved_path: `/workspace/demo/.opencode/exports/opencode-${params.session_id}.md` }
+          : {}),
       }),
     getBridgeDefaults: () => Promise.resolve({}),
     updateBridgeDefaults: (patch) =>
@@ -325,11 +327,11 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
 
     const exportRes = await rpcCall(clientTransport, 31, "tools/call", {
       name: "opencode_manage_session",
-      arguments: { action: "export", session_id: "ses_created999" },
+      arguments: { action: "export", session_id: "ses_created999", save_to_file: true },
     });
-    expect(
-      (exportRes.result?.["structuredContent"] as Record<string, unknown>)["message_count"],
-    ).toBe(2);
+    expect((exportRes.result?.["structuredContent"] as Record<string, unknown>)["saved_path"]).toBe(
+      "/workspace/demo/.opencode/exports/opencode-ses_created999.md",
+    );
 
     const listModelsRes = await rpcCall(clientTransport, 32, "tools/call", {
       name: "opencode_list_models",
@@ -338,14 +340,6 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
     expect(
       (listModelsRes.result?.["structuredContent"] as Record<string, unknown>)["usage_stats"],
     ).toMatchObject({ sessions: 12, prompts: 40 });
-
-    const statusRes = await rpcCall(clientTransport, 33, "tools/call", {
-      name: "opencode_session_status",
-      arguments: { session_id: "ses_created999" },
-    });
-    expect((statusRes.result?.["structuredContent"] as Record<string, unknown>)["git_branch"]).toBe(
-      "main",
-    );
 
     const summarizeRes = await rpcCall(clientTransport, 23, "tools/call", {
       name: "opencode_summarize_session",

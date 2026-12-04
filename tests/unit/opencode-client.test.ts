@@ -1,8 +1,10 @@
 import type { OpenCodeClient } from "@opencode/client";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import { createLogger } from "../../src/logger.js";
-import { resolveGitBranchFromFs } from "../../src/opencode/git.js";
 import { OpenCodeBridgeService } from "../../src/opencode-client.js";
 
 const silentLogger = createLogger({ level: "error", write: () => undefined });
@@ -853,7 +855,7 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     expect(result.models.map((m) => m.model)).toEqual(["opencode-go/deepseek-v4.1-flash"]);
   });
 
-  it("maps experimental.usage.limits in listModels, git_branch in getSessionStatus, and redacts secrets in exportSession", async () => {
+  it("maps experimental.usage.limits in listModels and redacts secrets in exportSession", async () => {
     const fakeClient = {
       model: {
         list: vi.fn().mockResolvedValue({
@@ -868,26 +870,7 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
       agent: {
         list: vi.fn().mockResolvedValue({ data: [] }),
       },
-      session: {
-        get: vi.fn().mockResolvedValue(baseSession()),
-        active: vi.fn().mockResolvedValue({}),
-        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
-        diff: vi.fn().mockResolvedValue([]),
-      },
-      message: {
-        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
-      },
-      permission: {
-        list: vi.fn().mockResolvedValue([]),
-      },
-      vcs: {
-        get: vi.fn().mockResolvedValue({
-          location: { directory: "/workspace/demo" },
-          data: { branch: { current: "feat/phase-5", default: "main" } },
-        }),
-      },
       experimental: {
-        job: { list: vi.fn().mockResolvedValue([]) },
         usage: {
           limits: vi.fn().mockResolvedValue({
             location: { directory: process.cwd() },
@@ -935,9 +918,6 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     expect(models.usage_limits?.workspace_name).toBe("Team Go");
     expect(models.usage_limits?.go?.rolling.percent).toBe(18);
 
-    const status = await service.getSessionStatus({ session_id: "ses_parent1234" });
-    expect(status.git_branch).toBe("feat/phase-5");
-
     const exported = await service.exportSession({ session_id: "ses_parent1234" });
     expect(exported.message_count).toBe(2);
     expect(exported.markdown).toContain("# Exportable Session");
@@ -946,64 +926,83 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     expect(exported.markdown).not.toContain("topsecret123");
   });
 
-  it("maps experimental.session.stats in listModels and falls back to .git/HEAD when vcs.get returns empty branch", async () => {
-    const repoBranch = await resolveGitBranchFromFs(process.cwd());
-    expect(repoBranch).toBeTruthy();
-
-    const fakeClient = {
-      model: {
-        list: vi.fn().mockResolvedValue({ data: [], location: { directory: process.cwd() } }),
-        default: vi.fn().mockResolvedValue({ data: undefined }),
-      },
-      provider: { list: vi.fn().mockResolvedValue({ data: [] }) },
-      agent: { list: vi.fn().mockResolvedValue({ data: [] }) },
-      session: {
-        get: vi.fn().mockResolvedValue(baseSession({ location: { directory: process.cwd() } })),
-        active: vi.fn().mockResolvedValue({}),
-        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
-        diff: vi.fn().mockResolvedValue([]),
-      },
-      message: { list: vi.fn().mockResolvedValue({ data: [], cursor: {} }) },
-      permission: { list: vi.fn().mockResolvedValue([]) },
-      vcs: {
-        get: vi.fn().mockResolvedValue({
-          location: { directory: process.cwd() },
-          data: { branch: {} },
-        }),
-      },
-      experimental: {
-        job: { list: vi.fn().mockResolvedValue([]) },
-        session: {
-          stats: vi.fn().mockResolvedValue({
-            sessions: 42,
-            subagents: 7,
-            prompts: 120,
-            cost: 12.5,
-            tokens: { input: 1000, output: 500, reasoning: 100, cache: { read: 200, write: 50 } },
-            activeDays: 10,
-            streak: 3,
-          }),
+  it("maps experimental.session.stats in listModels and saves markdown to <cwd>/.opencode/exports/", async () => {
+    const tempWorkspace = await mkdtemp(path.join(tmpdir(), "opencode-export-"));
+    try {
+      const fakeClient = {
+        model: {
+          list: vi.fn().mockResolvedValue({ data: [], location: { directory: tempWorkspace } }),
+          default: vi.fn().mockResolvedValue({ data: undefined }),
         },
-      },
-    } as unknown as OpenCodeClient;
+        provider: { list: vi.fn().mockResolvedValue({ data: [] }) },
+        agent: { list: vi.fn().mockResolvedValue({ data: [] }) },
+        experimental: {
+          session: {
+            stats: vi.fn().mockResolvedValue({
+              sessions: 42,
+              subagents: 7,
+              prompts: 120,
+              cost: 12.5,
+              tokens: {
+                input: 1000,
+                output: 500,
+                reasoning: 100,
+                cache: { read: 200, write: 50 },
+              },
+              activeDays: 10,
+              streak: 3,
+            }),
+            export: vi.fn().mockResolvedValue({
+              info: baseSession({
+                title: "Saved Export",
+                location: { directory: tempWorkspace },
+              }),
+              messages: [
+                {
+                  id: "msg_u1",
+                  sessionID: "ses_parent1234",
+                  type: "user",
+                  time: { created: 1_000 },
+                  text: "Hello export",
+                },
+              ],
+            }),
+          },
+        },
+      } as unknown as OpenCodeClient;
 
-    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
-      client: fakeClient,
-      modelListRetryDelayMs: 0,
-    });
+      const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+        client: fakeClient,
+        modelListRetryDelayMs: 0,
+      });
 
-    const models = await service.listModels({ cwd: process.cwd() });
-    expect(models.usage_stats).toEqual({
-      sessions: 42,
-      subagents: 7,
-      prompts: 120,
-      cost_usd: 12.5,
-      total_tokens: 1850,
-      active_days: 10,
-      streak_days: 3,
-    });
+      const models = await service.listModels({ cwd: tempWorkspace });
+      expect(models.usage_stats).toEqual({
+        sessions: 42,
+        subagents: 7,
+        prompts: 120,
+        cost_usd: 12.5,
+        total_tokens: 1850,
+        active_days: 10,
+        streak_days: 3,
+      });
 
-    const status = await service.getSessionStatus({ session_id: "ses_parent1234" });
-    expect(status.git_branch).toBe(repoBranch);
+      const saved = await service.exportSession({
+        session_id: "ses_parent1234",
+        save_to_file: true,
+      });
+      const expectedPath = path.join(
+        tempWorkspace,
+        ".opencode",
+        "exports",
+        "opencode-ses_parent1234.md",
+      );
+      expect(saved.saved_path).toBe(expectedPath);
+      const diskContent = await readFile(expectedPath, "utf8");
+      expect(diskContent).toContain("# Saved Export");
+      expect(diskContent).toContain("Hello export");
+    } finally {
+      await rm(tempWorkspace, { recursive: true, force: true });
+    }
   });
 });

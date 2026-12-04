@@ -161,7 +161,6 @@ export interface SessionStatusResult {
   readonly cost_usd?: number;
   readonly tokens?: CompactTokenUsage;
   readonly archived?: boolean;
-  readonly git_branch?: string;
   readonly updated_at: string;
   readonly pending_permissions: readonly {
     readonly id: string;
@@ -265,6 +264,7 @@ export interface ExportSessionResult {
   readonly title: string;
   readonly message_count: number;
   readonly markdown: string;
+  readonly saved_path?: string;
 }
 
 export interface BridgeBackend {
@@ -303,7 +303,10 @@ export interface BridgeBackend {
     readonly job_id: string;
     readonly child_session_id?: string;
   }): Promise<CancelJobResult>;
-  exportSession(params: { readonly session_id: string }): Promise<ExportSessionResult>;
+  exportSession(params: {
+    readonly session_id: string;
+    readonly save_to_file?: boolean;
+  }): Promise<ExportSessionResult>;
   getBridgeDefaults(): Promise<BridgeDefaults>;
   updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults>;
   getActiveSecrets(): readonly (string | undefined)[];

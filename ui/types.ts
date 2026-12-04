@@ -17,7 +17,6 @@ export interface SessionSummary {
   cost_usd?: number;
   tokens?: CompactTokenUsage;
   archived?: boolean;
-  git_branch?: string;
   updated_at: string;
   created_at: string;
 }
@@ -71,7 +70,6 @@ export interface SessionStatusData {
   cost_usd?: number;
   tokens?: CompactTokenUsage;
   archived?: boolean;
-  git_branch?: string;
   updated_at: string;
   pending_permissions: Array<{ id: string; action: string; resources: string[] }>;
   active_background_jobs?: ActiveBackgroundJob[];

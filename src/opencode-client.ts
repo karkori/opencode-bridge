@@ -11,7 +11,6 @@ import {
 } from "./formatters.js";
 import type { Logger } from "./logger.js";
 import { exportSessionMarkdown } from "./opencode/export.js";
-import { resolveGitBranchFromFs } from "./opencode/git.js";
 import { generateSessionSummary } from "./opencode/handoff.js";
 import { cascadeAbortSession, listActiveBackgroundJobs } from "./opencode/jobs.js";
 import { listModelsCatalog } from "./opencode/models.js";
@@ -400,15 +399,6 @@ export class OpenCodeBridgeService implements BridgeBackend {
         activeMap,
         true,
       );
-      const vcsRes = await (client.vcs
-        ?.get?.({ location: { directory: sessionInfo.location.directory } })
-        .catch(() => undefined) ?? Promise.resolve(undefined));
-      const vcsBranch =
-        typeof vcsRes?.data?.branch?.current === "string" &&
-        vcsRes.data.branch.current.trim().length > 0
-          ? vcsRes.data.branch.current.trim()
-          : undefined;
-      const gitBranch = vcsBranch ?? (await resolveGitBranchFromFs(sessionInfo.location.directory));
       const isActive = Object.prototype.hasOwnProperty.call(activeMap, sessionID);
       const chronological = [...messagesRes.data].reverse();
       const recentMessages = formatCompactMessages(
@@ -445,7 +435,6 @@ export class OpenCodeBridgeService implements BridgeBackend {
         ...(costUsd !== undefined ? { cost_usd: costUsd } : {}),
         ...(tokens !== undefined ? { tokens } : {}),
         ...(archived !== undefined ? { archived } : {}),
-        ...(gitBranch !== undefined ? { git_branch: gitBranch } : {}),
         updated_at: toIsoTimestamp(sessionInfo.time.updated),
         pending_permissions: pendingPermissions.map((p) => ({
           id: p.id,
@@ -642,10 +631,13 @@ export class OpenCodeBridgeService implements BridgeBackend {
     });
   }
 
-  async exportSession(params: { readonly session_id: string }): Promise<ExportSessionResult> {
+  async exportSession(params: {
+    readonly session_id: string;
+    readonly save_to_file?: boolean;
+  }): Promise<ExportSessionResult> {
     const sessionID = assertValidSessionId(params.session_id);
     return this.withClient((client) =>
-      exportSessionMarkdown(client, sessionID, this.getActiveSecrets()),
+      exportSessionMarkdown(client, sessionID, this.getActiveSecrets(), params.save_to_file),
     );
   }
 }

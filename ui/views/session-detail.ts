@@ -230,7 +230,6 @@ function buildDetailSummary(detail: SessionStatusData): HTMLElement {
 
   if (detail.model) meta.append(el("span", undefined, `• ${detail.model}`));
   if (detail.agent) meta.append(el("span", undefined, `• ${detail.agent}`));
-  if (detail.git_branch) meta.append(el("span", "pill mono", `git: ${detail.git_branch}`));
   if (detail.tokens && detail.tokens.total > 0) {
     meta.append(el("span", undefined, `• ${formatCompactTokens(detail.tokens.total)} tok`));
   }
@@ -458,18 +457,9 @@ function buildExportCard(detail: SessionStatusData): HTMLElement | null {
   const copyBtn = el("button", "btn btn-sm btn-primary", "Copy");
   copyBtn.addEventListener("click", () => copyToClipboard(exported.markdown, copyBtn, "Copy"));
 
-  const downloadBtn = el("button", "btn btn-sm", "Download .md");
-  downloadBtn.addEventListener("click", () => {
-    const blob = new Blob([exported.markdown], { type: "text/markdown;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `opencode-${exported.session_id}.md`;
-    document.body.append(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  });
+  const saveBtn = el("button", "btn btn-sm", "Save .md");
+  saveBtn.title = "Save Markdown file into <cwd>/.opencode/exports/";
+  saveBtn.addEventListener("click", () => void handleExportSession(detail.session_id, true));
 
   const closeBtn = el("button", "btn btn-sm", "Close");
   closeBtn.addEventListener("click", () => {
@@ -477,7 +467,7 @@ function buildExportCard(detail: SessionStatusData): HTMLElement | null {
     requestRender();
   });
 
-  btns.append(copyBtn, downloadBtn, closeBtn);
+  btns.append(copyBtn, saveBtn, closeBtn);
   header.append(btns);
 
   const preview = el("textarea", "textarea mono");

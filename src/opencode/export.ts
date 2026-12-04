@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { OpenCodeClient, SessionInfo, SessionMessageInfo } from "@opencode/client";
 import { redactSecrets } from "../config.js";
 import { formatCompactMessages } from "../formatters.js";
@@ -27,6 +29,7 @@ export async function exportSessionMarkdown(
   client: OpenCodeClient,
   sessionId: string,
   secrets: readonly (string | undefined)[],
+  saveToFile = false,
 ): Promise<ExportSessionResult> {
   const sessionID = assertValidSessionId(sessionId);
 
@@ -86,10 +89,19 @@ export async function exportSessionMarkdown(
   }
 
   const markdown = redactSecrets(lines.join("\n"), secrets);
+  let savedPath: string | undefined;
+  if (saveToFile) {
+    const exportsDir = path.join(info.location.directory, ".opencode", "exports");
+    await mkdir(exportsDir, { recursive: true });
+    savedPath = path.join(exportsDir, `opencode-${info.id}.md`);
+    await writeFile(savedPath, markdown, "utf8");
+  }
+
   return {
     session_id: info.id,
     title: redactSecrets(title, secrets),
     message_count: compact.length,
     markdown,
+    ...(savedPath !== undefined ? { saved_path: savedPath } : {}),
   };
 }

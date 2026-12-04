@@ -235,7 +235,6 @@ function renderUsageLimitsCard(data: ModelsData): HTMLElement | null {
       el("span", "pill", `${stats.prompts} prompts`),
       el("span", "pill", `${formatCompactTokens(stats.total_tokens)} tok`),
       el("span", "pill", formatCostUsd(stats.cost_usd)),
-      el("span", "pill", `Streak: ${stats.streak_days}d`),
     );
   }
   if (go) {

@@ -47,6 +47,10 @@ const inputSchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("export"),
     session_id: sessionIdSchema.describe("Explicit OpenCode session ID (ses_...)."),
+    save_to_file: z
+      .boolean()
+      .optional()
+      .describe("When true, write the Markdown file to <cwd>/.opencode/exports/."),
   }),
 ]);
 
@@ -77,6 +81,7 @@ const outputSchema = z.object({
   cancelled: z.boolean().optional(),
   message_count: z.number().optional(),
   markdown: z.string().optional(),
+  saved_path: z.string().optional(),
 });
 
 type ManageArgs = z.infer<typeof inputSchema>;
@@ -179,15 +184,21 @@ async function executeManageAction(args: ManageArgs, deps: ToolDeps) {
       );
     }
     case "export": {
-      const res = await deps.backend.exportSession({ session_id: args.session_id });
+      const res = await deps.backend.exportSession({
+        session_id: args.session_id,
+        ...(args.save_to_file !== undefined ? { save_to_file: args.save_to_file } : {}),
+      });
       return toToolSuccess(
-        `Exported ${res.message_count} message(s) from session ${res.session_id}.`,
+        res.saved_path
+          ? `Saved ${res.message_count} message(s) from session ${res.session_id} to ${res.saved_path}.`
+          : `Exported ${res.message_count} message(s) from session ${res.session_id}.`,
         {
           action: "export" as const,
           session_id: res.session_id,
           title: res.title,
           message_count: res.message_count,
           markdown: res.markdown,
+          ...(res.saved_path !== undefined ? { saved_path: res.saved_path } : {}),
         },
       );
     }

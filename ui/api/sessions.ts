@@ -385,12 +385,16 @@ export async function handleCancelJob(
   requestRender();
 }
 
-export async function handleExportSession(sessionId: string): Promise<void> {
+export async function handleExportSession(sessionId: string, saveToFile = false): Promise<void> {
   state.error = null;
   try {
     const res = await app.callServerTool({
       name: "opencode_manage_session",
-      arguments: { action: "export", session_id: sessionId },
+      arguments: {
+        action: "export",
+        session_id: sessionId,
+        ...(saveToFile ? { save_to_file: true } : {}),
+      },
     });
     const err = extractError(res);
     if (err || !res.structuredContent) {
@@ -400,6 +404,7 @@ export async function handleExportSession(sessionId: string): Promise<void> {
         title?: string;
         message_count?: number;
         markdown?: string;
+        saved_path?: string;
       };
       const markdown = payload.markdown ?? "";
       const count = payload.message_count ?? 0;
@@ -410,10 +415,14 @@ export async function handleExportSession(sessionId: string): Promise<void> {
         message_count: count,
         markdown,
       };
-      const copied = markdown ? await copyTextReliable(markdown) : false;
-      state.notice = copied
-        ? `Exported ${count} message(s) — copied to clipboard (preview open below).`
-        : `Exported ${count} message(s) — use Copy, Download .md, or Cmd+C below.`;
+      if (saveToFile && payload.saved_path) {
+        state.notice = `Saved Markdown export to ${payload.saved_path}`;
+      } else {
+        const copied = markdown ? await copyTextReliable(markdown) : false;
+        state.notice = copied
+          ? `Exported ${count} message(s) — copied to clipboard (preview open below).`
+          : `Exported ${count} message(s) — use Copy, Save .md, or Cmd+C below.`;
+      }
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);

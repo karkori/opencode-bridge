@@ -199,7 +199,6 @@ describe("ui/views/session-detail non-destructive patching", () => {
 
   it("renders pending permissions & message errors and preserves composer + open diffs on patchSessionDetail", () => {
     state.sessionDetail = baseDetail({
-      git_branch: "feat/phase-5",
       pending_permissions: [{ id: "perm_1", action: "shell", resources: ["npm test"] }],
     });
 
@@ -207,9 +206,8 @@ describe("ui/views/session-detail non-destructive patching", () => {
     document.body.append(root);
     renderSessionDetail(root);
 
-    // Export button & git_branch badge rendered
+    // Export button rendered
     expect(root.textContent).toContain("Export");
-    expect(root.textContent).toContain("git: feat/phase-5");
     // Pending permission actions rendered
     expect(root.textContent).toContain("Allow once");
     expect(root.textContent).toContain("Reject");
@@ -259,7 +257,7 @@ describe("ui/views/session-detail non-destructive patching", () => {
     renderSessionDetail(detailRoot);
 
     expect(detailRoot.textContent).toContain("Exported Markdown (2 messages)");
-    expect(detailRoot.textContent).toContain("Download .md");
+    expect(detailRoot.textContent).toContain("Save .md");
     expect(detailRoot.textContent).toContain("Close");
     const previews = [...detailRoot.querySelectorAll<HTMLTextAreaElement>("textarea")];
     expect(previews.some((ta) => ta.value.includes("# Test Session"))).toBe(true);
@@ -282,5 +280,6 @@ describe("ui/views/session-detail non-destructive patching", () => {
     expect(modelsRoot.textContent).toContain("OpenCode Usage & Activity");
     expect(modelsRoot.textContent).toContain("10 sessions");
     expect(modelsRoot.textContent).toContain("$1.50");
+    expect(modelsRoot.textContent).not.toContain("Streak:");
   });
 });
