@@ -26,6 +26,15 @@ function createStubBackend(): BridgeBackend {
         ],
         filtered_out_count: 1,
         agents: [{ id: "build", name: "Build", mode: "primary" }],
+        usage_stats: {
+          sessions: 12,
+          subagents: 3,
+          prompts: 40,
+          cost_usd: 2.5,
+          total_tokens: 15_000,
+          active_days: 5,
+          streak_days: 2,
+        },
       }),
     listSessions: () =>
       Promise.resolve({
@@ -79,6 +88,7 @@ function createStubBackend(): BridgeBackend {
         status: "idle",
         model: "opencode-go/deepseek-v4.1-flash",
         agent: "build",
+        git_branch: "main",
         updated_at: "2026-12-01T10:00:00.000Z",
         pending_permissions: [],
         recent_messages: [],
@@ -320,6 +330,22 @@ describe("MCP v2 server integration (InMemoryTransport)", () => {
     expect(
       (exportRes.result?.["structuredContent"] as Record<string, unknown>)["message_count"],
     ).toBe(2);
+
+    const listModelsRes = await rpcCall(clientTransport, 32, "tools/call", {
+      name: "opencode_list_models",
+      arguments: { cwd: "/workspace/demo" },
+    });
+    expect(
+      (listModelsRes.result?.["structuredContent"] as Record<string, unknown>)["usage_stats"],
+    ).toMatchObject({ sessions: 12, prompts: 40 });
+
+    const statusRes = await rpcCall(clientTransport, 33, "tools/call", {
+      name: "opencode_session_status",
+      arguments: { session_id: "ses_created999" },
+    });
+    expect((statusRes.result?.["structuredContent"] as Record<string, unknown>)["git_branch"]).toBe(
+      "main",
+    );
 
     const summarizeRes = await rpcCall(clientTransport, 23, "tools/call", {
       name: "opencode_summarize_session",

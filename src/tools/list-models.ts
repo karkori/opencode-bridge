@@ -155,6 +155,8 @@ export function registerListModelsTool(server: McpServer, deps: ToolDeps): void 
           models: result.models.map((m) => ({ ...m, variants: [...m.variants] })),
           filtered_out_count: result.filtered_out_count,
           ...(result.agents !== undefined ? { agents: [...result.agents] } : {}),
+          ...(result.usage_limits !== undefined ? { usage_limits: result.usage_limits } : {}),
+          ...(result.usage_stats !== undefined ? { usage_stats: { ...result.usage_stats } } : {}),
         });
       } catch (error) {
         return toToolError("opencode_list_models", error, deps);

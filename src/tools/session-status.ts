@@ -164,6 +164,7 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
           ...(result.cost_usd !== undefined ? { cost_usd: result.cost_usd } : {}),
           ...(result.tokens !== undefined ? { tokens: { ...result.tokens } } : {}),
           ...(result.archived !== undefined ? { archived: result.archived } : {}),
+          ...(result.git_branch !== undefined ? { git_branch: result.git_branch } : {}),
           updated_at: result.updated_at,
           pending_permissions: result.pending_permissions.map((p) => ({
             ...p,
