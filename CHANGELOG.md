@@ -2,6 +2,21 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **App-only Timeline API (`opencode_session_timeline`):** `src/opencode/timeline.ts` preserves reasoning blocks, tool call status/duration/output, shell output, and compaction summaries with secret redaction and cursor pagination.
+- **Chat-first Session View & Foundation Components:** safe zero-`innerHTML` Markdown renderer, keyed DOM reconciliation (no flicker on 2.5s polling), collapsible reasoning & tool steps per turn, sticky header + `⋯` overflow menu, sticky bottom composer (`Enter` sends, `Shift+Enter` newline, `Queue` + `Stop` while running), optimistic user bubble, toast notices, and export/confirm sheets.
+- **Reusable Model & Agent Picker Popovers:** searchable provider-grouped model picker with inline effort selector, replacing the 4-select grids across chat, new session, and settings.
+
+### Changed
+
+- **Navigation & Topbar:** replaced the 3-tab bar with route navigation (`list | chat | new | settings`) and a 1-line topbar (`+ New`, `⚙`, Refresh).
+- **Composer-first New Session:** prompt-first layout with workspace/model/permission chips and optimistic transition into chat.
+- **Simplified Sessions List:** 2-line rows with `Needs attention / Running / Today / Earlier` sections, `Filters ▾` popover with active count badge, and per-row `⋯` quick actions.
+- **Consolidated Settings View:** unified Defaults, Prompt presets, Usage & activity, and a collapsed-by-default compact `Models (N)` catalog.
+
 ## [0.3.0] — 2026-12-04
 
 ### Added

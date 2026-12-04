@@ -202,6 +202,16 @@ describe.skipIf(skipE2e)("OpenCode 2.x live end-to-end integration", () => {
       statusBeforeHandoff.recent_messages.length,
     );
 
+    // Structured timeline check (app-only backend API)
+    const timeline = await bridge.getSessionTimeline({
+      session_id: created.session_id,
+      limit: 20,
+    });
+    expect(timeline.items.some((i) => i.kind === "user")).toBe(true);
+    expect(timeline.items.some((i) => i.kind === "assistant" && i.text.trim().length > 0)).toBe(
+      true,
+    );
+
     // Explicit delete
     const deleted = await bridge.deleteSession({ session_id: created.session_id });
     expect(deleted.deleted).toBe(true);
