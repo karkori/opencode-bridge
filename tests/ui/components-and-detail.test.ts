@@ -25,13 +25,12 @@ vi.mock("../../ui/api", () => ({
 }));
 
 import { handleExportSession, handleReplyPermission } from "../../ui/api";
-import { buildModelSelectorGrid } from "../../ui/components/model-selector";
 import { closeAllOverlays, getOverlayRoot } from "../../ui/components/overlay";
 import { buildPromptPresetChips } from "../../ui/components/prompt-presets";
 import { buildSubagentInspector } from "../../ui/components/subagent-inspector";
 import { emptySelection, state } from "../../ui/state";
-import { renderModelsView } from "../../ui/views/models-view";
 import { patchSessionDetail, renderSessionDetail } from "../../ui/views/session-detail";
+import { renderSettingsView } from "../../ui/views/settings-view";
 
 const sampleModelsData: ModelsData = {
   cwd: "/workspace/app",
@@ -130,31 +129,6 @@ describe("ui components", () => {
     state.sessionDetail = null;
     state.promptDraft = "";
     state.promptSel = emptySelection();
-  });
-
-  it("updates model selection when provider changes in buildModelSelectorGrid", () => {
-    const onChange = vi.fn();
-    const grid = buildModelSelectorGrid(
-      {
-        provider: "github-copilot",
-        model: "github-copilot/claude-haiku-5.5",
-        variant: "high",
-        agent: "build",
-      },
-      onChange,
-    );
-    const selects = grid.querySelectorAll("select");
-    expect(selects.length).toBe(4);
-    const providerSelect = selects[0]!;
-    providerSelect.value = "opencode-go";
-    providerSelect.dispatchEvent(new Event("change"));
-
-    expect(onChange).toHaveBeenCalledWith({
-      provider: "opencode-go",
-      model: "opencode-go/deepseek-v4.1-flash",
-      variant: "high",
-      agent: "build",
-    });
   });
 
   it("renders built-in and custom prompt presets and triggers onSelect", () => {
@@ -376,12 +350,17 @@ describe("ui/views/session-detail non-destructive patching", () => {
         streak_days: 2,
       },
     };
-    const modelsRoot = document.createElement("div");
-    document.body.append(modelsRoot);
-    renderModelsView(modelsRoot);
-    expect(modelsRoot.textContent).toContain("OpenCode Usage & Activity");
-    expect(modelsRoot.textContent).toContain("10 sessions");
-    expect(modelsRoot.textContent).toContain("$1.50");
-    expect(modelsRoot.textContent).not.toContain("Streak:");
+    const settingsRoot = document.createElement("div");
+    document.body.append(settingsRoot);
+    renderSettingsView(settingsRoot);
+    expect(settingsRoot.textContent).toContain("Defaults for new sessions");
+    expect(settingsRoot.textContent).toContain("Prompt presets");
+    expect(settingsRoot.textContent).toContain("OpenCode Usage & Activity");
+    expect(settingsRoot.textContent).toContain("10 sessions");
+    expect(settingsRoot.textContent).toContain("$1.50");
+    expect(settingsRoot.textContent).not.toContain("Streak:");
+    const modelsDetails = settingsRoot.querySelector<HTMLDetailsElement>("details.step");
+    expect(modelsDetails?.open).toBe(false);
+    expect(modelsDetails?.textContent).toContain("Models (2)");
   });
 });

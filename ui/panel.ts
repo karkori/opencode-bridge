@@ -26,10 +26,10 @@ import {
   syncDraftsFromDefaults,
 } from "./state";
 import type { Route, SessionsData } from "./types";
-import { renderModelsView } from "./views/models-view";
 import { renderNewSessionView } from "./views/new-session";
 import { patchSessionDetail, renderSessionDetail } from "./views/session-detail";
 import { renderSessionCardsInto, renderSessionsList } from "./views/sessions-list";
+import { renderSettingsView } from "./views/settings-view";
 
 let lastToastNotice: string | null = null;
 
@@ -155,7 +155,7 @@ function render(): void {
   if (state.route === "chat" && state.selectedSessionId) {
     renderSessionDetail(content);
   } else if (state.route === "settings") {
-    renderModelsView(content);
+    renderSettingsView(content);
   } else if (state.route === "new") {
     renderNewSessionView(content);
   } else {
