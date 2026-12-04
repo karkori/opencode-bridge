@@ -1,0 +1,18 @@
+src/tools/list-models.ts
+  h_cf5ef453a1a9ed 158-159
+src/tools/session-status.ts
+  h_cf5ef453a1a9ed 167
+tests/unit/mcp-server.test.ts
+  h_cf5ef453a1a9ed 29-37,91,334-349
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "0d043ff150f9c0e3d9a1605d579f56f541d631bb",
+  "prompts": {},
+  "humans": {
+    "h_cf5ef453a1a9ed": {
+      "author": "Mostapha Bourarach <mostaphab@ext.inditex.com>"
+    }
+  }
+}
