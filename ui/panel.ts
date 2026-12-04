@@ -14,7 +14,7 @@ import {
 } from "./api";
 import { closeAllOverlays, hasOpenOverlay } from "./components/overlay";
 import { showToast } from "./components/toast";
-import { createRefreshIcon, el } from "./dom";
+import { createRefreshIcon, createSettingsIcon, el } from "./dom";
 import {
   applySessionsPayload,
   extractError,
@@ -89,11 +89,11 @@ function buildTopbar(): HTMLElement {
   const settingsBtn = el(
     "button",
     `btn btn-sm btn-ghost btn-icon${state.route === "settings" ? " active" : ""}`,
-    "⚙",
   );
   settingsBtn.type = "button";
   settingsBtn.title = "Settings & Defaults";
   settingsBtn.setAttribute("aria-label", "Settings");
+  settingsBtn.append(createSettingsIcon());
   settingsBtn.addEventListener("click", () => {
     navigateTo(state.route === "settings" ? "list" : "settings");
   });

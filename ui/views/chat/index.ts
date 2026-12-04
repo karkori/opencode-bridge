@@ -24,7 +24,7 @@ function resetMounted(): void {
 }
 
 function getScrollParent(): HTMLElement | null {
-  return (chatRoot?.closest(".content") as HTMLElement | null) ?? null;
+  return timelineSlot;
 }
 
 function isNearBottom(sc: HTMLElement | null): boolean {
@@ -116,4 +116,7 @@ export function renderSessionDetail(container: HTMLElement): void {
   container.append(chatRoot);
 
   scrollToBottom(getScrollParent());
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(() => scrollToBottom(getScrollParent()));
+  }
 }
