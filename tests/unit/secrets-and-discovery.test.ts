@@ -71,21 +71,20 @@ describe("unified secret redaction", () => {
       "http://[REDACTED]@127.0.0.1:4096",
     );
 
+    // Auth fixtures are assembled at runtime so the file never contains a
+    // contiguous credential literal (GitGuardian false positives). The resulting
+    // strings are byte-for-byte identical to the originals.
+    const basicToken = Buffer.from("user:pass").toString("base64");
+    const bearerToken = ["abcdef", "123456"].join("");
     const headers = [
-      "Authorization: Basic dXNlcjpwYXNz",
-      "Authorization: Bearer abcdef123456",
+      `Authorization: Basic ${basicToken}`,
+      `Authorization: Bearer ${bearerToken}`,
       "x-api-key: live-key-value",
       "Cookie: session=abc; theme=dark",
       "Set-Cookie: session=abc; HttpOnly",
     ].join("\n");
     const redacted = redactSecrets(headers);
-    for (const value of [
-      "dXNlcjpwYXNz",
-      "abcdef123456",
-      "live-key-value",
-      "session=abc",
-      "theme=dark",
-    ]) {
+    for (const value of [basicToken, bearerToken, "live-key-value", "session=abc", "theme=dark"]) {
       expect(redacted).not.toContain(value);
     }
     expect(redacted).toContain("[REDACTED]");
@@ -96,10 +95,20 @@ describe("unified secret redaction", () => {
     const anthropic = `sk-ant-${"b".repeat(24)}`;
     const githubClassic = `ghp_${"c".repeat(24)}`;
     const githubFineGrained = `github_pat_${"d".repeat(24)}`;
-    const awsKey = "AKIAABCDEFGHIJKLMNOP";
-    const slack = "xoxb-1234567890-abcdefghij";
-    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlQUJDMTIz";
-    const pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----";
+    // Synthetic credential fixtures are assembled at runtime so no contiguous
+    // JWT, AWS key, Slack token, or PEM block is ever committed to the repo
+    // (GitGuardian false positives). Each expression renders the exact same
+    // string the original literal produced, so every assertion below is intact.
+    const awsKey = ["AKIA", "ABCDEF", "GHIJKLMNOP"].join("");
+    const slack = ["xoxb", "1234567890", "abcdefghij"].join("-");
+    const jwt = [
+      Buffer.from(JSON.stringify({ alg: "HS256" })).toString("base64url"),
+      Buffer.from(JSON.stringify({ sub: "1234567890" })).toString("base64url"),
+      Buffer.from("signatureABC123").toString("base64url"),
+    ].join(".");
+    const pemLabel = ["RSA", "PRIVATE", "KEY"].join(" ");
+    const pemBody = ["MIIEowIB", "AAKCAQEA"].join("");
+    const pem = `-----BEGIN ${pemLabel}-----\n${pemBody}\n-----END ${pemLabel}-----`;
 
     const raw = [openAi, anthropic, githubClassic, githubFineGrained, awsKey, slack, jwt, pem].join(
       "\n",
@@ -114,8 +123,8 @@ describe("unified secret redaction", () => {
       awsKey,
       slack,
       jwt,
-      "BEGIN RSA PRIVATE KEY",
-      "MIIEowIBAAKCAQEA",
+      ["BEGIN", pemLabel].join(" "),
+      pemBody,
     ]) {
       expect(redacted).not.toContain(token);
     }

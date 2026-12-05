@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
+import { LiveStatusStore } from "../../src/live-status.js";
 import { createLogger } from "../../src/logger.js";
 import { OpenCodeBridgeService } from "../../src/opencode-client.js";
 
@@ -1521,6 +1522,105 @@ describe("OpenCodeBridgeService OPENCODE_ALLOWED_ROOTS containment", () => {
     } finally {
       await rm(allowedRoot, { recursive: true, force: true });
       await rm(outsideRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("OpenCodeBridgeService live status wiring", () => {
+  it("writes an initial running entry for wait:false prompts", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "oc-bridge-live-prompt-"));
+    try {
+      const store = new LiveStatusStore(dir);
+      const fakeClient = {
+        session: {
+          get: vi.fn().mockResolvedValue(baseSession({ title: "Live prompt" })),
+          prompt: vi.fn().mockResolvedValue({
+            id: "inbox_1",
+            type: "user",
+            time: { created: Date.now() },
+          }),
+        },
+      } as unknown as OpenCodeClient;
+
+      const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+        client: fakeClient,
+        liveStatus: store,
+      });
+
+      const result = await service.promptSession({
+        session_id: "ses_parent1234",
+        prompt: "go",
+        wait: false,
+      });
+      expect(result.status).toBe("running");
+
+      const snapshot = await store.read();
+      expect(snapshot.sessions["ses_parent1234"]).toMatchObject({
+        title: "Live prompt",
+        status: "running",
+        phase: "planning",
+        latest_milestone: "Prompt enqueued",
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("passively attaches live phase and milestone only to running sessions", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "oc-bridge-live-read-"));
+    try {
+      const store = new LiveStatusStore(dir);
+      const now = new Date().toISOString();
+      await store.upsert({
+        session_id: "ses_parent1234",
+        title: "Live session",
+        status: "running",
+        phase: "testing",
+        latest_milestone: "Step 3 · vitest",
+        updated_at: now,
+      });
+      await store.upsert({
+        session_id: "ses_idle9999",
+        title: "Idle session",
+        status: "running",
+        phase: "planning",
+        latest_milestone: "stale milestone",
+        updated_at: now,
+      });
+
+      const fakeClient = {
+        session: {
+          list: vi.fn().mockResolvedValue({
+            data: [baseSession(), baseSession({ id: "ses_idle9999", title: "Idle session" })],
+            cursor: {},
+          }),
+          active: vi.fn().mockResolvedValue({ ses_parent1234: { type: "running" } }),
+          get: vi.fn().mockResolvedValue(baseSession()),
+          diff: vi.fn().mockResolvedValue([]),
+        },
+        message: { list: vi.fn().mockResolvedValue({ data: [], cursor: {} }) },
+        permission: { list: vi.fn().mockResolvedValue([]) },
+      } as unknown as OpenCodeClient;
+
+      const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+        client: fakeClient,
+        liveStatus: store,
+      });
+
+      const listed = await service.listSessions({ limit: 10 });
+      const running = listed.sessions.find((session) => session.session_id === "ses_parent1234");
+      const idle = listed.sessions.find((session) => session.session_id === "ses_idle9999");
+      expect(running?.live_phase).toBe("testing");
+      expect(running?.latest_milestone).toBe("Step 3 · vitest");
+      expect(idle?.live_phase).toBeUndefined();
+      expect(idle?.latest_milestone).toBeUndefined();
+
+      const status = await service.getSessionStatus({ session_id: "ses_parent1234" });
+      expect(status.status).toBe("running");
+      expect(status.live_phase).toBe("testing");
+      expect(status.latest_milestone).toBe("Step 3 · vitest");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });

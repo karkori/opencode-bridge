@@ -1,0 +1,11 @@
+{
+  "opencode-live-status": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./dist/pre-invocation-hook.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

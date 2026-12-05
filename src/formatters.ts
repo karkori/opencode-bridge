@@ -82,6 +82,8 @@ export interface CompactSessionSummary {
   readonly cost_usd?: number;
   readonly tokens?: CompactTokenUsage;
   readonly archived?: boolean;
+  readonly live_phase?: string;
+  readonly latest_milestone?: string;
   readonly updated_at: string;
   readonly created_at: string;
 }

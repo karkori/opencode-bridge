@@ -2,6 +2,7 @@ import { type JobInfo, OpenCode, type OpenCodeClient } from "@opencode/client";
 import type { BridgeConfig, PermissionMode } from "./config.js";
 import { type DiscoveredEndpoint, discoverOpenCodeEndpoint } from "./discovery.js";
 import {
+  type CompactSessionSummary,
   deriveSessionState,
   formatCompactDiff,
   formatCompactMessages,
@@ -9,11 +10,18 @@ import {
   formatTokenUsage,
   toIsoTimestamp,
 } from "./formatters.js";
+import type {
+  LiveSessionEntry,
+  LiveSessionStatus,
+  LiveStatusSnapshot,
+  LiveStatusStore,
+} from "./live-status.js";
 import type { Logger } from "./logger.js";
 import { exportSessionMarkdown } from "./opencode/export.js";
 import { generateSessionSummary } from "./opencode/handoff.js";
 import { cascadeAbortSession, listActiveBackgroundJobs } from "./opencode/jobs.js";
 import { listModelsCatalog } from "./opencode/models.js";
+import type { MilestoneSnapshot } from "./opencode/milestones.js";
 import { fetchSessionTimeline } from "./opencode/timeline.js";
 import type {
   AbortSessionParams,
@@ -76,7 +84,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
   private endpoint: DiscoveredEndpoint | undefined;
   private client: OpenCodeClient | undefined;
   private readonly sessionModes = new Map<string, PermissionMode>();
+  private readonly liveTitles = new Map<string, string>();
   private readonly knownSecrets = new Set<string>();
+  private readonly liveStatus: LiveStatusStore | undefined;
   private readonly pollIntervalMs: number;
   private readonly bgHandoffGraceMs: number;
   private readonly abortSettleMs: number;
@@ -92,6 +102,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
       this.knownSecrets.add(config.password);
     }
     this.client = overrides?.client;
+    this.liveStatus = overrides?.liveStatus;
     this.pollIntervalMs = overrides?.pollIntervalMs ?? POLL_INTERVAL_MS;
     this.bgHandoffGraceMs = overrides?.bgHandoffGraceMs ?? 8_000;
     this.abortSettleMs = overrides?.abortSettleMs ?? 450;
@@ -105,6 +116,69 @@ export class OpenCodeBridgeService implements BridgeBackend {
       getSecrets: () => this.getActiveSecrets(),
       pollIntervalMs: this.pollIntervalMs,
       bgHandoffGraceMs: this.bgHandoffGraceMs,
+      ...(this.liveStatus !== undefined
+        ? {
+            onMilestone: (milestone: MilestoneSnapshot) => this.recordLiveMilestone(milestone),
+          }
+        : {}),
+    };
+  }
+
+  private async upsertLiveEntry(entry: LiveSessionEntry): Promise<void> {
+    if (this.liveStatus === undefined) return;
+    try {
+      await this.liveStatus.upsert(entry, this.getActiveSecrets());
+    } catch (error) {
+      // Passive progress telemetry must never break prompts or status calls.
+      this.logger.debug("Failed to update live-status.json", {
+        error: formatSafeError(error, this.getActiveSecrets()),
+      });
+    }
+  }
+
+  private async recordLiveMilestone(milestone: MilestoneSnapshot): Promise<void> {
+    if (this.liveStatus === undefined) return;
+    const status: LiveSessionStatus =
+      milestone.phase === "completed"
+        ? "completed"
+        : milestone.phase === "failed"
+          ? "failed"
+          : milestone.phase === "interrupted"
+            ? "interrupted"
+            : "running";
+    const now = new Date().toISOString();
+    await this.upsertLiveEntry({
+      session_id: milestone.sessionId,
+      title: this.liveTitles.get(milestone.sessionId) ?? "(session)",
+      status,
+      phase: milestone.phase,
+      latest_milestone: milestone.summary,
+      updated_at: now,
+      ...(milestone.costUsd !== undefined ? { cost_usd: milestone.costUsd } : {}),
+      ...(status !== "running" ? { completed_at: now } : {}),
+    });
+  }
+
+  private async readLiveSnapshot(): Promise<LiveStatusSnapshot | undefined> {
+    if (this.liveStatus === undefined) return undefined;
+    try {
+      return await this.liveStatus.read();
+    } catch {
+      return undefined;
+    }
+  }
+
+  private withLiveFields(
+    session: CompactSessionSummary,
+    snapshot: LiveStatusSnapshot | undefined,
+  ): CompactSessionSummary {
+    if (snapshot === undefined || session.status !== "running") return session;
+    const entry = snapshot.sessions[session.session_id];
+    if (entry === undefined) return session;
+    return {
+      ...session,
+      ...(entry.phase.length > 0 ? { live_phase: entry.phase } : {}),
+      ...(entry.latest_milestone.length > 0 ? { latest_milestone: entry.latest_milestone } : {}),
     };
   }
 
@@ -216,8 +290,12 @@ export class OpenCodeBridgeService implements BridgeBackend {
       const sessionsWithRunningJobs = new Set(
         runningJobs.filter((j) => j.status === "running").map((j) => j.sessionID),
       );
+      const liveSnapshot = await this.readLiveSnapshot();
       const sessions = sessionsRes.data.map((s) =>
-        formatSessionSummary(s, activeIds.has(s.id), sessionsWithRunningJobs.has(s.id)),
+        this.withLiveFields(
+          formatSessionSummary(s, activeIds.has(s.id), sessionsWithRunningJobs.has(s.id)),
+          liveSnapshot,
+        ),
       );
       const nextCursor = sessionsRes.cursor?.next ?? undefined;
       const workspaces = [
@@ -352,9 +430,18 @@ export class OpenCodeBridgeService implements BridgeBackend {
       this.sessionModes.get(sessionID) ??
       inferSessionPermissionMode(existing.permissions, this.config.permissionMode);
     this.sessionModes.set(sessionID, effectiveMode);
+    this.liveTitles.set(sessionID, existing.title?.trim() || "(untitled)");
 
     if (!wait) {
       await client.session.prompt({ sessionID, text: promptText });
+      await this.upsertLiveEntry({
+        session_id: sessionID,
+        title: this.liveTitles.get(sessionID) ?? "(untitled)",
+        status: "running",
+        phase: "planning",
+        latest_milestone: "Prompt enqueued",
+        updated_at: new Date().toISOString(),
+      });
       const modelStr = formatModelRef(parsedModel ?? existing.model);
       return {
         session_id: sessionID,
@@ -456,12 +543,21 @@ export class OpenCodeBridgeService implements BridgeBackend {
           ? sessionInfo.cost
           : undefined;
       const archived = sessionInfo.time.archived !== undefined ? true : undefined;
+      const status = deriveSessionState(sessionInfo, isActive, activeBackgroundJobs.length > 0);
+      const liveSnapshot = await this.readLiveSnapshot();
+      const liveEntry = status === "running" ? liveSnapshot?.sessions[sessionInfo.id] : undefined;
 
       return {
         session_id: sessionInfo.id,
         title: sessionInfo.title?.trim() || "(untitled)",
         cwd: sessionInfo.location.directory,
-        status: deriveSessionState(sessionInfo, isActive, activeBackgroundJobs.length > 0),
+        status,
+        ...(liveEntry !== undefined
+          ? {
+              live_phase: liveEntry.phase,
+              latest_milestone: liveEntry.latest_milestone,
+            }
+          : {}),
         ...(modelStr !== undefined ? { model: modelStr } : {}),
         ...(sessionInfo.agent !== undefined ? { agent: sessionInfo.agent } : {}),
         ...(costUsd !== undefined ? { cost_usd: costUsd } : {}),

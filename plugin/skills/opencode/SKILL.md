@@ -11,11 +11,14 @@ description: >-
 
 Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-bridge` MCP server) to delegate work to the user's local OpenCode 2.x daemon while preserving explicit multi-turn session context.
 
+> **SKILL v3 — non-blocking, event-driven workflow.** Long or parallel runs no longer need to block the conversation. Enqueue with `wait: false`, start the bridge's own `watch` process as an Antigravity background task, end your turn, and let the watcher wake this conversation with the final summary.
+
 ## Core Rules
 
 1. **Always use the MCP tools — NEVER fall back to the `opencode` CLI via shell:**
    - Always call the MCP tools (`opencode_list_models`, `opencode_list_sessions`, `opencode_create_session`, `opencode_prompt`, `opencode_session_status`, `opencode_fork_session`, `opencode_abort`) through `call_mcp_tool`.
    - **Do NOT** run `opencode ...` commands via `run_command` / terminal as a substitute. If the `opencode_*` MCP tools are not yet listed in `<mcp_servers>`, tell the user that the `opencode-bridge` MCP server is still initializing (retry on the next turn) or needs a refresh in **MCP Servers**.
+   - The one legitimate shell process is the bridge's **own** event watcher, `node "<PLUGIN_ROOT>/dist/server.mjs" watch …` (see Rule 6). It is part of `opencode-bridge`, **not** the `opencode` CLI: sessions are still created and prompts are still sent strictly through the MCP tools.
 2. **Pass the right target `cwd`:**
    - Pass the absolute path of the active workspace when calling `opencode_list_models`, `opencode_list_sessions`, or `opencode_create_session` so OpenCode loads the right repository and `AGENTS.md`.
    - If the active workspace is a multi-repo container (e.g., `workspace/repos/<service>`) and the user's request targets a single service/repository inside it, pass that **specific repository directory** as `cwd` so OpenCode inherits its exact toolchain, `.tool-versions`, and git root.
@@ -30,10 +33,24 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
 5. **Choose the right permission profile:**
    - For code reviews, analysis, questions, or second opinions that do not need shell execution or edits, pass `permission_mode: "readonly"` to `opencode_create_session`.
    - For implementation tasks **or** verification tasks that run builds/tests (`mvn`, `npm test`, `pytest`, etc.), omit `permission_mode` (uses `safe`, because `readonly` blocks `shell` and `execute`). If the user wants verification without code edits, instruct OpenCode explicitly not to modify files.
-6. **Handle long-running tasks cleanly — NO chat spam:**
-   - `opencode_prompt` listens in real time (SSE) and **returns immediately the moment OpenCode finishes** — `timeout_ms` is only an upper ceiling (default 5 min), never a fixed delay. For builds, test suites, or deep tasks, omit `timeout_ms` (or pass up to `480000`) so the task finishes cleanly in a single turn.
-   - If `opencode_prompt` still returns `status: "running"`, **do NOT spam the user with repeated short `schedule` timers** ("still running, checking again in 30s…") and **do NOT send a duplicate prompt**.
-   - Instead, call `opencode_session_status({ session_id, wait_ms: 240000 })` to wait silently for completion (it also returns immediately the instant OpenCode finishes). Inspect `active_background_jobs` (`elapsed_seconds` and `current_activity`) — if a subagent looks genuinely stuck (e.g., looping or sleeping abnormally), inform the user clearly with that diagnostic and offer to abort (`opencode_abort`, which automatically cascades to child subagents and background jobs).
+   - In non-blocking mode the `watch` process keeps resolving headless `permission.asked` / `form.created` events for the whole run, so the same permission profiles apply without a human in the loop.
+6. **Handle every task with the right execution mode — NO chat spam:**
+   - **Short tasks (< 1 min):** call `opencode_prompt({ session_id, prompt })` normally (`wait: true`, the default). It listens over SSE and returns the moment OpenCode finishes; `timeout_ms` is only an upper ceiling, never a fixed delay.
+   - **Long-running or parallel tasks — Recommended Non-Blocking Mode:**
+     1. Enqueue one or more sessions with `opencode_prompt({ session_id, prompt, wait: false })`. Each call returns immediately; one `session_id` per call, and multiple sessions can run in parallel.
+     2. Immediately start the bridge's bundled CLI watcher as an Antigravity background task:
+        - Use `run_command` with `WaitMsBeforeAsync: 500` and `IsDaemon: false` so control returns to the chat in ~0.5 s.
+        - Command: `node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...> [--all | --any] [--data-dir="<PLUGIN_DATA>"]`
+        - Locate `"<PLUGIN_ROOT>/dist/server.mjs"`:
+          - Installed plugin (default): `~/.gemini/config/plugins/opencode-bridge/dist/server.mjs`
+          - Developing inside this repository: `./dist/plugin/dist/server.mjs` (run `npm.cmd run build` first on Windows / `npm run build` elsewhere)
+        - Keep `--data-dir="<PLUGIN_DATA>"` identical to the `--data-dir` in the plugin's `mcp_config.json` so `live-status.json` is shared with the `PreInvocation` hook and the panel. The command works identically on Windows, macOS, and Linux; quote the paths.
+        - With multiple sessions, `--all` wakes when every session settles; `--any` wakes on the first terminal event.
+     3. End your turn immediately after starting the watcher, so the user is 100% free to keep chatting while OpenCode works. If the user sends a message while sessions are running, the lightweight `PreInvocation` hook passively injects live progress from `live-status.json` — no polling needed.
+     4. When the watcher finishes, Antigravity wakes this conversation automatically with the final redacted summary; then report per Rule 8.
+   - **Why the watcher is superior for long runs:** 0 polling, 0 tokens burned while waiting, no 600 s MCP call cap, 1-line redacted Tier-1 milestones streamed into the **Background Tasks** log, headless permissions resolved automatically, and an automatic wake-up of the main conversation with the final redacted summary the instant OpenCode finishes.
+   - **Fallback when shell execution is restricted:** call `opencode_session_status({ session_id, wait_ms: 240000 })` and wait silently. It also returns immediately when OpenCode finishes.
+   - In every mode: **do NOT spam the user with repeated short `schedule` timers** ("still running, checking again in 30s…") and **do NOT send a duplicate prompt**. Inspect `active_background_jobs` (`elapsed_seconds` and `current_activity`) when diagnosing; if a subagent looks genuinely stuck (e.g., looping or sleeping abnormally), inform the user clearly with that diagnostic and offer to abort (`opencode_abort`, which automatically cascades to child subagents and background jobs).
 7. **Keep context lean & handle denied permissions:**
    - For read-only reviews, Q&A, or analysis in a repository that already has unrelated local changes, pass `include_diff: false` to `opencode_prompt` and `opencode_session_status` to avoid flooding Antigravity's context window.
    - If an existing session is not in the first 10 results of `opencode_list_sessions`, pass `search` and/or `limit: 40` (or `cursor`) instead of creating a duplicate session.
@@ -45,10 +62,53 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
    - Key result/answer from OpenCode
    - Modified files summary (if any) and any denied headless permissions (if any)
 
+## Execution Modes at a Glance
+
+| Situation                                            | Mode                       | Call                                                                           |
+| ---------------------------------------------------- | -------------------------- | ------------------------------------------------------------------------------ |
+| Question, review, small edit, expected under ~1 min  | Blocking (default)         | `opencode_prompt({ session_id, prompt })`                                      |
+| Build/test suite, deep task, or several sessions     | Non-blocking (recommended) | `opencode_prompt({ session_id, prompt, wait: false })` + `watch` in background |
+| Shell / background tasks unavailable in this session | Silent wait (fallback)     | `opencode_session_status({ session_id, wait_ms: 240000 })`                     |
+
+## Non-Blocking Mode — Step by Step
+
+1. **Enqueue** each session without waiting:
+
+   ```text
+   opencode_prompt({ session_id: "ses_...", prompt: "…", wait: false })
+   ```
+
+2. **Start the watcher** as a background task via `run_command`
+   (`WaitMsBeforeAsync: 500`, `IsDaemon: false`):
+
+   ```text
+   node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...> [--all | --any] [--data-dir="<PLUGIN_DATA>"]
+   ```
+
+   - Installed plugin root: `~/.gemini/config/plugins/opencode-bridge` → watcher at
+     `~/.gemini/config/plugins/opencode-bridge/dist/server.mjs`.
+   - Repository development: build with `npm.cmd run build` (Windows) or `npm run build`
+     (macOS/Linux) and use `./dist/plugin/dist/server.mjs`.
+   - The watcher is part of `opencode-bridge`. It is **not** the `opencode` CLI and never
+     creates sessions or sends prompts.
+
+3. **End your turn immediately.** The user keeps chatting freely; the `PreInvocation` hook
+   surfaces live progress from `live-status.json` if a new message arrives mid-run.
+
+4. **When woken up** by the background task, use the watcher's final redacted summary. For
+   structured details (modified files, denied permissions, cost), call
+   `opencode_session_status({ session_id })` — once, not in a polling loop — and report per
+   Rule 8.
+
 ## Typical Workflow
 
 1. Optional discovery: `opencode_list_models({ cwd })` or `opencode_list_sessions({ cwd })`.
 2. Create or pick session: `opencode_create_session({ cwd, title?, model?, agent?, permission_mode? })` -> `ses_...`.
-3. Send turn 1: `opencode_prompt({ session_id, prompt })`.
+3. **Pick the execution mode:**
+   - Short task: `opencode_prompt({ session_id, prompt })` and report the result in the same turn.
+   - Long or parallel task: `opencode_prompt({ session_id, prompt, wait: false })`, start
+     `node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...>` as a background task, then end the
+     turn. Report when the watcher wakes the conversation.
+   - Shell restricted: `opencode_session_status({ session_id, wait_ms: 240000 })` and report.
 4. Follow-up turn N: `opencode_prompt({ session_id, prompt })` (same `session_id`; pass `model` or `agent` only if switching).
 5. Inspect or branch: `opencode_session_status({ session_id })` / `opencode_fork_session({ session_id })` / `opencode_abort({ session_id })`.

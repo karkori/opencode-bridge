@@ -33,6 +33,8 @@ const outputSchema = z.object({
       cost_usd: z.number().optional(),
       tokens: tokenUsageSchema.optional(),
       archived: z.boolean().optional(),
+      live_phase: z.string().optional(),
+      latest_milestone: z.string().optional(),
       updated_at: z.string(),
       created_at: z.string(),
     }),

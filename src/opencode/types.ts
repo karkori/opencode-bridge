@@ -1,5 +1,6 @@
 import type { OpenCodeClient } from "@opencode/client";
 import type { PermissionMode } from "../config.js";
+import type { LiveStatusStore } from "../live-status.js";
 import type {
   ActiveBackgroundJob,
   CompactDiffSummary,
@@ -161,6 +162,8 @@ export interface SessionStatusResult {
   readonly cost_usd?: number;
   readonly tokens?: CompactTokenUsage;
   readonly archived?: boolean;
+  readonly live_phase?: string;
+  readonly latest_milestone?: string;
   readonly updated_at: string;
   readonly pending_permissions: readonly {
     readonly id: string;
@@ -400,4 +403,6 @@ export interface OpenCodeBridgeServiceOverrides {
   readonly bgHandoffGraceMs?: number;
   readonly abortSettleMs?: number;
   readonly modelListRetryDelayMs?: number;
+  /** Optional passive `live-status.json` bridge for panel/tool progress fields. */
+  readonly liveStatus?: LiveStatusStore;
 }

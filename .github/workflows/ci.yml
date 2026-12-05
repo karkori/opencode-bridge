@@ -25,6 +25,8 @@ jobs:
         node-version: [20, 22, 24]
 
     steps:
+      # `.gitattributes` enforces `eol=lf` at checkout time, so Prettier's
+      # `"endOfLine": "lf"` check also passes on windows-latest.
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -65,7 +67,12 @@ jobs:
             console.error(`Version mismatch: package.json=${pkg.version} dist/plugin/plugin.json=${plugin.version}`);
             process.exit(1);
           }
-          const artifacts = ["dist/plugin/dist/panel.html", "dist/plugin/dist/server.mjs"];
+          const artifacts = [
+            "dist/plugin/dist/panel.html",
+            "dist/plugin/dist/server.mjs",
+            "dist/plugin/dist/pre-invocation-hook.mjs",
+            "dist/plugin/hooks.json",
+          ];
           for (const file of artifacts) {
             if (!fs.existsSync(file)) {
               console.error(`Missing build artifact: ${file}`);

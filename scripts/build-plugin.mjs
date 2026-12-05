@@ -9,6 +9,7 @@ const pluginSrcDir = resolve(rootDir, "plugin");
 const pluginOutDir = resolve(rootDir, "dist", "plugin");
 const serverOutFile = resolve(pluginOutDir, "dist", "server.mjs");
 const panelOutFile = resolve(pluginOutDir, "dist", "panel.html");
+const hookOutFile = resolve(pluginOutDir, "dist", "pre-invocation-hook.mjs");
 
 const MIN_PANEL_JS_CHARS = 100;
 const MAX_SERVER_BUNDLE_BYTES = 8 * 1024 * 1024;
@@ -127,20 +128,60 @@ async function main() {
         js: 'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);',
       },
     }),
+    build({
+      entryPoints: [resolve(rootDir, "src", "hooks", "pre-invocation.ts")],
+      outfile: hookOutFile,
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      target: "node20",
+      sourcemap: false,
+      minify: true,
+      legalComments: "none",
+      define: { __BRIDGE_VERSION__: JSON.stringify(version) },
+    }),
     buildPanelHtml(version),
   ]);
 
   await cp(pluginSrcDir, pluginOutDir, { recursive: true });
 
-  const [serverInfo, panelInfo] = await Promise.all([stat(serverOutFile), stat(panelOutFile)]);
+  const [serverInfo, panelInfo, hookInfo] = await Promise.all([
+    stat(serverOutFile),
+    stat(panelOutFile),
+    stat(hookOutFile),
+  ]);
   if (serverInfo.size > MAX_SERVER_BUNDLE_BYTES) {
     console.warn(
       `[build-plugin] warning: server.mjs is ${(serverInfo.size / 1024 / 1024).toFixed(2)} MB, ` +
         `above the ${(MAX_SERVER_BUNDLE_BYTES / 1024 / 1024).toFixed(0)} MB sanity cap.`,
     );
   }
+  if (hookInfo.size === 0) {
+    throw new Error(
+      `PreInvocation hook bundle is empty at ${hookOutFile}. Refusing to package a broken plugin.`,
+    );
+  }
+
+  const hooksPath = resolve(pluginOutDir, "hooks.json");
+  let hooksRaw;
+  try {
+    hooksRaw = await readFile(hooksPath, "utf8");
+  } catch (error) {
+    throw new Error(
+      `Plugin hooks.json is missing or unreadable at ${hooksPath}: ${errorMessage(error)}`,
+    );
+  }
+  try {
+    const parsedHooks = JSON.parse(hooksRaw);
+    if (parsedHooks === null || typeof parsedHooks !== "object" || Array.isArray(parsedHooks)) {
+      throw new Error("hooks.json must contain a JSON object");
+    }
+  } catch (error) {
+    throw new Error(`Invalid JSON in ${hooksPath}: ${errorMessage(error)}`);
+  }
+
   console.error(
-    `Built opencode-bridge v${version} plugin bundle at ${pluginOutDir} (server.mjs: ${(serverInfo.size / 1024).toFixed(1)} KB, panel.html: ${(panelInfo.size / 1024).toFixed(1)} KB)`,
+    `Built opencode-bridge v${version} plugin bundle at ${pluginOutDir} (server.mjs: ${(serverInfo.size / 1024).toFixed(1)} KB, panel.html: ${(panelInfo.size / 1024).toFixed(1)} KB, pre-invocation-hook.mjs: ${(hookInfo.size / 1024).toFixed(1)} KB)`,
   );
 }
 

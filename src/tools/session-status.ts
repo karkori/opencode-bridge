@@ -45,6 +45,8 @@ const outputSchema = z.object({
   cost_usd: z.number().optional(),
   tokens: tokenUsageSchema.optional(),
   archived: z.boolean().optional(),
+  live_phase: z.string().optional(),
+  latest_milestone: z.string().optional(),
   updated_at: z.string(),
   pending_permissions: z.array(
     z.object({
@@ -120,6 +122,14 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
           `Workspace: ${result.cwd} | Updated: ${result.updated_at}`,
         ];
 
+        if (result.live_phase !== undefined || result.latest_milestone !== undefined) {
+          lines.push(
+            `Live: ${[result.live_phase, result.latest_milestone]
+              .filter((value): value is string => value !== undefined && value.length > 0)
+              .join(" — ")}`,
+          );
+        }
+
         if (result.pending_permissions.length > 0) {
           lines.push(
             `Pending permissions (${result.pending_permissions.length}): ${result.pending_permissions.map((p) => `${p.action}(${p.resources.join(",")})`).join("; ")}`,
@@ -163,6 +173,10 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
           ...(result.cost_usd !== undefined ? { cost_usd: result.cost_usd } : {}),
           ...(result.tokens !== undefined ? { tokens: { ...result.tokens } } : {}),
           ...(result.archived !== undefined ? { archived: result.archived } : {}),
+          ...(result.live_phase !== undefined ? { live_phase: result.live_phase } : {}),
+          ...(result.latest_milestone !== undefined
+            ? { latest_milestone: result.latest_milestone }
+            : {}),
           updated_at: result.updated_at,
           pending_permissions: result.pending_permissions.map((p) => ({
             ...p,

@@ -117,12 +117,37 @@ export function chatHeaderSignature(detail: SessionStatusData): string {
     detail.tokens?.input ?? 0,
     detail.cost_usd ?? 0,
     detail.archived ?? false,
+    detail.live_phase ?? "",
+    detail.latest_milestone ?? "",
     state.renamingSessionId === detail.session_id,
     state.handoffFocusOpen,
     state.importingContext,
     state.canUpdateContext,
     state.canMessageHost,
   ]);
+}
+
+function buildLiveMilestoneBar(detail: SessionStatusData): HTMLElement | null {
+  if (detail.status !== "running") return null;
+  const phase = nonBlank(detail.live_phase);
+  const milestone = nonBlank(detail.latest_milestone);
+  if (!phase && !milestone) return null;
+
+  const bar = el("div", "live-milestone-bar");
+  bar.setAttribute("role", "status");
+  bar.setAttribute("aria-live", "polite");
+  if (phase) bar.append(el("span", "live-phase-badge", phase));
+  if (milestone) {
+    const text = el("span", "live-milestone-text", milestone);
+    text.title = milestone;
+    bar.append(text);
+  }
+  return bar;
+}
+
+function nonBlank(value: string | undefined): string {
+  if (value === undefined) return "";
+  return value.trim().length > 0 ? value : "";
 }
 
 export function buildChatHeader(detail: SessionStatusData, onBack: () => void): HTMLElement {
@@ -288,7 +313,10 @@ export function buildChatHeader(detail: SessionStatusData, onBack: () => void): 
   const metaRow = el("div", "chat-header-meta muted", metaParts.join(" · "));
   metaRow.title = `${detail.session_id} · ${detail.cwd}`;
 
-  header.append(row1, metaRow);
+  header.append(row1);
+  const liveBar = buildLiveMilestoneBar(detail);
+  if (liveBar) header.append(liveBar);
+  header.append(metaRow);
   appendContextBar(header, detail);
 
   if (state.handoffFocusOpen) {

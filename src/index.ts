@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { loadConfig, redactSecrets } from "./config.js";
+import { LiveStatusStore } from "./live-status.js";
 import { createLogger } from "./logger.js";
 import { OpenCodeBridgeService } from "./opencode-client.js";
 import { PreferencesStore, resolveDefaultDataDir, resolveLegacyDataDir } from "./preferences.js";
 import { isModelAllowed } from "./security.js";
 import { SERVER_NAME, SERVER_VERSION, createBridgeServer } from "./server.js";
+import { runWatchCommand } from "./watch.js";
 
 function parseCliDataDir(argv: readonly string[]): string | undefined {
   for (let i = 0; i < argv.length; i++) {
@@ -52,7 +54,8 @@ function main(): void {
     validateModel: (modelSpec) => isModelAllowed(modelSpec, config),
     ...(hasExplicitDataDir ? {} : { legacyDataDir: resolveLegacyDataDir(process.env) }),
   });
-  const activeBackend = new OpenCodeBridgeService(config, logger, preferences);
+  const liveStatus = new LiveStatusStore(dataDir);
+  const activeBackend = new OpenCodeBridgeService(config, logger, preferences, { liveStatus });
   backendRef.current = activeBackend;
 
   const handle = serveStdio(() => createBridgeServer({ backend: activeBackend, logger }), {
@@ -121,13 +124,30 @@ function main(): void {
   });
 }
 
-try {
-  main();
-} catch (error) {
-  const message = error instanceof Error ? error.message : String(error);
-  const startupLogger = createLogger({ level: "error" });
-  startupLogger.error("Failed to start opencode-bridge", {
-    error: redactSecrets(message, [process.env["OPENCODE_PASSWORD"]]),
-  });
-  process.exitCode = 1;
+const cliArgs = process.argv.slice(2);
+
+if (cliArgs[0] === "watch") {
+  // Branch BEFORE initializing the MCP server or serveStdio(): in watch mode
+  // stdout is the human/structured summary, never JSON-RPC.
+  try {
+    process.exitCode = await runWatchCommand(cliArgs.slice(1));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const watchLogger = createLogger({ level: "error" });
+    watchLogger.error("Failed to run opencode-bridge watch", {
+      error: redactSecrets(message, [process.env["OPENCODE_PASSWORD"]]),
+    });
+    process.exitCode = 1;
+  }
+} else {
+  try {
+    main();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const startupLogger = createLogger({ level: "error" });
+    startupLogger.error("Failed to start opencode-bridge", {
+      error: redactSecrets(message, [process.env["OPENCODE_PASSWORD"]]),
+    });
+    process.exitCode = 1;
+  }
 }

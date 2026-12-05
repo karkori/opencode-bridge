@@ -17,6 +17,8 @@ export interface SessionSummary {
   cost_usd?: number;
   tokens?: CompactTokenUsage;
   archived?: boolean;
+  live_phase?: string;
+  latest_milestone?: string;
   updated_at: string;
   created_at: string;
 }
@@ -70,6 +72,8 @@ export interface SessionStatusData {
   cost_usd?: number;
   tokens?: CompactTokenUsage;
   archived?: boolean;
+  live_phase?: string;
+  latest_milestone?: string;
   updated_at: string;
   pending_permissions: Array<{ id: string; action: string; resources: string[] }>;
   active_background_jobs?: ActiveBackgroundJob[];

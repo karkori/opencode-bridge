@@ -89,6 +89,27 @@ function shortModelName(model: string): string {
   return slash >= 0 ? model.slice(slash + 1) : model;
 }
 
+function nonBlank(value: string | undefined): string {
+  if (value === undefined) return "";
+  return value.trim().length > 0 ? value : "";
+}
+
+function buildCardLiveMilestoneRow(s: SessionSummary): HTMLElement | null {
+  if (s.status !== "running") return null;
+  const phase = nonBlank(s.live_phase);
+  const milestone = nonBlank(s.latest_milestone);
+  if (!phase && !milestone) return null;
+
+  const bar = el("div", "live-milestone-bar");
+  if (phase) bar.append(el("span", "live-phase-badge", phase));
+  if (milestone) {
+    const text = el("span", "live-milestone-text", milestone);
+    text.title = milestone;
+    bar.append(text);
+  }
+  return bar;
+}
+
 function openRowDeleteSheet(s: SessionSummary): void {
   const body = el(
     "p",
@@ -186,6 +207,8 @@ export function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElem
 
   const meta = el("div", "session-row-meta muted", metaParts.join(" · ") || s.cwd);
   row.append(top, meta);
+  const liveRow = buildCardLiveMilestoneRow(s);
+  if (liveRow) row.append(liveRow);
   return row;
 }
 
