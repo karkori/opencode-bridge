@@ -2,19 +2,27 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
-## [Unreleased]
+## [0.5.1] — 2026-12-05
 
 ### Added
 
 - **Roadmap 005 — event-driven async watch:** `SessionSupervisor` state machine (`connecting → watching → handoff_grace → settled`) with a single `settleOnce` terminal transition, shared SSE subscription with watchdog/backoff and durable `session.log` replay, plus a deterministic Tier-1 milestone engine (`planning → editing → testing → verifying`) with 45 s cooldown and zero LLM cost.
 - **Non-blocking `server.mjs watch` CLI:** enqueue with `opencode_prompt({ wait: false })`, run `node dist/server.mjs watch <ses_id...> [--all | --any] [--json] [--data-dir=…] [--permission-mode=safe|readonly]` as an Antigravity background task, and wake the conversation with a redacted final summary — no 600 s MCP cap and no polling. Handles `SIGINT`/`SIGTERM` cleanly (`130`) across Windows, macOS and Linux.
-- **`live-status.json` + `PreInvocation` hook:** atomic, TTL-capped and fully redacted per-session snapshots written by `watch`/the supervisor and read synchronously (<10 ms) by the bundled `pre-invocation-hook.mjs`, which injects a concise 1–3 line `systemMessage` only while sessions are active or recently completed.
+- **`live-status.json` + `PreInvocation` hook:** atomic, TTL-capped and fully redacted per-session snapshots written by `watch`/the supervisor and read synchronously (<10 ms) by the bundled `pre-invocation-hook.mjs`, which injects a concise 1–3 line `systemMessage` only while at least one session is actively `running` and stays silent (`{}`) once all sessions have settled.
 - **Passive live progress in the panel and tools:** `opencode_session_status` / `opencode_list_sessions` expose `live_phase` and `latest_milestone` for running sessions from the local snapshot (zero extra daemon calls), and the UI shows the live milestone bar in the session list and chat header.
 - **`SKILL.md` v3:** documents when to use blocking prompts, non-blocking `watch` mode, and the `opencode_session_status({ wait_ms })` fallback.
 - **Windows CI LF normalisation:** `.gitattributes` enforces `eol=lf` at checkout so Prettier's `format:check` passes on `windows-latest`.
 
+### Changed
+
+- **`SKILL.md` v3.1 — session hygiene:** one coherent task per session — reuse the exact `session_id` for direct follow-ups, start a fresh session for unrelated tasks or parallel tracks, and always pass `--data-dir` to `watch` so the hook reads the same live snapshot.
+- **GitNexus git hooks docs:** `docs/gitnexus.md` documents `post-commit`, `post-merge`, `post-checkout` and `post-rewrite` hooks for event-driven incremental reindexing, including new-clone setup.
+
 ### Fixed
 
+- **Node 20 runtime:** a guarded `Promise.withResolvers` polyfill (`src/polyfills.ts`) loads before `@opencode/client`, so `watch`/SSE works on Node 20 as well as Node 22/24.
+- **Windows CI 8.3 paths:** `tests/unit/security.test.ts` uses `realpathSync.native`, so short temp paths (`RUNNER~1` vs `runneradmin`) match canonical paths on `windows-latest`.
+- **Watch hint & stale live entries:** `opencode_prompt({ wait: false })` returns a ready-to-run `watch` command with the resolved `--data-dir`, and `opencode_session_status` / `opencode_list_sessions` auto-reconcile `live-status.json` entries left `running` after the daemon settled.
 - **GitGuardian synthetic fixture hygiene:** secret-shaped test tokens are assembled dynamically instead of being committed as contiguous literals.
 - **Build packaging:** `scripts/build-plugin.mjs` now bundles and verifies `dist/pre-invocation-hook.mjs` and validates `hooks.json` as part of `npm run check`.
 
