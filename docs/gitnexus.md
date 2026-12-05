@@ -168,6 +168,54 @@ La primera ejecución puede tardar varios minutos: descarga el runtime local de 
 
 Salida correcta: `Repository indexed successfully` y **sin** advertencias de FTS/VECTOR.
 
+## 7.1 Hook `post-commit` (reindexado incremental en segundo plano)
+
+Para mantener el grafo fresco sin bloquear cada commit, añade un hook local
+`.git/hooks/post-commit` (no se versiona). Git para Windows ejecuta los hooks con
+Git Bash, así que el mismo script sirve en Windows, macOS y Linux:
+
+```bash
+#!/bin/sh
+# Reindexa de forma incremental tras cada commit, en segundo plano.
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+cd "$repo_root" || exit 0
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    export PATH="$HOME/.lbdb/openssl3:$PATH"
+    npm_bin="npx.cmd"
+    ;;
+  *)
+    npm_bin="npx"
+    ;;
+esac
+
+nohup "$npm_bin" --yes gitnexus@1.6.13-rc.260 analyze --index-only \
+  >/dev/null 2>&1 &
+```
+
+Instalación y verificación:
+
+```bash
+# Crear .git/hooks/post-commit con el contenido anterior y darle permisos.
+chmod +x .git/hooks/post-commit
+
+# Probar sin crear un commit real.
+git commit --allow-empty -m "chore: test gitnexus hook"
+sleep 5
+gitnexus status
+```
+
+- Usa `--index-only` para evitar regenerar embeddings en cada commit; ejecuta
+  `gitnexus analyze --embeddings` manualmente cuando quieras refrescar la búsqueda
+  vectorial.
+- En Windows, guarda el hook con finales de línea LF y sin extensión `.sh`.
+- Si GitNexus está instalado globalmente, puedes sustituir
+  `npx --yes gitnexus@1.6.13-rc.260` por `gitnexus` (`gitnexus.cmd` en Windows).
+- El proceso en segundo plano no bloquea el commit; si el repositorio está muy
+  ocupado, GitNexus serializa la escritura y el estado puede tardar unos segundos
+  en pasar a `up-to-date`.
+
 ## 8. Verificar
 
 ### Estado y capacidades

@@ -435,6 +435,46 @@ describe("readLiveStatusSync and formatLiveStatusSystemMessage", () => {
     expect(message?.length).toBeLessThanOrEqual(MAX_LIVE_STATUS_MESSAGE_LENGTH);
   });
 
+  it("does not duplicate elapsed/cost suffixes already embedded in latest_milestone", async () => {
+    const dir = await makeTempDir();
+    const now = Date.now();
+
+    await writeSnapshotFile(dir, {
+      ses_dup_run: makeEntry({
+        session_id: "ses_dup_run",
+        status: "running",
+        phase: "editing",
+        latest_milestone: "Step 2 · editing src/live-status.ts · 4s · $0.00",
+        updated_at: iso(now - 8_000),
+        cost_usd: 0,
+      }),
+      ses_dup_done: makeEntry({
+        session_id: "ses_dup_done",
+        status: "completed",
+        phase: "completed",
+        latest_milestone: "Step 2 · completed · 4s · $0.00",
+        updated_at: iso(now - 8_000),
+        completed_at: iso(now - 8_000),
+        cost_usd: 0,
+      }),
+    });
+
+    const message = formatLiveStatusSystemMessage(readLiveStatusSync(dir, { nowMs: now }), {
+      nowMs: now,
+      maxLines: 3,
+    });
+    expect(message).toBeDefined();
+    const lines = message?.split("\n") ?? [];
+    const runningLine = lines.find((line) => line.includes("ses_dup_run")) ?? "";
+    const completedLine = lines.find((line) => line.includes("ses_dup_done")) ?? "";
+
+    expect(runningLine).toContain("(updated 8s ago)");
+    expect(runningLine.match(/\$0\.00/g)).toHaveLength(1);
+    expect(completedLine).not.toContain("(updated");
+    expect(completedLine).not.toContain("· 8s");
+    expect(completedLine.match(/\$0\.00/g)).toHaveLength(1);
+  });
+
   it("caps output lines and total message length", async () => {
     const dir = await makeTempDir();
     const now = Date.now();

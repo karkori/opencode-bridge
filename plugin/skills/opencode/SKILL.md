@@ -11,7 +11,7 @@ description: >-
 
 Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-bridge` MCP server) to delegate work to the user's local OpenCode 2.x daemon while preserving explicit multi-turn session context.
 
-> **SKILL v3 — non-blocking, event-driven workflow.** Long or parallel runs no longer need to block the conversation. Enqueue with `wait: false`, start the bridge's own `watch` process as an Antigravity background task, end your turn, and let the watcher wake this conversation with the final summary.
+> **SKILL v3.1 — non-blocking, event-driven workflow.** Long or parallel runs no longer need to block the conversation. Enqueue with `wait: false`, copy the exact `watch` command from the returned `note` (including `--data-dir`), start it as an Antigravity background task, end your turn, and let the watcher wake this conversation with the final summary.
 
 ## Core Rules
 
@@ -37,14 +37,14 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
 6. **Handle every task with the right execution mode — NO chat spam:**
    - **Short tasks (< 1 min):** call `opencode_prompt({ session_id, prompt })` normally (`wait: true`, the default). It listens over SSE and returns the moment OpenCode finishes; `timeout_ms` is only an upper ceiling, never a fixed delay.
    - **Long-running or parallel tasks — Recommended Non-Blocking Mode:**
-     1. Enqueue one or more sessions with `opencode_prompt({ session_id, prompt, wait: false })`. Each call returns immediately; one `session_id` per call, and multiple sessions can run in parallel.
+     1. Enqueue one or more sessions with `opencode_prompt({ session_id, prompt, wait: false })`. Each call returns immediately; one `session_id` per call, and multiple sessions can run in parallel. **The returned `note` already contains the exact ready-to-run `watch` command, including the correct `--data-dir`** — copy it verbatim.
      2. Immediately start the bridge's bundled CLI watcher as an Antigravity background task:
         - Use `run_command` with `WaitMsBeforeAsync: 500` and `IsDaemon: false` so control returns to the chat in ~0.5 s.
-        - Command: `node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...> [--all | --any] [--data-dir="<PLUGIN_DATA>"]`
+        - Command: `node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...> [--all | --any] --data-dir="<PLUGIN_DATA>"`
         - Locate `"<PLUGIN_ROOT>/dist/server.mjs"`:
           - Installed plugin (default): `~/.gemini/config/plugins/opencode-bridge/dist/server.mjs`
           - Developing inside this repository: `./dist/plugin/dist/server.mjs` (run `npm.cmd run build` first on Windows / `npm run build` elsewhere)
-        - Keep `--data-dir="<PLUGIN_DATA>"` identical to the `--data-dir` in the plugin's `mcp_config.json` so `live-status.json` is shared with the `PreInvocation` hook and the panel. The command works identically on Windows, macOS, and Linux; quote the paths.
+        - **ALWAYS pass `--data-dir="<PLUGIN_DATA>"`** exactly as returned in the `opencode_prompt({ wait: false })` note (the same path used by `mcp_config.json`; installed default: `~/.gemini/antigravity/plugin_data/opencode-bridge`). Without it, `watch` falls back to `%LOCALAPPDATA%\opencode-bridge` (Windows) or `~/.local/state/opencode-bridge` (Linux), so `live-status.json` diverges and a stale `"running"` entry can survive up to 30 minutes even after the watcher finishes. The command works identically on Windows, macOS, and Linux; quote the paths.
         - With multiple sessions, `--all` wakes when every session settles; `--any` wakes on the first terminal event.
      3. End your turn immediately after starting the watcher, so the user is 100% free to keep chatting while OpenCode works. If the user sends a message while sessions are running, the lightweight `PreInvocation` hook passively injects live progress from `live-status.json` — no polling needed.
      4. When the watcher finishes, Antigravity wakes this conversation automatically with the final redacted summary; then report per Rule 8.
@@ -78,15 +78,21 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
    opencode_prompt({ session_id: "ses_...", prompt: "…", wait: false })
    ```
 
+   The response `note` includes the exact watcher command with the live
+   `--data-dir` path. Copy it verbatim instead of reconstructing it.
+
 2. **Start the watcher** as a background task via `run_command`
    (`WaitMsBeforeAsync: 500`, `IsDaemon: false`):
 
    ```text
-   node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...> [--all | --any] [--data-dir="<PLUGIN_DATA>"]
+   node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...> [--all | --any] --data-dir="<PLUGIN_DATA>"
    ```
 
+   - `--data-dir` is **mandatory** for correct live status: it must match the
+     `mcp_config.json` value (`${PLUGIN_DATA}`). Do not omit it.
    - Installed plugin root: `~/.gemini/config/plugins/opencode-bridge` → watcher at
      `~/.gemini/config/plugins/opencode-bridge/dist/server.mjs`.
+   - Installed data dir (Antigravity): `~/.gemini/antigravity/plugin_data/opencode-bridge`.
    - Repository development: build with `npm.cmd run build` (Windows) or `npm run build`
      (macOS/Linux) and use `./dist/plugin/dist/server.mjs`.
    - The watcher is part of `opencode-bridge`. It is **not** the `opencode` CLI and never
@@ -106,9 +112,9 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
 2. Create or pick session: `opencode_create_session({ cwd, title?, model?, agent?, permission_mode? })` -> `ses_...`.
 3. **Pick the execution mode:**
    - Short task: `opencode_prompt({ session_id, prompt })` and report the result in the same turn.
-   - Long or parallel task: `opencode_prompt({ session_id, prompt, wait: false })`, start
-     `node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...>` as a background task, then end the
-     turn. Report when the watcher wakes the conversation.
+   - Long or parallel task: `opencode_prompt({ session_id, prompt, wait: false })`, copy the
+     exact `watch` command from its `note` (always with `--data-dir="<PLUGIN_DATA>"`) and start it
+     as a background task, then end the turn. Report when the watcher wakes the conversation.
    - Shell restricted: `opencode_session_status({ session_id, wait_ms: 240000 })` and report.
 4. Follow-up turn N: `opencode_prompt({ session_id, prompt })` (same `session_id`; pass `model` or `agent` only if switching).
 5. Inspect or branch: `opencode_session_status({ session_id })` / `opencode_fork_session({ session_id })` / `opencode_abort({ session_id })`.

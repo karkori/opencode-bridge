@@ -451,14 +451,23 @@ function formatCost(costUsd: number | undefined): string | undefined {
   return `$${costUsd.toFixed(2)}`;
 }
 
+const COST_SEGMENT_PATTERN = /\$\d/;
+
 function buildSessionLine(entry: LiveSessionEntry, nowMs: number): string {
   const title = entry.title.length > 0 ? ` ("${entry.title.replaceAll('"', "'")}")` : "";
   const phase = entry.phase.length > 0 ? ` · ${entry.phase}` : "";
   const milestone = entry.latest_milestone.length > 0 ? ` ${entry.latest_milestone}` : "";
-  const elapsed = formatElapsed(nowMs - entryStatusTimestampMs(entry));
-  const cost = formatCost(entry.cost_usd);
+  // MilestoneTracker already embeds `· <elapsed> · $<cost>`; appending it again
+  // produced lines like `Step 2 · completed · 4s · $0.00 · 8s · $0.00`.
+  const cost = COST_SEGMENT_PATTERN.test(entry.latest_milestone)
+    ? undefined
+    : formatCost(entry.cost_usd);
   const costSuffix = cost !== undefined ? ` · ${cost}` : "";
-  return `- ${entry.session_id}${title} [${entry.status}${phase}]${milestone} · ${elapsed}${costSuffix}`;
+  const ageSuffix =
+    entry.status === "running"
+      ? ` (updated ${formatElapsed(nowMs - entryFreshnessMs(entry))} ago)`
+      : "";
+  return `- ${entry.session_id}${title} [${entry.status}${phase}]${milestone}${costSuffix}${ageSuffix}`;
 }
 
 function truncate(value: string, maxLength: number): string {

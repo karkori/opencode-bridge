@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import "./polyfills.js";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { loadConfig, redactSecrets } from "./config.js";
 import { LiveStatusStore } from "./live-status.js";

@@ -1,3 +1,4 @@
+import "../polyfills.js";
 import type {
   ExperimentalSessionLogInput,
   JobInfo,

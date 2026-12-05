@@ -307,7 +307,7 @@ describe("cwd canonicalization and containment", () => {
   it("returns the canonical real path for an existing directory", async () => {
     const dir = mkdtempSync(join(tmpdir(), "bridge-cwd-"));
     try {
-      await expect(resolveAndValidateCwd(dir)).resolves.toBe(realpathSync(dir));
+      await expect(resolveAndValidateCwd(dir)).resolves.toBe(realpathSync.native(dir));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -342,11 +342,11 @@ describe("cwd canonicalization and containment", () => {
     mkdirSync(inside);
     try {
       await expect(resolveAndValidateCwd(inside, { allowedRoots: [allowedRoot] })).resolves.toBe(
-        realpathSync(inside),
+        realpathSync.native(inside),
       );
       // Array form is accepted for callers that already hold the config list.
       await expect(resolveAndValidateCwd(inside, [allowedRoot])).resolves.toBe(
-        realpathSync(inside),
+        realpathSync.native(inside),
       );
       await expect(
         resolveAndValidateCwd(outsideRoot, { allowedRoots: [allowedRoot] }),

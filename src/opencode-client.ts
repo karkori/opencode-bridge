@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { type JobInfo, OpenCode, type OpenCodeClient } from "@opencode/client";
 import type { BridgeConfig, PermissionMode } from "./config.js";
 import { type DiscoveredEndpoint, discoverOpenCodeEndpoint } from "./discovery.js";
@@ -182,6 +183,42 @@ export class OpenCodeBridgeService implements BridgeBackend {
     };
   }
 
+  /**
+   * Heals stale `live-status.json` entries left behind when a detached
+   * `watch` process wrote to a different data directory (or died abruptly).
+   */
+  private async reconcileLiveEntry(
+    entry: LiveSessionEntry,
+    daemonStatus: "idle" | "failed" | "interrupted",
+  ): Promise<void> {
+    if (entry.status !== "running") return;
+    const terminal: LiveSessionStatus =
+      daemonStatus === "failed"
+        ? "failed"
+        : daemonStatus === "interrupted"
+          ? "interrupted"
+          : "completed";
+    const now = new Date().toISOString();
+    await this.upsertLiveEntry({
+      session_id: entry.session_id,
+      title: entry.title,
+      status: terminal,
+      phase: terminal,
+      latest_milestone: entry.latest_milestone,
+      updated_at: now,
+      ...(entry.cost_usd !== undefined ? { cost_usd: entry.cost_usd } : {}),
+      completed_at: now,
+    });
+  }
+
+  private buildWatchCommandHint(sessionID: string): string {
+    const liveStatusPath = this.liveStatus?.getPath();
+    if (liveStatusPath === undefined) return "";
+    const dataDir = dirname(liveStatusPath);
+    const script = process.argv[1] ?? "dist/server.mjs";
+    return ` To wait non-blocking, run: node "${script}" watch ${sessionID} --data-dir="${dataDir}"`;
+  }
+
   async getBridgeDefaults(): Promise<BridgeDefaults> {
     if (!this.preferences) return {};
     return this.preferences.load();
@@ -297,6 +334,17 @@ export class OpenCodeBridgeService implements BridgeBackend {
           liveSnapshot,
         ),
       );
+      if (liveSnapshot !== undefined) {
+        await Promise.all(
+          sessions.map(async (session) => {
+            if (session.status === "running") return;
+            const entry = liveSnapshot.sessions[session.session_id];
+            if (entry?.status === "running") {
+              await this.reconcileLiveEntry(entry, session.status);
+            }
+          }),
+        );
+      }
       const nextCursor = sessionsRes.cursor?.next ?? undefined;
       const workspaces = [
         ...new Set(
@@ -443,12 +491,17 @@ export class OpenCodeBridgeService implements BridgeBackend {
         updated_at: new Date().toISOString(),
       });
       const modelStr = formatModelRef(parsedModel ?? existing.model);
+      const watchHint = this.buildWatchCommandHint(sessionID);
+      const note =
+        watchHint.length > 0
+          ? `Prompt enqueued asynchronously (wait=false).${watchHint} (or call opencode_session_status / opencode_abort).`
+          : "Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.";
       return {
         session_id: sessionID,
         status: "running",
         ...(modelStr !== undefined ? { model: modelStr } : {}),
         ...((params.agent ?? existing.agent) ? { agent: params.agent ?? existing.agent } : {}),
-        note: "Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.",
+        note,
       };
     }
 
@@ -545,17 +598,21 @@ export class OpenCodeBridgeService implements BridgeBackend {
       const archived = sessionInfo.time.archived !== undefined ? true : undefined;
       const status = deriveSessionState(sessionInfo, isActive, activeBackgroundJobs.length > 0);
       const liveSnapshot = await this.readLiveSnapshot();
-      const liveEntry = status === "running" ? liveSnapshot?.sessions[sessionInfo.id] : undefined;
+      const liveEntry = liveSnapshot?.sessions[sessionInfo.id];
+      if (status !== "running" && liveEntry?.status === "running") {
+        await this.reconcileLiveEntry(liveEntry, status);
+      }
+      const attachLive = status === "running" ? liveEntry : undefined;
 
       return {
         session_id: sessionInfo.id,
         title: sessionInfo.title?.trim() || "(untitled)",
         cwd: sessionInfo.location.directory,
         status,
-        ...(liveEntry !== undefined
+        ...(attachLive !== undefined
           ? {
-              live_phase: liveEntry.phase,
-              latest_milestone: liveEntry.latest_milestone,
+              live_phase: attachLive.phase,
+              latest_milestone: attachLive.latest_milestone,
             }
           : {}),
         ...(modelStr !== undefined ? { model: modelStr } : {}),

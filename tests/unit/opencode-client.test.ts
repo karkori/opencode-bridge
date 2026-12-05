@@ -1553,6 +1553,7 @@ describe("OpenCodeBridgeService live status wiring", () => {
         wait: false,
       });
       expect(result.status).toBe("running");
+      expect(result.note).toContain(`watch ses_parent1234 --data-dir="${dir}"`);
 
       const snapshot = await store.read();
       expect(snapshot.sessions["ses_parent1234"]).toMatchObject({
@@ -1615,10 +1616,62 @@ describe("OpenCodeBridgeService live status wiring", () => {
       expect(idle?.live_phase).toBeUndefined();
       expect(idle?.latest_milestone).toBeUndefined();
 
+      const healedIdle = (await store.read()).sessions["ses_idle9999"];
+      expect(healedIdle?.status).toBe("completed");
+      expect(healedIdle?.phase).toBe("completed");
+      expect(healedIdle?.completed_at).toBeDefined();
+
       const status = await service.getSessionStatus({ session_id: "ses_parent1234" });
       expect(status.status).toBe("running");
       expect(status.live_phase).toBe("testing");
       expect(status.latest_milestone).toBe("Step 3 · vitest");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("reconciles a stale running live entry from getSessionStatus", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "oc-bridge-live-heal-"));
+    try {
+      const store = new LiveStatusStore(dir);
+      await store.upsert({
+        session_id: "ses_failed9999",
+        title: "Failed session",
+        status: "running",
+        phase: "testing",
+        latest_milestone: "Step 1 · vitest",
+        updated_at: new Date().toISOString(),
+      });
+
+      const fakeClient = {
+        session: {
+          get: vi
+            .fn()
+            .mockResolvedValue(
+              baseSession({ id: "ses_failed9999", title: "Failed session", outcome: "failed" }),
+            ),
+          active: vi.fn().mockResolvedValue({}),
+          list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+          diff: vi.fn().mockResolvedValue([]),
+        },
+        message: { list: vi.fn().mockResolvedValue({ data: [], cursor: {} }) },
+        permission: { list: vi.fn().mockResolvedValue([]) },
+      } as unknown as OpenCodeClient;
+
+      const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+        client: fakeClient,
+        liveStatus: store,
+      });
+
+      const status = await service.getSessionStatus({ session_id: "ses_failed9999" });
+      expect(status.status).toBe("failed");
+      expect(status.live_phase).toBeUndefined();
+      expect(status.latest_milestone).toBeUndefined();
+
+      const healed = (await store.read()).sessions["ses_failed9999"];
+      expect(healed?.status).toBe("failed");
+      expect(healed?.phase).toBe("failed");
+      expect(healed?.completed_at).toBeDefined();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
