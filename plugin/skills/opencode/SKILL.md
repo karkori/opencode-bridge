@@ -25,9 +25,11 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
 3. **Respect the user's pinned Bridge Default & never guess exact model IDs:**
    - If the user did **not** specify a model, **omit `model`** when calling `opencode_create_session` so OpenCode Bridge automatically applies the user's pinned default model and effort level (configured in the OpenCode panel) or falls back to OpenCode's native default.
    - If the user asks for a specific model family or wants to pick a model, call `opencode_list_models` first to inspect exact `provider/model` IDs, available `#variant` effort levels, and any pinned `bridge_defaults`.
-4. **Strict multi-turn continuity (`session_id`):**
+4. **Strict session scoping & context hygiene (`session_id`):**
    - Start a new task with `opencode_create_session` (omit `title` to let OpenCode auto-generate one, or pass a concise title in the user's language) and save the returned `session_id` (`ses_...`).
-   - For all follow-up turns on the same task, **reuse that exact `session_id`** in `opencode_prompt`. Never create a brand-new session for every follow-up turn unless the user asks for a fresh session.
+   - For direct follow-up turns on the **same task**, **reuse that exact `session_id`** in `opencode_prompt` — e.g., fixing a lint/test failure in that same change, answering a clarification, or iterating on the same module. Never create a brand-new session for every follow-up turn unless the user asks for a fresh session.
+   - **One coherent task = one session.** Start a **fresh** session (`opencode_create_session`) whenever you switch to a distinct or unrelated task (e.g., CI fixes, a separate bugfix, a docs update, a new feature), or after a heavy multi-file implementation session has already finished its main goal.
+   - Never pile unrelated tasks into a single long-lived session: bloated context windows degrade quality, raise latency/cost, and eventually hit context limits. For parallel independent tracks, always create separate sessions (one per track).
    - To resume an existing conversation, call `opencode_list_sessions` with `cwd` first to confirm the exact `session_id`.
    - To test an alternative approach without polluting the current session, call `opencode_fork_session` and continue on the forked `session_id`.
 5. **Choose the right permission profile:**

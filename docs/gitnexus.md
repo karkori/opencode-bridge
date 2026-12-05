@@ -168,11 +168,13 @@ La primera ejecución puede tardar varios minutos: descarga el runtime local de 
 
 Salida correcta: `Repository indexed successfully` y **sin** advertencias de FTS/VECTOR.
 
-## 7.1 Hook `post-commit` (reindexado incremental en segundo plano)
+## 7.1 Hooks locales de Git (reindexado automático)
 
-Para mantener el grafo fresco sin bloquear cada commit, añade un hook local
-`.git/hooks/post-commit` (no se versiona). Git para Windows ejecuta los hooks con
-Git Bash, así que el mismo script sirve en Windows, macOS y Linux:
+Para mantener el grafo fresco sin bloquear ninguna operación, añade cuatro hooks
+locales en `.git/hooks` (no se versionan). Git para Windows ejecuta los hooks con
+Git Bash, así que los mismos scripts sirven en Windows, macOS y Linux.
+
+### `post-commit` — tras cada commit
 
 ```bash
 #!/bin/sh
@@ -194,11 +196,40 @@ nohup "$npm_bin" --yes gitnexus@1.6.13-rc.260 analyze --index-only \
   >/dev/null 2>&1 &
 ```
 
+### `post-merge` — tras `git pull` o `git merge`
+
+```bash
+#!/bin/sh
+# Tras un pull o merge, delega en post-commit.
+hooks_dir=$(git rev-parse --git-path hooks 2>/dev/null) || exit 0
+[ -x "$hooks_dir/post-commit" ] && "$hooks_dir/post-commit"
+```
+
+### `post-checkout` — solo al cambiar de rama
+
+```bash
+#!/bin/sh
+# $3 = 1 al cambiar de rama; 0 al extraer archivos sueltos: no reindexar en ese caso.
+[ "${3:-1}" = "1" ] || exit 0
+hooks_dir=$(git rev-parse --git-path hooks 2>/dev/null) || exit 0
+[ -x "$hooks_dir/post-commit" ] && "$hooks_dir/post-commit"
+```
+
+### `post-rewrite` — tras `rebase` o `commit --amend`
+
+```bash
+#!/bin/sh
+# Se ejecuta tras git rebase o git commit --amend.
+hooks_dir=$(git rev-parse --git-path hooks 2>/dev/null) || exit 0
+[ -x "$hooks_dir/post-commit" ] && "$hooks_dir/post-commit"
+```
+
 Instalación y verificación:
 
 ```bash
-# Crear .git/hooks/post-commit con el contenido anterior y darle permisos.
-chmod +x .git/hooks/post-commit
+# Crear los cuatro archivos con el contenido anterior y darles permisos.
+chmod +x .git/hooks/post-commit .git/hooks/post-merge \
+  .git/hooks/post-checkout .git/hooks/post-rewrite
 
 # Probar sin crear un commit real.
 git commit --allow-empty -m "chore: test gitnexus hook"
@@ -206,15 +237,28 @@ sleep 5
 gitnexus status
 ```
 
+Por qué hooks y no `gitnexus analyze --watch` en Windows:
+
+- Los hooks son event-driven: coste cero en reposo (ni CPU ni locks sobre la base
+  LadybugDB), algo crítico con varias sesiones de IA en paralelo.
+- Reindexan una sola vez sobre un estado limpio y alineado con `HEAD` (commit,
+  merge, cambio de rama o rebase), en lugar de reindexar continuamente mientras
+  se editan archivos a medio guardar.
+
+Notas:
+
 - Usa `--index-only` para evitar regenerar embeddings en cada commit; ejecuta
   `gitnexus analyze --embeddings` manualmente cuando quieras refrescar la búsqueda
   vectorial.
-- En Windows, guarda el hook con finales de línea LF y sin extensión `.sh`.
+- En Windows, guarda los hooks con finales de línea LF y sin extensión `.sh`.
 - Si GitNexus está instalado globalmente, puedes sustituir
   `npx --yes gitnexus@1.6.13-rc.260` por `gitnexus` (`gitnexus.cmd` en Windows).
-- El proceso en segundo plano no bloquea el commit; si el repositorio está muy
+- El proceso en segundo plano no bloquea la operación; si el repositorio está muy
   ocupado, GitNexus serializa la escritura y el estado puede tardar unos segundos
   en pasar a `up-to-date`.
+- **Clon nuevo:** Git no ejecuta ni copia hooks de un repo remoto. Tras `git clone`,
+  ejecuta `gitnexus analyze --embeddings` una vez, o configura
+  `git config --global init.templateDir <ruta-con-hooks>` para instalarlos en clones futuros.
 
 ## 8. Verificar
 
