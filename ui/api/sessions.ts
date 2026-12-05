@@ -1,15 +1,29 @@
 import { copyTextReliable } from "../dom";
 import {
+  addOptimisticPrompt,
   applySessionsPayload,
+  clearOptimisticPrompts,
   composeModelString,
   extractError,
+  getPromptDraft,
+  isSendingPrompt,
+  removeOptimisticPrompt,
   requestRender,
   selectionFromSpec,
+  setAbortInFlight,
+  setConfirmRevertMessageId,
+  setPermissionReplyInFlight,
+  setPromptDraft,
+  setSendingPrompt,
   state,
+  isAbortInFlight,
+  isPermissionReplyInFlight,
 } from "../state";
 import type { CompactDiffSummary, SessionStatusData, SessionsData } from "../types";
 import {
   app,
+  beginListRequestGeneration,
+  isListRequestCurrent,
   maybeStartSessionsListPolling,
   startSessionPolling,
   stopSessionPolling,
@@ -17,15 +31,37 @@ import {
 import { loadModels } from "./models";
 import { loadTimeline } from "./timeline";
 
+let detailRequestGeneration = 0;
+let listLoadingGeneration: number | null = null;
+
+function isViewingSession(sessionId: string): boolean {
+  return state.route === "chat" && state.selectedSessionId === sessionId;
+}
+
+async function reopenSessionIfViewing(sessionId: string): Promise<void> {
+  if (!isViewingSession(sessionId)) return;
+  await openSessionDetail(sessionId);
+}
+
 export async function refreshSessions(silent = false, append = false): Promise<void> {
+  if (append && (!state.nextCursor || state.loadingMore)) return;
+  const requestGeneration = beginListRequestGeneration();
   if (append) {
-    if (!state.nextCursor || state.loadingMore) return;
     state.loadingMore = true;
+    // An append/silent refresh supersedes an older foreground request and must
+    // eventually release its loading flag if that older request is discarded.
+    if (listLoadingGeneration !== null) listLoadingGeneration = requestGeneration;
     requestRender();
-  } else if (!silent) {
-    state.loading = true;
-    state.error = null;
-    requestRender();
+  } else {
+    state.loadingMore = false;
+    if (!silent) {
+      state.loading = true;
+      listLoadingGeneration = requestGeneration;
+      state.error = null;
+      requestRender();
+    } else if (listLoadingGeneration !== null) {
+      listLoadingGeneration = requestGeneration;
+    }
   }
   try {
     const res = await app.callServerTool({
@@ -38,6 +74,7 @@ export async function refreshSessions(silent = false, append = false): Promise<v
         ...(state.searchQuery.trim() ? { search: state.searchQuery.trim() } : {}),
       },
     });
+    if (!isListRequestCurrent(requestGeneration)) return;
     const err = extractError(res);
     if (err) {
       state.daemonConnected = false;
@@ -47,15 +84,22 @@ export async function refreshSessions(silent = false, append = false): Promise<v
       applySessionsPayload(res.structuredContent as unknown as SessionsData, append);
     }
   } catch (error) {
+    if (!isListRequestCurrent(requestGeneration)) return;
     state.daemonConnected = false;
     if (!silent) {
       state.error = error instanceof Error ? error.message : String(error);
     }
   } finally {
-    if (append) state.loadingMore = false;
-    else if (!silent) state.loading = false;
-    maybeStartSessionsListPolling();
-    requestRender();
+    if (isListRequestCurrent(requestGeneration)) {
+      if (append) state.loadingMore = false;
+      else if (!silent) state.loading = false;
+      if (listLoadingGeneration === requestGeneration) {
+        state.loading = false;
+        listLoadingGeneration = null;
+      }
+      maybeStartSessionsListPolling();
+      requestRender();
+    }
   }
 }
 
@@ -64,11 +108,11 @@ export function loadMoreSessions(): Promise<void> {
 }
 
 export async function openSessionDetail(sessionId: string): Promise<void> {
+  const requestGeneration = ++detailRequestGeneration;
   stopSessionPolling();
   if (state.selectedSessionId !== sessionId) {
     state.exportedTranscript = null;
     state.timeline = null;
-    state.optimisticPrompt = null;
   }
   state.route = "chat";
   state.selectedSessionId = sessionId;
@@ -83,6 +127,13 @@ export async function openSessionDetail(sessionId: string): Promise<void> {
       }),
       loadTimeline(sessionId),
     ]);
+    if (
+      requestGeneration !== detailRequestGeneration ||
+      state.route !== "chat" ||
+      state.selectedSessionId !== sessionId
+    ) {
+      return;
+    }
     const err = extractError(res);
     if (err) {
       state.error = err;
@@ -95,30 +146,34 @@ export async function openSessionDetail(sessionId: string): Promise<void> {
       }
     }
   } catch (error) {
+    if (requestGeneration !== detailRequestGeneration) return;
     state.error = error instanceof Error ? error.message : String(error);
   } finally {
-    state.loading = false;
-    requestRender();
+    if (requestGeneration === detailRequestGeneration) {
+      // Never clear a loading flag owned by a newer navigation/view.
+      if (state.route === "chat" && state.selectedSessionId === sessionId) {
+        state.loading = false;
+      }
+      requestRender();
+    }
   }
 }
 
 export async function handleSendPrompt(): Promise<void> {
-  if (!state.selectedSessionId || !state.promptDraft.trim() || state.sendingPrompt) return;
   const targetSessionId = state.selectedSessionId;
-  const promptText = state.promptDraft.trim();
+  if (!targetSessionId) return;
+  const promptText = getPromptDraft(targetSessionId).trim();
+  if (!promptText || isSendingPrompt(targetSessionId)) return;
+
   const previousAssistantCount =
     state.timeline?.session_id === targetSessionId
       ? state.timeline.items.filter((m) => m.kind === "assistant").length
       : (state.sessionDetail?.recent_messages.filter((m) => m.role === "assistant").length ?? 0);
-  state.sendingPrompt = true;
+  setSendingPrompt(targetSessionId, true);
   state.error = null;
   state.notice = null;
-  state.optimisticPrompt = {
-    session_id: targetSessionId,
-    text: promptText,
-    created_at_ms: Date.now(),
-  };
-  state.promptDraft = "";
+  const optimistic = addOptimisticPrompt(targetSessionId, promptText, "sending");
+  setPromptDraft(targetSessionId, "");
   requestRender();
   try {
     const chosenModel = composeModelString(state.promptSel);
@@ -135,24 +190,28 @@ export async function handleSendPrompt(): Promise<void> {
     if (err) {
       state.error = err;
       state.notice = null;
-      state.optimisticPrompt = null;
-      state.promptDraft = promptText;
+      removeOptimisticPrompt(targetSessionId, optimistic.clientId);
+      setPromptDraft(targetSessionId, promptText);
     } else {
-      await openSessionDetail(targetSessionId);
-      startSessionPolling(targetSessionId, {
-        previousAssistantCount,
-        waitForAutoTitle:
-          state.sessionDetail?.title === "(untitled)" ||
-          state.sessionDetail?.title === "(auto-titled)",
-      });
+      if (isViewingSession(targetSessionId)) {
+        await openSessionDetail(targetSessionId);
+      }
+      if (isViewingSession(targetSessionId)) {
+        startSessionPolling(targetSessionId, {
+          previousAssistantCount,
+          waitForAutoTitle:
+            state.sessionDetail?.title === "(untitled)" ||
+            state.sessionDetail?.title === "(auto-titled)",
+        });
+      }
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
     state.notice = null;
-    state.optimisticPrompt = null;
-    state.promptDraft = promptText;
+    removeOptimisticPrompt(targetSessionId, optimistic.clientId);
+    setPromptDraft(targetSessionId, promptText);
   } finally {
-    state.sendingPrompt = false;
+    setSendingPrompt(targetSessionId, false);
     requestRender();
   }
 }
@@ -182,10 +241,15 @@ export async function handleForkSession(
       if (forkedId) {
         state.notice = `Forked into ${forkedId}`;
         if (prefillText !== undefined) {
-          state.promptDraft = prefillText;
+          setPromptDraft(forkedId, prefillText);
         }
         await refreshSessions();
-        await openSessionDetail(forkedId);
+        const stillRelevant =
+          state.route === "list" ||
+          (state.route === "chat" && state.selectedSessionId === sessionId);
+        if (stillRelevant) {
+          await openSessionDetail(forkedId);
+        }
       }
     }
   } catch (error) {
@@ -197,7 +261,10 @@ export async function handleForkSession(
 }
 
 export async function handleAbortSession(sessionId: string): Promise<void> {
+  if (isAbortInFlight(sessionId)) return;
+  setAbortInFlight(sessionId, true);
   state.error = null;
+  requestRender();
   try {
     const res = await app.callServerTool({
       name: "opencode_abort",
@@ -208,12 +275,16 @@ export async function handleAbortSession(sessionId: string): Promise<void> {
       state.error = err;
     } else {
       state.notice = `Abort requested for ${sessionId}.`;
-      await openSessionDetail(sessionId);
+      clearOptimisticPrompts(sessionId);
+      await reopenSessionIfViewing(sessionId);
+      if (state.route === "list") void refreshSessions(true);
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
+  } finally {
+    setAbortInFlight(sessionId, false);
+    requestRender();
   }
-  requestRender();
 }
 
 export async function handleReplyPermission(
@@ -221,7 +292,10 @@ export async function handleReplyPermission(
   requestId: string,
   decision: "once" | "reject",
 ): Promise<void> {
+  if (isPermissionReplyInFlight(sessionId, requestId)) return;
+  setPermissionReplyInFlight(sessionId, requestId, true);
   state.error = null;
+  requestRender();
   try {
     const res = await app.callServerTool({
       name: "opencode_manage_session",
@@ -240,12 +314,14 @@ export async function handleReplyPermission(
         decision === "once"
           ? `Approved permission ${requestId} once.`
           : `Rejected permission ${requestId}.`;
-      await openSessionDetail(sessionId);
+      await reopenSessionIfViewing(sessionId);
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
+  } finally {
+    setPermissionReplyInFlight(sessionId, requestId, false);
+    requestRender();
   }
-  requestRender();
 }
 
 export async function handleRenameSession(sessionId: string, title: string): Promise<void> {
@@ -264,7 +340,7 @@ export async function handleRenameSession(sessionId: string, title: string): Pro
       state.renamingSessionId = null;
       state.renameDraft = "";
       state.notice = `Renamed session to "${trimmed}".`;
-      await Promise.all([openSessionDetail(sessionId), refreshSessions(true)]);
+      await Promise.all([reopenSessionIfViewing(sessionId), refreshSessions(true)]);
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
@@ -290,8 +366,8 @@ export async function handleSetSessionArchived(
       state.error = err;
     } else {
       state.notice = archived ? `Archived ${sessionId}.` : `Unarchived ${sessionId}.`;
-      if (state.selectedSessionId === sessionId) {
-        await Promise.all([openSessionDetail(sessionId), refreshSessions(true)]);
+      if (isViewingSession(sessionId)) {
+        await Promise.all([reopenSessionIfViewing(sessionId), refreshSessions(true)]);
       } else {
         await refreshSessions(true);
       }
@@ -314,11 +390,10 @@ export async function handleDeleteSession(sessionId: string): Promise<void> {
       state.error = err;
     } else {
       stopSessionPolling();
-      state.confirmDeleteSessionId = null;
+      clearOptimisticPrompts(sessionId);
       state.selectedSessionId = null;
       state.sessionDetail = null;
       state.timeline = null;
-      state.optimisticPrompt = null;
       state.exportedTranscript = null;
       if (state.route === "chat") state.route = "list";
       state.notice = `Deleted session ${sessionId}.`;
@@ -374,9 +449,9 @@ export async function handleRevertSession(sessionId: string, messageId: string):
       state.error = err;
     } else {
       const payload = res.structuredContent as { reverted_files?: number } | undefined;
-      state.confirmRevertMessageId = null;
+      setConfirmRevertMessageId(sessionId, null);
       state.notice = `Reverted ${payload?.reverted_files ?? 0} file(s) to ${messageId}.`;
-      await openSessionDetail(sessionId);
+      await reopenSessionIfViewing(sessionId);
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
@@ -407,7 +482,7 @@ export async function handleCancelJob(
       state.error = err;
     } else {
       state.notice = `Stopped background job ${jobId}.`;
-      await openSessionDetail(sessionId);
+      await reopenSessionIfViewing(sessionId);
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);
@@ -595,12 +670,9 @@ export async function handleCreateSession(sendInitialPrompt: boolean): Promise<v
     state.newPrompt = "";
     state.notice = null;
 
+    let enqueueFailed = false;
     if (sendInitialPrompt) {
-      state.optimisticPrompt = {
-        session_id: createdId,
-        text: initialPrompt,
-        created_at_ms: Date.now(),
-      };
+      const optimistic = addOptimisticPrompt(createdId, initialPrompt, "sending");
       state.route = "chat";
       state.selectedSessionId = createdId;
       state.sessionDetail = null;
@@ -617,18 +689,28 @@ export async function handleCreateSession(sendInitialPrompt: boolean): Promise<v
       });
       const promptErr = extractError(promptRes);
       if (promptErr) {
-        state.optimisticPrompt = null;
+        enqueueFailed = true;
+        removeOptimisticPrompt(createdId, optimistic.clientId);
+        // Preserve the enqueue error: openSessionDetail would clear it.
         state.error = promptErr;
+        state.notice = null;
       }
     }
 
     await refreshSessions(true);
-    await openSessionDetail(createdId);
-    if (sendInitialPrompt) {
-      startSessionPolling(createdId, {
-        previousAssistantCount: 0,
-        waitForAutoTitle: explicitTitle.length === 0,
-      });
+    if (enqueueFailed) {
+      requestRender();
+      return;
+    }
+
+    if (state.route === "chat" && state.selectedSessionId === createdId) {
+      await openSessionDetail(createdId);
+      if (sendInitialPrompt) {
+        startSessionPolling(createdId, {
+          previousAssistantCount: 0,
+          waitForAutoTitle: explicitTitle.length === 0,
+        });
+      }
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);

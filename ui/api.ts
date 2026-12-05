@@ -1,5 +1,6 @@
 export {
   app,
+  invalidateListRequests,
   maybeStartSessionsListPolling,
   startSessionPolling,
   stopSessionPolling,

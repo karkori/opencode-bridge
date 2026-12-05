@@ -12,11 +12,26 @@ import {
   formatSessionSummary,
   formatTokenUsage,
   renderDiffMarkdown,
+  toIsoTimestamp,
   truncateText,
 } from "../../src/formatters.js";
 import { createLogger } from "../../src/logger.js";
 
 const silentLogger = createLogger({ level: "error", write: () => undefined });
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
 
 describe("discovery", () => {
   it("normalizes wildcard bind addresses to loopback", () => {
@@ -302,6 +317,61 @@ describe("formatters", () => {
     expect(res.text).toContain("[truncated]");
   });
 
+  it("never splits UTF-16 surrogate pairs at the truncation boundary", () => {
+    const emoji = "🙂";
+    const boundaryAtSuffix = truncateText(`a${emoji}${"b".repeat(40)}`, 15);
+    expect(boundaryAtSuffix.truncated).toBe(true);
+    expect(boundaryAtSuffix.text.length).toBeLessThanOrEqual(15);
+    expect(hasLoneSurrogate(boundaryAtSuffix.text)).toBe(false);
+    expect(boundaryAtSuffix.text).toContain("[truncated]");
+
+    const boundaryAtEllipsis = truncateText(`${"a".repeat(10)}${emoji}${"b".repeat(40)}`, 12);
+    expect(boundaryAtEllipsis.truncated).toBe(true);
+    expect(boundaryAtEllipsis.text.length).toBeLessThanOrEqual(12);
+    expect(hasLoneSurrogate(boundaryAtEllipsis.text)).toBe(false);
+  });
+
+  it("keeps truncation within maxChars even when maxChars is smaller than the suffix", () => {
+    for (const maxChars of [0, 1, 5, 12]) {
+      const res = truncateText("a".repeat(100), maxChars);
+      expect(res.truncated).toBe(true);
+      expect(res.text.length).toBeLessThanOrEqual(maxChars);
+    }
+  });
+
+  it("falls back to the epoch for non-finite or out-of-range timestamps", () => {
+    const epoch = new Date(0).toISOString();
+    expect(toIsoTimestamp(undefined)).toBe(epoch);
+    expect(toIsoTimestamp(Number.NaN)).toBe(epoch);
+    expect(toIsoTimestamp(Number.POSITIVE_INFINITY)).toBe(epoch);
+    expect(toIsoTimestamp(1e20)).toBe(epoch);
+    expect(toIsoTimestamp(-1e20)).toBe(epoch);
+    expect(toIsoTimestamp(8.64e15)).toBe(new Date(8.64e15).toISOString());
+  });
+
+  it("strictly enforces maxTotalChars across many messages", () => {
+    const messages = Array.from({ length: 20 }, (_, i) => ({
+      id: `msg_${i}`,
+      type: "user" as const,
+      text: `message-${i}:${"x".repeat(500)}`,
+      time: { created: 1_700_000_000_000 + i },
+    }));
+
+    const compact = formatCompactMessages(messages, 1_000, undefined, { maxTotalChars: 1_000 });
+    const total = compact.reduce((sum, message) => sum + message.text.length, 0);
+
+    expect(total).toBeLessThanOrEqual(1_000);
+    expect(compact.length).toBeGreaterThan(0);
+    expect(compact.length).toBeLessThan(messages.length);
+    expect(compact[compact.length - 1]?.text).toContain("message-19:");
+
+    const tiny = formatCompactMessages(messages.slice(0, 5), 1_000, undefined, {
+      maxTotalChars: 40,
+    });
+    expect(tiny.reduce((sum, message) => sum + message.text.length, 0)).toBeLessThanOrEqual(40);
+    expect(tiny.length).toBeGreaterThan(0);
+  });
+
   it("formats compact messages extracting clean assistant text and tool names", () => {
     const messages = formatCompactMessages(
       [
@@ -390,6 +460,40 @@ describe("formatters", () => {
     expect(diff.files[0]?.patch).not.toContain("top-secret-token-999");
     expect(diff.files[0]?.patch).not.toContain("abcdef123");
     expect(diff.files[0]?.patch).toContain("[REDACTED]");
+  });
+
+  it("marks the summary truncated when an empty patch reports more=true", () => {
+    const diff = formatCompactDiff(
+      [
+        {
+          file: "src/huge.ts",
+          status: "modified",
+          additions: 3,
+          deletions: 1,
+          patch: "",
+          more: true,
+        },
+      ],
+      1_000,
+    );
+
+    expect(diff.truncated).toBe(true);
+    expect(diff.files).toHaveLength(1);
+    expect(diff.files[0]?.patch).toBeUndefined();
+
+    const clean = formatCompactDiff(
+      [
+        {
+          file: "src/empty.ts",
+          status: "modified",
+          additions: 0,
+          deletions: 0,
+          patch: "",
+        },
+      ],
+      1_000,
+    );
+    expect(clean.truncated).toBe(false);
   });
 
   it("extracts token usage, cost, and archived flag in formatSessionSummary", () => {

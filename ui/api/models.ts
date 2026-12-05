@@ -2,16 +2,26 @@ import { extractError, requestRender, state, syncDraftsFromDefaults } from "../s
 import type { ModelsData, PromptPreset } from "../types";
 import { app } from "./client";
 
+let modelsRequestGeneration = 0;
+let modelsLoadingGeneration: number | null = null;
+
 export async function loadModels(silent = false): Promise<void> {
+  const requestGeneration = ++modelsRequestGeneration;
   if (!silent) {
     state.loading = true;
+    modelsLoadingGeneration = requestGeneration;
     state.error = null;
     requestRender();
+  } else if (modelsLoadingGeneration !== null) {
+    // A silent reload supersedes an older foreground load; it owns clearing
+    // the loading flag when that older response is discarded.
+    modelsLoadingGeneration = requestGeneration;
   }
   try {
     const args: Record<string, unknown> = { include_agents: true };
     if (state.newCwd.trim()) args["cwd"] = state.newCwd.trim();
     const res = await app.callServerTool({ name: "opencode_list_models", arguments: args });
+    if (requestGeneration !== modelsRequestGeneration) return;
     const err = extractError(res);
     if (err) {
       state.daemonConnected = false;
@@ -27,13 +37,20 @@ export async function loadModels(silent = false): Promise<void> {
       }
     }
   } catch (error) {
+    if (requestGeneration !== modelsRequestGeneration) return;
     state.daemonConnected = false;
     if (!silent) {
       state.error = error instanceof Error ? error.message : String(error);
     }
   } finally {
-    if (!silent) state.loading = false;
-    requestRender();
+    if (requestGeneration === modelsRequestGeneration) {
+      if (!silent) state.loading = false;
+      if (modelsLoadingGeneration === requestGeneration) {
+        state.loading = false;
+        modelsLoadingGeneration = null;
+      }
+      requestRender();
+    }
   }
 }
 

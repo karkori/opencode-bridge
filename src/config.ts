@@ -49,8 +49,12 @@ function parsePositiveInt(
   max: number,
 ): number {
   if (raw === undefined || raw.trim() === "") return defaultValue;
-  const parsed = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(parsed) || Number.isNaN(parsed) || parsed < min || parsed > max) {
+  const normalized = raw.trim();
+  if (!/^\d+$/.test(normalized)) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  const parsed = Number.parseInt(normalized, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
     throw new Error(`${name} must be an integer between ${min} and ${max}`);
   }
   return parsed;
@@ -77,6 +81,10 @@ function normalizeOptionalString(value: string | undefined): string | undefined 
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
+function normalizeLowercaseOptionalString(value: string | undefined): string | undefined {
+  return normalizeOptionalString(value)?.toLowerCase();
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
   const cleanedEnv: Record<string, string | undefined> = {
     OPENCODE_BASE_URL: normalizeOptionalString(env["OPENCODE_BASE_URL"]),
@@ -89,11 +97,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     OPENCODE_AUTO_START: env["OPENCODE_AUTO_START"],
     OPENCODE_ALLOWED_MODELS: env["OPENCODE_ALLOWED_MODELS"],
     OPENCODE_BLOCKED_MODELS: env["OPENCODE_BLOCKED_MODELS"],
-    OPENCODE_PERMISSION_MODE: normalizeOptionalString(env["OPENCODE_PERMISSION_MODE"]),
+    OPENCODE_PERMISSION_MODE: normalizeLowercaseOptionalString(env["OPENCODE_PERMISSION_MODE"]),
     OPENCODE_PROMPT_TIMEOUT_MS: env["OPENCODE_PROMPT_TIMEOUT_MS"],
     OPENCODE_MAX_DIFF_CHARS: env["OPENCODE_MAX_DIFF_CHARS"],
     OPENCODE_MAX_MESSAGE_CHARS: env["OPENCODE_MAX_MESSAGE_CHARS"],
-    OPENCODE_LOG_LEVEL: normalizeOptionalString(env["OPENCODE_LOG_LEVEL"]),
+    OPENCODE_LOG_LEVEL: normalizeLowercaseOptionalString(env["OPENCODE_LOG_LEVEL"]),
   };
 
   const parsed = envSchema.parse(cleanedEnv);
@@ -126,7 +134,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
       "OPENCODE_PROMPT_TIMEOUT_MS",
       DEFAULT_PROMPT_TIMEOUT_MS,
       5_000,
-      3_600_000,
+      540_000,
     ),
     maxDiffChars: parsePositiveInt(
       parsed.OPENCODE_MAX_DIFF_CHARS,

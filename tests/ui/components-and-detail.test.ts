@@ -18,18 +18,27 @@ vi.mock("../../ui/api", () => ({
   handleRevertSession: vi.fn(),
   handleSendPrompt: vi.fn(),
   handleSetSessionArchived: vi.fn(),
+  loadModels: vi.fn().mockResolvedValue(undefined),
   loadTimeline: vi.fn().mockResolvedValue(undefined),
   openSessionDetail: vi.fn(),
   refreshSessions: vi.fn().mockResolvedValue(undefined),
+  startSessionPolling: vi.fn(),
   stopSessionPolling: vi.fn(),
+  stopSessionsListPolling: vi.fn(),
 }));
 
 import { handleExportSession, handleReplyPermission } from "../../ui/api";
 import { closeAllOverlays, getOverlayRoot } from "../../ui/components/overlay";
 import { buildPromptPresetChips } from "../../ui/components/prompt-presets";
 import { buildSubagentInspector } from "../../ui/components/subagent-inspector";
-import { emptySelection, state } from "../../ui/state";
-import { patchSessionDetail, renderSessionDetail } from "../../ui/views/session-detail";
+import {
+  addOptimisticPrompt,
+  emptySelection,
+  reconcileOptimisticPrompts,
+  setPromptDraft,
+  state,
+} from "../../ui/state";
+import { patchSessionDetail, renderSessionDetail } from "../../ui/views/chat";
 import { renderSettingsView } from "../../ui/views/settings-view";
 
 const sampleModelsData: ModelsData = {
@@ -127,7 +136,7 @@ describe("ui components", () => {
     state.bridgeDefaults = {};
     state.selectedSessionId = "ses_ui_detail_1";
     state.sessionDetail = null;
-    state.promptDraft = "";
+    setPromptDraft("ses_ui_detail_1", "");
     state.promptSel = emptySelection();
   });
 
@@ -169,14 +178,14 @@ describe("ui components", () => {
   });
 });
 
-describe("ui/views/session-detail non-destructive patching", () => {
+describe("ui/views/chat non-destructive patching", () => {
   beforeEach(() => {
     closeAllOverlays();
     document.body.replaceChildren();
     state.modelsData = sampleModelsData;
     state.selectedSessionId = "ses_ui_detail_1";
-    state.promptDraft = "Draft in progress";
-    state.optimisticPrompt = null;
+    setPromptDraft("ses_ui_detail_1", "Draft in progress");
+    state.optimisticPrompts = {};
     state.exportedTranscript = null;
     state.timeline = {
       session_id: "ses_ui_detail_1",
@@ -320,11 +329,7 @@ describe("ui/views/session-detail non-destructive patching", () => {
     );
 
     // Optimistic bubble appears when pending and disappears once matched in timeline
-    state.optimisticPrompt = {
-      session_id: "ses_ui_detail_1",
-      text: "Next prompt",
-      created_at_ms: Date.now(),
-    };
+    addOptimisticPrompt("ses_ui_detail_1", "Next prompt", "sending");
     patchSessionDetail();
     expect(detailRoot.querySelector(".msg-user-optimistic")?.textContent).toContain("Next prompt");
 
@@ -335,6 +340,7 @@ describe("ui/views/session-detail non-destructive patching", () => {
       text: "Next prompt",
       truncated: false,
     });
+    reconcileOptimisticPrompts("ses_ui_detail_1", state.timeline!.items);
     patchSessionDetail();
     expect(detailRoot.querySelector(".msg-user-optimistic")).toBeNull();
 

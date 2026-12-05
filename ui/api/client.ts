@@ -1,8 +1,8 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import {
-  applySessionsPayload,
   extractError,
   getSessionsListContainer,
+  mergeSessionsPollingPayload,
   requestPatchSessionDetail,
   requestRender,
   requestRenderSessionCards,
@@ -13,19 +13,41 @@ import type { SessionStatusData, SessionsData } from "../types";
 import { refreshSessions } from "./sessions";
 import { loadTimeline } from "./timeline";
 
-export const app = new App({ name: "OpenCode Bridge", version: "0.2.0" }, {});
+declare const __BRIDGE_VERSION__: string | undefined;
+const UI_CLIENT_VERSION = typeof __BRIDGE_VERSION__ === "string" ? __BRIDGE_VERSION__ : "0.4.0";
+
+export const app = new App({ name: "OpenCode Bridge", version: UI_CLIENT_VERSION }, {});
 
 let sessionPollTimer: ReturnType<typeof setInterval> | null = null;
 let pollInFlight = false;
+let sessionPollGeneration = 0;
 let sessionsListPollTimer: ReturnType<typeof setInterval> | null = null;
 let sessionsListPollInFlight = false;
+let sessionsListPollGeneration = 0;
+let listRequestGeneration = 0;
+
+/** Monotonic token shared by manual refreshes and the sessions-list poll. */
+export function beginListRequestGeneration(): number {
+  listRequestGeneration += 1;
+  return listRequestGeneration;
+}
+
+export function isListRequestCurrent(generation: number): boolean {
+  return generation === listRequestGeneration;
+}
+
+/** Discard any in-flight list/search/poll response (e.g. the search text changed). */
+export function invalidateListRequests(): void {
+  listRequestGeneration += 1;
+}
 
 export function stopSessionPolling(): void {
   if (sessionPollTimer !== null) {
     clearInterval(sessionPollTimer);
     sessionPollTimer = null;
   }
-  pollInFlight = false;
+  // Invalidate late responses, but keep pollInFlight until the request settles.
+  sessionPollGeneration += 1;
 }
 
 export function stopSessionsListPolling(): void {
@@ -33,7 +55,7 @@ export function stopSessionsListPolling(): void {
     clearInterval(sessionsListPollTimer);
     sessionsListPollTimer = null;
   }
-  sessionsListPollInFlight = false;
+  sessionsListPollGeneration += 1;
 }
 
 export function maybeStartSessionsListPolling(): void {
@@ -44,28 +66,43 @@ export function maybeStartSessionsListPolling(): void {
   }
   if (sessionsListPollTimer !== null) return;
 
+  const pollGeneration = ++sessionsListPollGeneration;
+
   sessionsListPollTimer = setInterval(() => {
     if (sessionsListPollInFlight) return;
-    if (state.route !== "list" || state.selectedSessionId !== null) {
+    if (
+      pollGeneration !== sessionsListPollGeneration ||
+      state.route !== "list" ||
+      state.selectedSessionId !== null
+    ) {
       stopSessionsListPolling();
       return;
     }
     sessionsListPollInFlight = true;
     setSyncing(true);
+    const requestGeneration = beginListRequestGeneration();
     void app
       .callServerTool({
         name: "opencode_list_sessions",
         arguments: {
-          limit: 40,
+          limit: Math.min(50, Math.max(40, state.sessions.length)),
+          include_archived: state.showArchived,
           ...(state.workspaceFilter ? { cwd: state.workspaceFilter } : {}),
           ...(state.searchQuery.trim() ? { search: state.searchQuery.trim() } : {}),
         },
       })
       .then((res) => {
-        if (state.route !== "list" || state.selectedSessionId !== null) return;
+        if (
+          pollGeneration !== sessionsListPollGeneration ||
+          !isListRequestCurrent(requestGeneration) ||
+          state.route !== "list" ||
+          state.selectedSessionId !== null
+        ) {
+          return;
+        }
         const err = extractError(res);
         if (!err && res.structuredContent) {
-          applySessionsPayload(res.structuredContent as unknown as SessionsData);
+          mergeSessionsPollingPayload(res.structuredContent as unknown as SessionsData);
           const container = getSessionsListContainer();
           if (container && container.isConnected) {
             requestRenderSessionCards(container);
@@ -83,6 +120,8 @@ export function maybeStartSessionsListPolling(): void {
       .catch(() => undefined)
       .finally(() => {
         sessionsListPollInFlight = false;
+        // stopSessionsListPolling() may have invalidated the generation when
+        // the last running session finished; still clear this request's spinner.
         setSyncing(false);
       });
   }, 3_000);
@@ -95,6 +134,7 @@ export interface SessionPollOptions {
 
 export function startSessionPolling(sessionId: string, options: SessionPollOptions = {}): void {
   stopSessionPolling();
+  const pollGeneration = ++sessionPollGeneration;
   const startedAt = Date.now();
   const prevAssistantCount = options.previousAssistantCount ?? -1;
   const waitForAutoTitle = options.waitForAutoTitle ?? false;
@@ -103,7 +143,11 @@ export function startSessionPolling(sessionId: string, options: SessionPollOptio
 
   sessionPollTimer = setInterval(() => {
     if (pollInFlight) return;
-    if (state.route !== "chat" || state.selectedSessionId !== sessionId) {
+    if (
+      pollGeneration !== sessionPollGeneration ||
+      state.route !== "chat" ||
+      state.selectedSessionId !== sessionId
+    ) {
       stopSessionPolling();
       return;
     }
@@ -117,7 +161,13 @@ export function startSessionPolling(sessionId: string, options: SessionPollOptio
       loadTimeline(sessionId),
     ])
       .then(([res]) => {
-        if (state.selectedSessionId !== sessionId) return;
+        if (
+          pollGeneration !== sessionPollGeneration ||
+          state.route !== "chat" ||
+          state.selectedSessionId !== sessionId
+        ) {
+          return;
+        }
         const err = extractError(res);
         if (!err && res.structuredContent) {
           const detail = res.structuredContent as unknown as SessionStatusData;
@@ -161,6 +211,8 @@ export function startSessionPolling(sessionId: string, options: SessionPollOptio
       })
       .catch(() => undefined)
       .finally(() => {
+        // The request itself settles regardless of generation; a newer poll may
+        // only start once this one is no longer in flight.
         pollInFlight = false;
         setSyncing(false);
       });

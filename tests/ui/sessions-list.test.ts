@@ -8,9 +8,13 @@ vi.mock("../../ui/api", () => ({
   handleForkSession: vi.fn(),
   handleSetSessionArchived: vi.fn(),
   loadMoreSessions: vi.fn(),
+  loadModels: vi.fn().mockResolvedValue(undefined),
   maybeStartSessionsListPolling: vi.fn(),
   openSessionDetail: vi.fn(),
   refreshSessions: vi.fn().mockResolvedValue(undefined),
+  startSessionPolling: vi.fn(),
+  stopSessionPolling: vi.fn(),
+  stopSessionsListPolling: vi.fn(),
 }));
 
 import { openSessionDetail } from "../../ui/api";

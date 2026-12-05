@@ -74,7 +74,7 @@ export async function listModelsCatalog(
   const includeAgents = params.include_agents ?? true;
   const location = { directory: deps.cwd };
 
-  const [initialModelsRes, defaultRes, providersRes, agentsRes, usageRes, statsRes] =
+  const [initialModelsRes, defaultRes, initialProvidersRes, agentsRes, usageRes, statsRes] =
     await Promise.all([
       client.model.list({ location, types: ["chat"] }),
       client.model.default({ location }),
@@ -87,14 +87,28 @@ export async function listModelsCatalog(
     ]);
 
   let modelsRes = initialModelsRes;
-  for (let attempt = 1; attempt <= 2 && modelsRes.data.length === 0; attempt++) {
-    deps.logger.debug("OpenCode returned empty model list; retrying cold-start fetch", {
+  let providersRes = initialProvidersRes;
+  for (
+    let attempt = 1;
+    attempt <= 2 && (modelsRes.data.length === 0 || providersRes.data.length === 0);
+    attempt++
+  ) {
+    deps.logger.debug("OpenCode returned an incomplete catalog; retrying cold-start fetch", {
       attempt,
+      models: modelsRes.data.length,
+      providers: providersRes.data.length,
     });
     if (deps.modelListRetryDelayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, deps.modelListRetryDelayMs));
     }
-    modelsRes = await client.model.list({ location, types: ["chat"] });
+    [modelsRes, providersRes] = await Promise.all([
+      modelsRes.data.length === 0
+        ? client.model.list({ location, types: ["chat"] })
+        : Promise.resolve(modelsRes),
+      providersRes.data.length === 0
+        ? client.provider.list({ location })
+        : Promise.resolve(providersRes),
+    ]);
   }
 
   const providerFilter = params.provider?.trim().toLowerCase();
@@ -130,13 +144,27 @@ export async function listModelsCatalog(
   const visibleDefault =
     defaultSpec && isModelAllowed(defaultSpec, deps.config) ? defaultSpec : undefined;
 
-  const providers: CompactProviderInfo[] = providersRes.data
-    .filter((p) => !providerFilter || p.id.toLowerCase() === providerFilter)
-    .map((p) => ({
+  const providersById = new Map<string, CompactProviderInfo>();
+  for (const p of providersRes.data) {
+    if (providerFilter && p.id.toLowerCase() !== providerFilter) continue;
+    providersById.set(p.id, {
       id: p.id,
       name: p.name,
       activation: p.activation,
-    }));
+    });
+  }
+  // Deterministic fallback for daemons that return an empty provider catalog on
+  // cold start: derive providers from the enabled models we did receive.
+  for (const model of models) {
+    if (providersById.has(model.provider)) continue;
+    if (providerFilter && model.provider.toLowerCase() !== providerFilter) continue;
+    providersById.set(model.provider, {
+      id: model.provider,
+      name: model.provider,
+      activation: "active",
+    });
+  }
+  const providers = [...providersById.values()].sort((a, b) => a.id.localeCompare(b.id));
 
   const agents: CompactAgentInfo[] | undefined = agentsRes
     ? agentsRes.data

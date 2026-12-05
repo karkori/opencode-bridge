@@ -49,6 +49,11 @@ const persistedDefaultsSchema = z.object({
   updated_at: z.string().optional(),
 });
 
+function isErrnoCode(error: unknown, code: string): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  return (error as { readonly code?: unknown }).code === code;
+}
+
 export function resolveDefaultDataDir(
   env: NodeJS.ProcessEnv = process.env,
   cliDataDir?: string,
@@ -90,18 +95,34 @@ export class PreferencesStore {
     try {
       const info = await stat(this.filePath);
       mtimeMs = info.mtimeMs;
-    } catch {
-      this.cached = {};
-      this.cachedMtimeMs = undefined;
-      return this.cached;
+    } catch (error) {
+      if (isErrnoCode(error, "ENOENT")) {
+        this.cached = {};
+        this.cachedMtimeMs = undefined;
+        return this.cached;
+      }
+      // EACCES/EBUSY/EPERM/EMFILE must propagate so callers never overwrite real
+      // persisted defaults with an empty base during a transient file lock.
+      throw error;
     }
 
     if (this.cached !== undefined && this.cachedMtimeMs === mtimeMs) {
       return this.cached;
     }
 
+    let raw: string;
     try {
-      const raw = await readFile(this.filePath, "utf8");
+      raw = await readFile(this.filePath, "utf8");
+    } catch (error) {
+      if (isErrnoCode(error, "ENOENT")) {
+        this.cached = {};
+        this.cachedMtimeMs = undefined;
+        return this.cached;
+      }
+      throw error;
+    }
+
+    try {
       const parsed = persistedDefaultsSchema.safeParse(JSON.parse(raw));
       if (!parsed.success) {
         this.logger.warn("Ignoring malformed preferences.json; using empty defaults");
@@ -131,6 +152,7 @@ export class PreferencesStore {
       this.cachedMtimeMs = mtimeMs;
       return this.cached;
     } catch {
+      this.logger.warn("Ignoring malformed preferences.json; using empty defaults");
       this.cached = {};
       this.cachedMtimeMs = undefined;
       return this.cached;

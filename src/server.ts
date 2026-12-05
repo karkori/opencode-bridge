@@ -4,8 +4,10 @@ import type { BridgeBackend } from "./opencode-client.js";
 import { registerBridgeTools } from "./tools/index.js";
 import { registerPanelResource } from "./ui-resource.js";
 
+declare const __BRIDGE_VERSION__: string | undefined;
+
 export const SERVER_NAME = "opencode-bridge";
-export const SERVER_VERSION = "0.2.0";
+export const SERVER_VERSION = typeof __BRIDGE_VERSION__ === "string" ? __BRIDGE_VERSION__ : "0.4.0";
 
 export interface CreateBridgeServerOptions {
   readonly backend: BridgeBackend;

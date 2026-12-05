@@ -2,7 +2,9 @@ import { handleCreateSession } from "../api";
 import { buildAgentChip, buildModelChip } from "../components/model-picker";
 import { openPopover } from "../components/popover";
 import { buildPromptPresetChips } from "../components/prompt-presets";
+import { buildViewHeader } from "../components/view-header";
 import { el, shortWorkspaceName } from "../dom";
+import { getBackTargetLabel, navigateBack } from "../router";
 import { getKnownWorkspaces, requestRender, state } from "../state";
 
 function buildWorkspaceChip(): HTMLButtonElement {
@@ -124,15 +126,12 @@ function autoGrow(ta: HTMLTextAreaElement): void {
 export function renderNewSessionView(container: HTMLElement): void {
   const wrap = el("div", "new-session-wrap");
 
-  const top = el("div", "inline-bar");
-  const backBtn = el("button", "btn btn-sm btn-ghost btn-icon", "←");
-  backBtn.type = "button";
-  backBtn.setAttribute("aria-label", "Back to sessions");
-  backBtn.addEventListener("click", () => {
-    state.route = "list";
-    requestRender();
+  const top = buildViewHeader({
+    title: "What should OpenCode do?",
+    titleClassName: "new-session-heading",
+    backLabel: getBackTargetLabel(),
+    onBack: navigateBack,
   });
-  top.append(backBtn, el("h2", "new-session-heading", "What should OpenCode do?"));
 
   const promptArea = el("textarea", "textarea new-session-textarea");
   promptArea.placeholder = "Describe the task… (Enter to start, Shift+Enter for newline)";
@@ -169,6 +168,7 @@ export function renderNewSessionView(container: HTMLElement): void {
       state.newSel,
       (next) => {
         state.newSel = next;
+        state.newSelFromCard = true;
         requestRender();
       },
       { allowInherit: true, inheritLabel: defaultHint, placement: "down" },
@@ -205,6 +205,7 @@ export function renderNewSessionView(container: HTMLElement): void {
       state.newSel,
       (next) => {
         state.newSel = next;
+        state.newSelFromCard = true;
         requestRender();
       },
       { inheritLabel: "Default agent", placement: "down" },

@@ -1,4 +1,10 @@
-import { extractError, requestPatchSessionDetail, requestRender, state } from "../state";
+import {
+  extractError,
+  reconcileOptimisticPrompts,
+  requestPatchSessionDetail,
+  requestRender,
+  state,
+} from "../state";
 import type { TimelineItem } from "../types";
 import { app } from "./client";
 
@@ -9,10 +15,13 @@ interface TimelinePayload {
   has_more: boolean;
 }
 
+let timelineRequestGeneration = 0;
+
 export async function loadTimeline(
   sessionId: string,
   opts: { readonly older?: boolean } = {},
 ): Promise<void> {
+  const requestGeneration = ++timelineRequestGeneration;
   const older = opts.older === true;
   const current = state.timeline?.session_id === sessionId ? state.timeline : null;
   if (older) {
@@ -34,7 +43,9 @@ export async function loadTimeline(
       name: "opencode_session_timeline",
       arguments: args,
     });
-    if (state.selectedSessionId !== sessionId) return;
+    if (requestGeneration !== timelineRequestGeneration || state.selectedSessionId !== sessionId) {
+      return;
+    }
 
     const err = extractError(res);
     if (err || !res.structuredContent) {
@@ -43,6 +54,7 @@ export async function loadTimeline(
     }
 
     const payload = res.structuredContent as unknown as TimelinePayload;
+    reconcileOptimisticPrompts(sessionId, payload.items);
     const prev = state.timeline?.session_id === sessionId ? state.timeline : null;
 
     if (older && prev) {
@@ -86,7 +98,10 @@ export async function loadTimeline(
       };
     }
   } catch {
-    if (state.timeline?.session_id === sessionId) {
+    if (
+      requestGeneration === timelineRequestGeneration &&
+      state.timeline?.session_id === sessionId
+    ) {
       state.timeline.loading_older = false;
     }
   }

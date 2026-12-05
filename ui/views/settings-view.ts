@@ -1,8 +1,10 @@
 import { saveBridgeDefaults } from "../api";
 import { buildAgentChip, buildModelChip } from "../components/model-picker";
 import { BUILTIN_PROMPT_PRESETS } from "../components/prompt-presets";
+import { buildViewHeader } from "../components/view-header";
 import { el, formatCompactTokens, formatCostUsd } from "../dom";
-import { composeModelString, parseModelString, requestRender, state } from "../state";
+import { getBackTargetLabel, navigateBack, navigateTo } from "../router";
+import { composeModelString, parseModelString, state } from "../state";
 import type { ModelsData } from "../types";
 
 function renderDefaultsCard(data: ModelsData): HTMLElement {
@@ -238,8 +240,7 @@ function renderCompactModelsList(listEl: HTMLElement, data: ModelsData): void {
         agent: state.bridgeDefaults.default_agent ?? "",
       };
       state.newSelFromCard = true;
-      state.route = "new";
-      requestRender();
+      navigateTo("new");
     });
 
     actions.append(pinBtn, startBtn);
@@ -293,9 +294,24 @@ function renderModelsCatalogDetails(data: ModelsData): HTMLElement {
 }
 
 export function renderSettingsView(container: HTMLElement): void {
+  container.append(
+    buildViewHeader({
+      title: "Settings & Defaults",
+      subtitle: "Models, defaults, prompt presets and workspace usage.",
+      backLabel: getBackTargetLabel(),
+      onBack: navigateBack,
+    }),
+  );
+
   const data = state.modelsData;
   if (!data) {
-    container.append(el("div", "empty-state", "Loading settings…"));
+    container.append(
+      el(
+        "div",
+        "empty-state",
+        state.error ? `Could not load settings: ${state.error}` : "Loading settings…",
+      ),
+    );
     return;
   }
 

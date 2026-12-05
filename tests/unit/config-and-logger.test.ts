@@ -52,6 +52,34 @@ describe("loadConfig", () => {
       /OPENCODE_PROMPT_TIMEOUT_MS/,
     );
   });
+
+  it("accepts the 540000 ms prompt timeout ceiling and rejects overflow", () => {
+    expect(loadConfig({ OPENCODE_PROMPT_TIMEOUT_MS: "540000" }).promptTimeoutMs).toBe(540_000);
+    expect(() => loadConfig({ OPENCODE_PROMPT_TIMEOUT_MS: "540001" })).toThrow(
+      /OPENCODE_PROMPT_TIMEOUT_MS/,
+    );
+  });
+
+  it("rejects partial numbers instead of truncating or ignoring trailing junk", () => {
+    expect(() => loadConfig({ OPENCODE_MAX_DIFF_CHARS: "5000junk" })).toThrow(
+      /OPENCODE_MAX_DIFF_CHARS/,
+    );
+    expect(() => loadConfig({ OPENCODE_PROMPT_TIMEOUT_MS: "5.9" })).toThrow(
+      /OPENCODE_PROMPT_TIMEOUT_MS/,
+    );
+    expect(() => loadConfig({ OPENCODE_MAX_MESSAGE_CHARS: "1e4" })).toThrow(
+      /OPENCODE_MAX_MESSAGE_CHARS/,
+    );
+  });
+
+  it("normalizes permission mode and log level case-insensitively", () => {
+    const cfg = loadConfig({
+      OPENCODE_PERMISSION_MODE: " SAFE ",
+      OPENCODE_LOG_LEVEL: "DEBUG",
+    });
+    expect(cfg.permissionMode).toBe("safe");
+    expect(cfg.logLevel).toBe("debug");
+  });
 });
 
 describe("redactSecrets and createLogger", () => {

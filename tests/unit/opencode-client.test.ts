@@ -271,6 +271,127 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     expect(elapsed).toBeLessThan(1_000);
   });
 
+  it("keeps pending permissions read-only on instant getSessionStatus snapshots (wait_ms: 0)", async () => {
+    const replySpy = vi.fn();
+    const getSpy = vi.fn().mockResolvedValue(baseSession({ permissions: [] }));
+    const fakeClient = {
+      session: {
+        get: getSpy,
+        active: vi.fn().mockResolvedValue({}),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+      },
+      message: {
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+      },
+      permission: {
+        list: vi
+          .fn()
+          .mockResolvedValue([
+            { id: "perm_ui1", action: "edit", resources: ["src/interactive.ts"] },
+          ]),
+        reply: replySpy,
+      },
+      experimental: {
+        job: {
+          list: vi.fn().mockResolvedValue([]),
+        },
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+    });
+
+    const status = await service.getSessionStatus({ session_id: "ses_parent1234", wait_ms: 0 });
+
+    expect(replySpy).not.toHaveBeenCalled();
+    expect(status.pending_permissions).toEqual([
+      { id: "perm_ui1", action: "edit", resources: ["src/interactive.ts"] },
+    ]);
+    // Instant snapshots must not spend an extra session.get on mode recovery.
+    expect(getSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers readonly and resolves permissions headlessly when getSessionStatus waits (wait_ms > 0)", async () => {
+    let running = true;
+    const runningTime = { created: 1_000, updated: 2_000, busy: 2_000 };
+    const idleTime = { created: 1_000, updated: 3_000, busy: 2_000, idle: 3_000 };
+    const replySpy = vi.fn().mockImplementation(() => {
+      running = false;
+      return Promise.resolve({});
+    });
+    function* connectedOnly() {
+      yield { type: "server.connected" as const, data: {} };
+    }
+
+    const fakeClient = {
+      session: {
+        get: vi.fn().mockImplementation(() =>
+          Promise.resolve(
+            baseSession({
+              permissions: [
+                { action: "edit", resource: "*", effect: "deny" },
+                { action: "shell", resource: "*", effect: "deny" },
+                { action: "execute", resource: "*", effect: "deny" },
+              ],
+              time: running ? runningTime : idleTime,
+            }),
+          ),
+        ),
+        active: vi
+          .fn()
+          .mockImplementation(() => Promise.resolve(running ? { ses_parent1234: "running" } : {})),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+      },
+      event: {
+        subscribe: vi.fn().mockImplementation(() => connectedOnly()),
+      },
+      message: {
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+      },
+      permission: {
+        list: vi
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve(
+              running ? [{ id: "perm_wait1", action: "edit", resources: ["src/wait.ts"] }] : [],
+            ),
+          ),
+        reply: replySpy,
+      },
+      experimental: {
+        job: {
+          list: vi.fn().mockResolvedValue([]),
+        },
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+      pollIntervalMs: 10,
+    });
+
+    const status = await service.getSessionStatus({
+      session_id: "ses_parent1234",
+      wait_ms: 500,
+    });
+
+    expect(replySpy).toHaveBeenCalledTimes(1);
+    expect(replySpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionID: "ses_parent1234",
+        requestID: "perm_wait1",
+        decision: "reject",
+      }),
+    );
+    const replyCalls = replySpy.mock.calls as unknown as Array<[{ readonly message?: string }]>;
+    expect(replyCalls[0]?.[0]?.message).toContain("readonly");
+    expect(status.status).toBe("idle");
+    expect(status.pending_permissions).toEqual([]);
+  });
+
   it("cascades abortSession to background jobs and child sessions, and suppresses parent wakeup", async () => {
     let parentInterruptCalls = 0;
     let parentWokeUp = false;
@@ -1004,5 +1125,357 @@ describe("OpenCodeBridgeService background jobs & session filtering", () => {
     } finally {
       await rm(tempWorkspace, { recursive: true, force: true });
     }
+  });
+});
+
+describe("OpenCodeBridgeService hardening (Track 7B)", () => {
+  it("retries a failed permission.reply after clearing handledIds without duplicating denials", async () => {
+    const enqueuedAt = 4_000;
+    let replyAttempts = 0;
+    let permissionResolved = false;
+
+    function* connectedThenSilent() {
+      yield { type: "server.connected" as const, data: {} };
+    }
+
+    const replySpy = vi.fn().mockImplementation(() => {
+      replyAttempts++;
+      if (replyAttempts === 1) {
+        return Promise.reject(new Error("ECONNRESET while replying"));
+      }
+      permissionResolved = true;
+      return Promise.resolve(undefined);
+    });
+
+    const fakeClient = {
+      session: {
+        get: vi.fn().mockImplementation(() =>
+          Promise.resolve(
+            baseSession({
+              time: permissionResolved
+                ? { created: 1_000, updated: 5_000, busy: 3_000, idle: 5_000 }
+                : { created: 1_000, updated: 3_000, busy: 3_000 },
+            }),
+          ),
+        ),
+        prompt: vi.fn().mockResolvedValue({ time: { created: enqueuedAt } }),
+        active: vi
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve(permissionResolved ? {} : { ses_parent1234: "running" }),
+          ),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+      },
+      event: { subscribe: vi.fn().mockImplementation(() => connectedThenSilent()) },
+      permission: {
+        list: vi
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve(
+              permissionResolved
+                ? []
+                : [{ id: "perm_retry_1", action: "edit", resources: ["src/app.ts"] }],
+            ),
+          ),
+        reply: replySpy,
+      },
+      experimental: { job: { list: vi.fn().mockResolvedValue([]) } },
+      message: {
+        list: vi.fn().mockResolvedValue({
+          data: [
+            {
+              id: "msg_done",
+              type: "assistant",
+              agent: "build",
+              model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+              time: { created: enqueuedAt + 5, completed: enqueuedAt + 10 },
+              finish: "stop",
+              content: [{ type: "text", text: "Fixed." }],
+            },
+          ],
+          cursor: {},
+        }),
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(
+      loadConfig({ OPENCODE_PERMISSION_MODE: "readonly" }),
+      silentLogger,
+      undefined,
+      { client: fakeClient, pollIntervalMs: 10, bgHandoffGraceMs: 10 },
+    );
+
+    const result = await service.promptSession({
+      session_id: "ses_parent1234",
+      prompt: "Fix it",
+      timeout_ms: 5_000,
+    });
+
+    expect(replySpy).toHaveBeenCalledTimes(2);
+    expect(result.status).toBe("completed");
+    expect(result.denied_permissions).toHaveLength(1);
+  });
+
+  it("redacts secrets from session.execution.failed errors before returning", async () => {
+    const secret = "super-secret-api-key";
+    const enqueuedAt = Date.now();
+
+    async function* failingEvents() {
+      yield { type: "server.connected" as const, data: {} };
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      yield {
+        type: "session.execution.failed" as const,
+        data: {
+          sessionID: "ses_parent1234",
+          error: { message: `Provider rejected request: Authorization: Bearer ${secret}` },
+        },
+      };
+    }
+
+    const fakeClient = {
+      session: {
+        get: vi.fn().mockResolvedValue(baseSession()),
+        prompt: vi.fn().mockResolvedValue({ time: { created: enqueuedAt } }),
+        active: vi.fn().mockResolvedValue({}),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+      },
+      event: { subscribe: vi.fn().mockImplementation(() => failingEvents()) },
+      permission: { list: vi.fn().mockResolvedValue([]) },
+      experimental: { job: { list: vi.fn().mockResolvedValue([]) } },
+      message: { list: vi.fn().mockResolvedValue({ data: [], cursor: {} }) },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(
+      loadConfig({ OPENCODE_PASSWORD: secret }),
+      silentLogger,
+      undefined,
+      { client: fakeClient, pollIntervalMs: 10 },
+    );
+
+    const result = await service.promptSession({
+      session_id: "ses_parent1234",
+      prompt: "Do work",
+      timeout_ms: 5_000,
+    });
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain("[REDACTED]");
+    expect(result.error).not.toContain(secret);
+  });
+
+  it("cleans up timers/SSE and rejects promptly when session.prompt throws", async () => {
+    let subscribedSignal: AbortSignal | undefined;
+
+    function abortableEvents(signal: AbortSignal): AsyncGenerator<{ type: string; data: unknown }> {
+      return (async function* () {
+        yield { type: "server.connected", data: {} };
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) {
+            resolve();
+            return;
+          }
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      })();
+    }
+
+    const fakeClient = {
+      session: {
+        get: vi.fn().mockResolvedValue(baseSession()),
+        prompt: vi.fn().mockRejectedValue(new Error("inbox write failed")),
+        active: vi.fn().mockResolvedValue({}),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+      },
+      event: {
+        subscribe: vi.fn().mockImplementation((options: { signal: AbortSignal }) => {
+          subscribedSignal = options.signal;
+          return abortableEvents(options.signal);
+        }),
+      },
+      permission: { list: vi.fn().mockResolvedValue([]) },
+      experimental: { job: { list: vi.fn().mockResolvedValue([]) } },
+      message: { list: vi.fn().mockResolvedValue({ data: [], cursor: {} }) },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+      pollIntervalMs: 10,
+    });
+
+    const startedAt = Date.now();
+    await expect(
+      service.promptSession({
+        session_id: "ses_parent1234",
+        prompt: "Never enqueued",
+        timeout_ms: 300_000,
+      }),
+    ).rejects.toThrow("inbox write failed");
+
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(subscribedSignal?.aborted).toBe(true);
+  });
+
+  it("synthesizes providers from enabled models when provider.list stays empty", async () => {
+    const providerListSpy = vi.fn().mockResolvedValue({ data: [] });
+    const fakeClient = {
+      model: {
+        list: vi.fn().mockResolvedValue({
+          data: [
+            {
+              providerID: "opencode-go",
+              modelID: "deepseek-v4.1-flash",
+              name: "DeepSeek Flash",
+              status: "active",
+              enabled: true,
+              variants: [{ id: "high" }],
+              limit: { context: 128_000, output: 16_384 },
+            },
+          ],
+          location: { directory: process.cwd() },
+        }),
+        default: vi.fn().mockResolvedValue({ data: undefined }),
+      },
+      provider: { list: providerListSpy },
+      agent: { list: vi.fn().mockResolvedValue({ data: [] }) },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+      modelListRetryDelayMs: 0,
+    });
+
+    const result = await service.listModels({ cwd: process.cwd() });
+
+    expect(result.models).toHaveLength(1);
+    expect(result.providers).toEqual([
+      { id: "opencode-go", name: "opencode-go", activation: "active" },
+    ]);
+    expect(providerListSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not retry non-idempotent creates but still retries idempotent reads", async () => {
+    const connectionError = new Error("socket hang up");
+    const createSpy = vi.fn().mockRejectedValue(connectionError);
+    const forkSpy = vi.fn().mockRejectedValue(connectionError);
+    const listSpy = vi
+      .fn()
+      .mockRejectedValueOnce(connectionError)
+      .mockResolvedValue({ data: [], cursor: {} });
+
+    const fakeClient = {
+      session: {
+        create: createSpy,
+        fork: forkSpy,
+        list: listSpy,
+        active: vi.fn().mockResolvedValue({}),
+      },
+      project: { list: vi.fn().mockResolvedValue([]) },
+      experimental: { job: { list: vi.fn().mockResolvedValue([]) } },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+    });
+    const target = service as unknown as {
+      ensureClient: (forceRediscover?: boolean) => Promise<OpenCodeClient>;
+    };
+    const ensureSpy = vi.spyOn(target, "ensureClient").mockResolvedValue(fakeClient);
+
+    await expect(service.createSession({ cwd: process.cwd() })).rejects.toThrow("socket hang up");
+    expect(createSpy).toHaveBeenCalledTimes(1);
+
+    await expect(service.forkSession({ session_id: "ses_parent1234" })).rejects.toThrow(
+      "socket hang up",
+    );
+    expect(forkSpy).toHaveBeenCalledTimes(1);
+
+    const listed = await service.listSessions({ limit: 5 });
+    expect(listed.sessions).toEqual([]);
+    expect(listSpy).toHaveBeenCalledTimes(2);
+    expect(ensureSpy).toHaveBeenCalledWith(true);
+  });
+
+  it("cancels pending forms in the polling fallback after SSE drops", async () => {
+    const enqueuedAt = 7_000;
+    let formPending = true;
+
+    function* connectedThenSilent() {
+      yield { type: "server.connected" as const, data: {} };
+    }
+
+    const cancelSpy = vi.fn().mockImplementation(() => {
+      formPending = false;
+      return Promise.resolve(undefined);
+    });
+
+    const fakeClient = {
+      session: {
+        get: vi.fn().mockImplementation(() =>
+          Promise.resolve(
+            baseSession({
+              time: formPending
+                ? { created: 1_000, updated: 3_000, busy: 3_000 }
+                : { created: 1_000, updated: 5_000, busy: 3_000, idle: 5_000 },
+            }),
+          ),
+        ),
+        prompt: vi.fn().mockResolvedValue({ time: { created: enqueuedAt } }),
+        active: vi
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve(formPending ? { ses_parent1234: "running" } : {}),
+          ),
+        list: vi.fn().mockResolvedValue({ data: [], cursor: {} }),
+        diff: vi.fn().mockResolvedValue([]),
+        form: {
+          list: vi
+            .fn()
+            .mockImplementation(() =>
+              Promise.resolve(
+                formPending
+                  ? [{ id: "form_1", sessionID: "ses_parent1234", title: "Input", fields: [] }]
+                  : [],
+              ),
+            ),
+          cancel: cancelSpy,
+        },
+      },
+      event: { subscribe: vi.fn().mockImplementation(() => connectedThenSilent()) },
+      permission: { list: vi.fn().mockResolvedValue([]) },
+      experimental: { job: { list: vi.fn().mockResolvedValue([]) } },
+      message: {
+        list: vi.fn().mockResolvedValue({
+          data: [
+            {
+              id: "msg_form_done",
+              type: "assistant",
+              agent: "build",
+              model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+              time: { created: enqueuedAt + 5, completed: enqueuedAt + 10 },
+              finish: "stop",
+              content: [{ type: "text", text: "Form handled." }],
+            },
+          ],
+          cursor: {},
+        }),
+      },
+    } as unknown as OpenCodeClient;
+
+    const service = new OpenCodeBridgeService(loadConfig({}), silentLogger, undefined, {
+      client: fakeClient,
+      pollIntervalMs: 10,
+    });
+
+    const result = await service.promptSession({
+      session_id: "ses_parent1234",
+      prompt: "Ask me",
+      timeout_ms: 5_000,
+    });
+
+    expect(cancelSpy).toHaveBeenCalledWith({ sessionID: "ses_parent1234", formID: "form_1" });
+    expect(result.status).toBe("completed");
   });
 });

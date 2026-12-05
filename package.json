@@ -1,6 +1,6 @@
 {
   "name": "opencode-bridge",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Official Google Antigravity plugin bridging Antigravity to local OpenCode 2.x via MCP v2",
   "type": "module",
   "private": true,
@@ -24,7 +24,7 @@
     "test:e2e": "vitest run tests/e2e",
     "validate:plugin": "agy plugin validate ./dist/plugin --strict",
     "inspect": "npm run build && npx @modelcontextprotocol/inspector node dist/plugin/dist/server.mjs",
-    "check": "npm run typecheck && npm run lint && npm run format:check && npm test && npm run build && npm run validate:plugin"
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm run build && npm test && npm run validate:plugin"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",

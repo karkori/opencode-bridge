@@ -16,7 +16,14 @@ import {
   formatCostUsd,
   formatRelativeTime,
 } from "../../dom";
-import { requestRender, state } from "../../state";
+import {
+  getConfirmRevertMessageId,
+  getOptimisticPrompts,
+  isAbortInFlight,
+  requestRender,
+  setConfirmRevertMessageId,
+  state,
+} from "../../state";
 import type { SessionStatusData, TimelineItem, TimelineTool } from "../../types";
 
 const openSteps = new Set<string>();
@@ -304,7 +311,7 @@ function buildTurnBlock(
   }
 
   const canRevert = Boolean(detail.diff && detail.diff.files_changed > 0);
-  if (canRevert && state.confirmRevertMessageId === first.id) {
+  if (canRevert && getConfirmRevertMessageId(detail.session_id) === first.id) {
     const confirmRev = el("button", "btn btn-sm btn-danger", "Confirm revert");
     confirmRev.type = "button";
     confirmRev.addEventListener(
@@ -314,7 +321,7 @@ function buildTurnBlock(
     const cancelRev = el("button", "btn btn-sm btn-ghost", "Cancel");
     cancelRev.type = "button";
     cancelRev.addEventListener("click", () => {
-      state.confirmRevertMessageId = null;
+      setConfirmRevertMessageId(detail.session_id, null);
       requestRender();
     });
     metaRight.append(confirmRev, cancelRev);
@@ -329,7 +336,7 @@ function buildTurnBlock(
         danger: true,
         hidden: !canRevert,
         onSelect: () => {
-          state.confirmRevertMessageId = first.id;
+          setConfirmRevertMessageId(detail.session_id, first.id);
           requestRender();
         },
       },
@@ -412,12 +419,27 @@ export function buildTimelineContainer(detail: SessionStatusData, container: HTM
   }
 
   const blocks = groupTimelineBlocks(items);
-  if (blocks.length === 0 && !state.optimisticPrompt) {
+  const pendingPrompts = getOptimisticPrompts(detail.session_id).filter(
+    (opt) =>
+      !items.some(
+        (it) =>
+          it.kind === "user" &&
+          it.text.trim() === opt.text.trim() &&
+          Date.parse(it.created_at) >= opt.created_at_ms - 5_000,
+      ),
+  );
+
+  for (const stale of container.querySelectorAll(".msg-user-optimistic")) {
+    stale.remove();
+  }
+
+  if (blocks.length === 0 && pendingPrompts.length === 0) {
     listEl.replaceChildren(
       el("div", "empty-state", "No messages yet — send the first prompt below."),
     );
   } else {
     const canRevert = Boolean(detail.diff && detail.diff.files_changed > 0);
+    const confirmMessageId = getConfirmRevertMessageId(detail.session_id);
     reconcileKeyed(
       listEl,
       blocks,
@@ -425,9 +447,7 @@ export function buildTimelineContainer(detail: SessionStatusData, container: HTM
       (b) => {
         const isLast = b === blocks[blocks.length - 1];
         const confirmId =
-          b.kind === "turn" && state.confirmRevertMessageId === b.items[0]?.id
-            ? state.confirmRevertMessageId
-            : "";
+          b.kind === "turn" && confirmMessageId === b.items[0]?.id ? confirmMessageId : "";
         return `${JSON.stringify(b)}|${isLast ? "1" : "0"}|${canRevert ? "1" : "0"}|${confirmId}`;
       },
       (b) => {
@@ -438,33 +458,15 @@ export function buildTimelineContainer(detail: SessionStatusData, container: HTM
         return buildCompactionRow(b.item);
       },
     );
-  }
 
-  // Optimistic user bubble
-  let optEl = container.querySelector<HTMLElement>(".msg-user-optimistic");
-  const opt = state.optimisticPrompt;
-  const showOptimistic =
-    opt &&
-    opt.session_id === detail.session_id &&
-    !items.some(
-      (it) =>
-        it.kind === "user" &&
-        it.text.trim() === opt.text.trim() &&
-        Date.parse(it.created_at) >= opt.created_at_ms - 5_000,
-    );
-
-  if (showOptimistic && opt) {
-    if (!optEl || optEl.dataset["text"] !== opt.text) {
-      optEl?.remove();
-      optEl = el("div", "msg-user-wrap msg-user-optimistic");
+    for (const opt of pendingPrompts) {
+      const optEl = el("div", "msg-user-wrap msg-user-optimistic");
       optEl.dataset["text"] = opt.text;
       const bubble = el("div", "msg-user is-pending");
       bubble.append(el("div", "msg-body", opt.text));
       optEl.append(bubble);
-      container.append(optEl);
+      listEl.append(optEl);
     }
-  } else {
-    optEl?.remove();
   }
 }
 
@@ -502,8 +504,10 @@ export function buildLiveRow(detail: SessionStatusData): HTMLElement | null {
   left.append(el("span", "status-dot"), el("span", undefined, activity));
   if (elapsedStr) left.append(el("span", "muted", elapsedStr));
 
-  const stopBtn = el("button", "btn btn-sm btn-danger", "Stop");
+  const aborting = isAbortInFlight(detail.session_id);
+  const stopBtn = el("button", "btn btn-sm btn-danger", aborting ? "Stopping…" : "Stop");
   stopBtn.type = "button";
+  stopBtn.disabled = aborting;
   stopBtn.addEventListener("click", () => void handleAbortSession(detail.session_id));
 
   row.append(left, stopBtn);

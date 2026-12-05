@@ -147,20 +147,24 @@ export class OpenCodeBridgeService implements BridgeBackend {
     return this.client;
   }
 
-  private async withClient<T>(fn: (client: OpenCodeClient) => Promise<T>): Promise<T> {
+  private async withClient<T>(
+    fn: (client: OpenCodeClient) => Promise<T>,
+    options: { readonly retryOnConnectionError?: boolean } = {},
+  ): Promise<T> {
+    const retryOnConnectionError = options.retryOnConnectionError ?? true;
     const client = await this.ensureClient(false);
     try {
       return await fn(client);
     } catch (error) {
-      if (isConnectionError(error)) {
-        this.logger.warn("OpenCode connection error detected; attempting rediscovery", {
-          error: formatSafeError(error, this.getActiveSecrets()),
-        });
-        this.close();
-        const refreshedClient = await this.ensureClient(true);
-        return await fn(refreshedClient);
+      if (!retryOnConnectionError || !isConnectionError(error)) {
+        throw error;
       }
-      throw error;
+      this.logger.warn("OpenCode connection error detected; attempting rediscovery", {
+        error: formatSafeError(error, this.getActiveSecrets()),
+      });
+      this.close();
+      const refreshedClient = await this.ensureClient(true);
+      return await fn(refreshedClient);
     }
   }
 
@@ -260,7 +264,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
         if (explicitModel === undefined && defaults.default_model !== undefined) {
           const msg = err instanceof Error ? err.message : String(err);
           throw new Error(
-            `${msg} This model comes from your saved Bridge Defaults (preferences.json); update or reset it in Models & Defaults.`,
+            `${msg} This model comes from your saved Bridge Defaults (preferences.json); update or reset it in Settings.`,
           );
         }
         throw err;
@@ -274,32 +278,35 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
     const permissions = buildSessionPermissions(effectiveMode);
 
-    return this.withClient(async (client) => {
-      const created = await client.session.create({
-        ...(explicitTitle !== undefined ? { title: explicitTitle } : {}),
-        location: { directory: cwd },
-        permissions,
-        ...(parsedModel !== undefined ? { model: parsedModel } : {}),
-        ...(effectiveAgent !== undefined ? { agent: effectiveAgent } : {}),
-      });
+    return this.withClient(
+      async (client) => {
+        const created = await client.session.create({
+          ...(explicitTitle !== undefined ? { title: explicitTitle } : {}),
+          location: { directory: cwd },
+          permissions,
+          ...(parsedModel !== undefined ? { model: parsedModel } : {}),
+          ...(effectiveAgent !== undefined ? { agent: effectiveAgent } : {}),
+        });
 
-      this.sessionModes.set(created.id, effectiveMode);
-      this.logger.info("Created persistent OpenCode session", {
-        session_id: created.id,
-        cwd: created.location.directory,
-        permission_mode: effectiveMode,
-      });
+        this.sessionModes.set(created.id, effectiveMode);
+        this.logger.info("Created persistent OpenCode session", {
+          session_id: created.id,
+          cwd: created.location.directory,
+          permission_mode: effectiveMode,
+        });
 
-      const modelStr = formatModelRef(created.model);
-      return {
-        session_id: created.id,
-        title: created.title ?? explicitTitle ?? "(auto-titled)",
-        cwd: created.location.directory,
-        ...(modelStr !== undefined ? { model: modelStr } : {}),
-        ...(created.agent !== undefined ? { agent: created.agent } : {}),
-        permission_mode: effectiveMode,
-      };
-    });
+        const modelStr = formatModelRef(created.model);
+        return {
+          session_id: created.id,
+          title: created.title ?? explicitTitle ?? "(auto-titled)",
+          cwd: created.location.directory,
+          ...(modelStr !== undefined ? { model: modelStr } : {}),
+          ...(created.agent !== undefined ? { agent: created.agent } : {}),
+          permission_mode: effectiveMode,
+        };
+      },
+      { retryOnConnectionError: false },
+    );
   }
 
   async promptSession(
@@ -370,7 +377,18 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
     return this.withClient(async (client) => {
       if (waitMs > 0) {
-        const effectiveMode = this.sessionModes.get(sessionID) ?? this.config.permissionMode;
+        let effectiveMode = this.sessionModes.get(sessionID);
+        if (effectiveMode === undefined) {
+          // After a server restart the in-memory mode map is empty; recover the
+          // persisted readonly ruleset instead of falling back to the server mode.
+          const snapshot = await client.session.get({ sessionID }).catch(() => undefined);
+          effectiveMode = inferSessionPermissionMode(
+            snapshot?.permissions,
+            this.config.permissionMode,
+          );
+          this.sessionModes.set(sessionID, effectiveMode);
+        }
+
         await waitUntilSessionSettles(
           client,
           sessionID,
@@ -394,6 +412,11 @@ export class OpenCodeBridgeService implements BridgeBackend {
           ? client.session.diff({ sessionID }).catch(() => [])
           : Promise.resolve(undefined),
       ]);
+
+      // `wait_ms: 0` is intentionally non-mutating: the interactive UI polls
+      // this snapshot every 2.5s and needs to see `pending_permissions` so a
+      // human can Approve once / Reject. Only the headless wait path above
+      // resolves permissions automatically.
 
       const activeBackgroundJobs = await listActiveBackgroundJobs(
         client,
@@ -456,29 +479,32 @@ export class OpenCodeBridgeService implements BridgeBackend {
   async forkSession(params: ForkSessionParams): Promise<ForkSessionResult> {
     const sessionID = assertValidSessionId(params.session_id);
 
-    return this.withClient(async (client) => {
-      const forked = await client.session.fork({
-        sessionID,
-        ...(params.before_message_id !== undefined && params.before_message_id.trim().length > 0
-          ? { before: params.before_message_id.trim() }
-          : {}),
-      });
+    return this.withClient(
+      async (client) => {
+        const forked = await client.session.fork({
+          sessionID,
+          ...(params.before_message_id !== undefined && params.before_message_id.trim().length > 0
+            ? { before: params.before_message_id.trim() }
+            : {}),
+        });
 
-      const inheritedMode = this.sessionModes.get(sessionID);
-      if (inheritedMode !== undefined) {
-        this.sessionModes.set(forked.id, inheritedMode);
-      }
+        const inheritedMode = this.sessionModes.get(sessionID);
+        if (inheritedMode !== undefined) {
+          this.sessionModes.set(forked.id, inheritedMode);
+        }
 
-      const modelStr = formatModelRef(forked.model);
-      return {
-        session_id: forked.id,
-        parent_session_id: sessionID,
-        title: forked.title?.trim() || "(forked session)",
-        cwd: forked.location.directory,
-        ...(modelStr !== undefined ? { model: modelStr } : {}),
-        ...(forked.agent !== undefined ? { agent: forked.agent } : {}),
-      };
-    });
+        const modelStr = formatModelRef(forked.model);
+        return {
+          session_id: forked.id,
+          parent_session_id: sessionID,
+          title: forked.title?.trim() || "(forked session)",
+          cwd: forked.location.directory,
+          ...(modelStr !== undefined ? { model: modelStr } : {}),
+          ...(forked.agent !== undefined ? { agent: forked.agent } : {}),
+        };
+      },
+      { retryOnConnectionError: false },
+    );
   }
 
   async abortSession(params: AbortSessionParams): Promise<AbortSessionResult> {
@@ -488,12 +514,14 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
   async summarizeSession(params: SummarizeSessionParams): Promise<SummarizeSessionResult> {
     assertValidSessionId(params.session_id);
-    return this.withClient((client) =>
-      generateSessionSummary(client, params, {
-        config: this.config,
-        logger: this.logger,
-        getSecrets: () => this.getActiveSecrets(),
-      }),
+    return this.withClient(
+      (client) =>
+        generateSessionSummary(client, params, {
+          config: this.config,
+          logger: this.logger,
+          getSecrets: () => this.getActiveSecrets(),
+        }),
+      { retryOnConnectionError: false },
     );
   }
 
@@ -529,7 +557,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
     if (title.length === 0) {
       throw new Error("title must be non-empty.");
     }
-    await this.withClient((client) => client.session.update({ sessionID, title }));
+    await this.withClient((client) => client.session.update({ sessionID, title }), {
+      retryOnConnectionError: false,
+    });
     return { session_id: sessionID, title };
   }
 
@@ -538,8 +568,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
     readonly archived: boolean;
   }): Promise<{ readonly session_id: string; readonly archived: boolean }> {
     const sessionID = assertValidSessionId(params.session_id);
-    await this.withClient((client) =>
-      client.session.update({ sessionID, archived: params.archived }),
+    await this.withClient(
+      (client) => client.session.update({ sessionID, archived: params.archived }),
+      { retryOnConnectionError: false },
     );
     return { session_id: sessionID, archived: params.archived };
   }
@@ -548,7 +579,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
     readonly session_id: string;
   }): Promise<{ readonly session_id: string; readonly deleted: boolean }> {
     const sessionID = assertValidSessionId(params.session_id);
-    await this.withClient((client) => client.session.remove({ sessionID }));
+    await this.withClient((client) => client.session.remove({ sessionID }), {
+      retryOnConnectionError: false,
+    });
     this.sessionModes.delete(sessionID);
     return { session_id: sessionID, deleted: true };
   }
@@ -581,19 +614,22 @@ export class OpenCodeBridgeService implements BridgeBackend {
     if (messageID.length === 0) {
       throw new Error("message_id must be non-empty.");
     }
-    return this.withClient(async (client) => {
-      const staged = await client.session.revert.stage({
-        sessionID,
-        messageID,
-        files: params.files ?? true,
-      });
-      await client.session.revert.commit({ sessionID });
-      return {
-        session_id: sessionID,
-        message_id: messageID,
-        reverted_files: staged.files?.length ?? 0,
-      };
-    });
+    return this.withClient(
+      async (client) => {
+        const staged = await client.session.revert.stage({
+          sessionID,
+          messageID,
+          files: params.files ?? true,
+        });
+        await client.session.revert.commit({ sessionID });
+        return {
+          session_id: sessionID,
+          message_id: messageID,
+          reverted_files: staged.files?.length ?? 0,
+        };
+      },
+      { retryOnConnectionError: false },
+    );
   }
 
   async cancelJob(params: {

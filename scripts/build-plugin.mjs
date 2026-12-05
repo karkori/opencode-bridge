@@ -10,7 +10,54 @@ const pluginOutDir = resolve(rootDir, "dist", "plugin");
 const serverOutFile = resolve(pluginOutDir, "dist", "server.mjs");
 const panelOutFile = resolve(pluginOutDir, "dist", "panel.html");
 
-async function buildPanelHtml() {
+const MIN_PANEL_JS_CHARS = 100;
+const MAX_SERVER_BUNDLE_BYTES = 8 * 1024 * 1024;
+
+function errorMessage(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function readManifestVersion(filePath, label) {
+  let raw;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (error) {
+    throw new Error(`Could not read ${label} at ${filePath}: ${errorMessage(error)}`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error(`Invalid JSON in ${label} at ${filePath}: ${errorMessage(error)}`);
+  }
+
+  if (parsed === null || typeof parsed !== "object") {
+    throw new Error(`${label} at ${filePath} must contain a JSON object`);
+  }
+  const version = parsed.version;
+  if (typeof version !== "string" || version.trim().length === 0) {
+    throw new Error(`${label} at ${filePath} is missing a non-empty "version" field`);
+  }
+  return version.trim();
+}
+
+async function resolveVersion() {
+  const [packageVersion, pluginVersion] = await Promise.all([
+    readManifestVersion(resolve(rootDir, "package.json"), "package.json"),
+    readManifestVersion(resolve(pluginSrcDir, "plugin.json"), "plugin/plugin.json"),
+  ]);
+
+  if (packageVersion !== pluginVersion) {
+    throw new Error(
+      `Version mismatch: package.json is ${packageVersion} but plugin/plugin.json is ${pluginVersion}. ` +
+        "Keep both manifests in sync before building.",
+    );
+  }
+  return packageVersion;
+}
+
+async function buildPanelHtml(version) {
   const [css, uiBundle] = await Promise.all([
     readFile(resolve(rootDir, "ui", "panel.css"), "utf8"),
     build({
@@ -22,10 +69,18 @@ async function buildPanelHtml() {
       target: "es2022",
       minify: true,
       legalComments: "none",
+      define: { __BRIDGE_VERSION__: JSON.stringify(version) },
     }),
   ]);
 
   const jsCode = uiBundle.outputFiles[0]?.text ?? "";
+  if (!jsCode || jsCode.trim().length < MIN_PANEL_JS_CHARS) {
+    throw new Error(
+      `UI bundle is empty or too small (${jsCode.trim().length} chars; expected at least ${MIN_PANEL_JS_CHARS}). ` +
+        "Refusing to package a broken panel.html.",
+    );
+  }
+
   // Prevent accidental closing tags inside inline script/style blocks
   const safeCss = css.replace(/<\/style/gi, "<\\/style");
   const safeJs = jsCode.replace(/<\/script/gi, "<\\/script");
@@ -46,9 +101,12 @@ async function buildPanelHtml() {
 `;
 
   await writeFile(panelOutFile, html, "utf8");
+  return html.length;
 }
 
 async function main() {
+  const version = await resolveVersion();
+
   await rm(pluginOutDir, { recursive: true, force: true });
   await mkdir(dirname(serverOutFile), { recursive: true });
 
@@ -63,23 +121,32 @@ async function main() {
       sourcemap: false,
       minify: false,
       legalComments: "none",
+      define: { __BRIDGE_VERSION__: JSON.stringify(version) },
       banner: {
         // Allow bundled CJS dependencies (if any) to resolve Node built-ins cleanly under ESM
         js: 'import { createRequire as __createRequire } from "node:module"; const require = __createRequire(import.meta.url);',
       },
     }),
-    buildPanelHtml(),
+    buildPanelHtml(version),
   ]);
 
   await cp(pluginSrcDir, pluginOutDir, { recursive: true });
 
   const [serverInfo, panelInfo] = await Promise.all([stat(serverOutFile), stat(panelOutFile)]);
+  if (serverInfo.size > MAX_SERVER_BUNDLE_BYTES) {
+    console.warn(
+      `[build-plugin] warning: server.mjs is ${(serverInfo.size / 1024 / 1024).toFixed(2)} MB, ` +
+        `above the ${(MAX_SERVER_BUNDLE_BYTES / 1024 / 1024).toFixed(0)} MB sanity cap.`,
+    );
+  }
   console.error(
-    `Built opencode-bridge plugin bundle at ${pluginOutDir} (server.mjs: ${(serverInfo.size / 1024).toFixed(1)} KB, panel.html: ${(panelInfo.size / 1024).toFixed(1)} KB)`,
+    `Built opencode-bridge v${version} plugin bundle at ${pluginOutDir} (server.mjs: ${(serverInfo.size / 1024).toFixed(1)} KB, panel.html: ${(panelInfo.size / 1024).toFixed(1)} KB)`,
   );
 }
 
-main().catch((error) => {
-  console.error("Failed to build opencode-bridge plugin:", error);
+main().catch(async (error) => {
+  console.error("Failed to build opencode-bridge plugin:", errorMessage(error));
+  // Do not leave a partially built plugin that could be validated or installed by mistake.
+  await rm(pluginOutDir, { recursive: true, force: true }).catch(() => undefined);
   process.exit(1);
 });

@@ -67,6 +67,7 @@ function createPermissionHandler(
   deniedPermissions: DeniedPermissionRecord[],
 ) {
   const handledIds = new Set<string>();
+  const deniedIds = new Set<string>();
   return async (
     targetSessionID: string,
     req: {
@@ -84,7 +85,8 @@ function createPermissionHandler(
       action: req.action,
       decision: verdict.decision,
     });
-    if (verdict.decision === "reject") {
+    if (verdict.decision === "reject" && !deniedIds.has(req.id)) {
+      deniedIds.add(req.id);
       deniedPermissions.push({
         action: req.action,
         resources: [...req.resources],
@@ -99,6 +101,9 @@ function createPermissionHandler(
         message: verdict.reason,
       })
       .catch((err: unknown) => {
+        // Allow the next polling tick to retry instead of hanging the headless
+        // run until timeout when the daemon briefly drops the reply request.
+        handledIds.delete(req.id);
         deps.logger.warn("Failed to reply to OpenCode permission request", {
           session_id: targetSessionID,
           request_id: req.id,
@@ -106,6 +111,33 @@ function createPermissionHandler(
         });
       });
   };
+}
+
+async function countQueuedInboxItems(client: OpenCodeClient, sessionID: string): Promise<number> {
+  const inbox = client.session.inbox;
+  if (!inbox?.list) return 0;
+  const items = await inbox.list({ sessionID }).catch(() => []);
+  return items.length;
+}
+
+async function cancelPendingForms(
+  client: OpenCodeClient,
+  sessionID: string,
+  deps: WaiterDeps,
+): Promise<void> {
+  const formApi = client.session.form;
+  if (!formApi?.list) return;
+  const pendingForms = await formApi.list({ sessionID }).catch(() => []);
+  for (const form of pendingForms) {
+    deps.logger.info("Cancelling interactive OpenCode form in headless mode", {
+      session_id: form.sessionID,
+      form_id: form.id,
+    });
+    const cancel = formApi.cancel;
+    if (cancel) {
+      await cancel({ sessionID: form.sessionID, formID: form.id }).catch(() => undefined);
+    }
+  }
 }
 
 function createBackgroundTracker(
@@ -272,6 +304,13 @@ async function runUnifiedWaitLoop(options: WaitLoopOptions): Promise<WaitLoopOut
             );
             continue;
           }
+          if ((await countQueuedInboxItems(client, sessionID)) > 0) {
+            deps.logger.info(
+              "OpenCode session went idle with queued inbox items; continuing to wait",
+              { session_id: sessionID },
+            );
+            continue;
+          }
           outcome = "completed";
           settled = true;
           waitController.abort();
@@ -279,7 +318,7 @@ async function runUnifiedWaitLoop(options: WaitLoopOptions): Promise<WaitLoopOut
         }
         if (event.type === "session.execution.failed") {
           outcome = "failed";
-          executionError = event.data.error.message;
+          executionError = redactSecrets(event.data.error.message, deps.getSecrets());
           settled = true;
           waitController.abort();
           break;
@@ -301,155 +340,163 @@ async function runUnifiedWaitLoop(options: WaitLoopOptions): Promise<WaitLoopOut
     }
   })();
 
-  if (options.onEnqueued) {
-    await connectedPromise;
-    clearTimeout(connectGraceHandle);
-    if (cancelled) {
-      clearTimeout(timeoutHandle);
-      hooks.signal?.removeEventListener("abort", onExternalAbort);
-      waitController.abort();
-      await Promise.allSettled([eventLoopPromise]);
-      return {
-        settled: false,
-        timedOut: false,
-        cancelled: true,
-        outcome: "cancelled",
-        promptEnqueuedAt,
-        deniedPermissions,
-        latestActiveJobs: [],
-      };
-    }
-    const enq = await options.onEnqueued(waitController.signal, resolveConnected);
-    if ("cancelledBeforeSend" in enq) {
-      clearTimeout(timeoutHandle);
-      hooks.signal?.removeEventListener("abort", onExternalAbort);
-      waitController.abort();
-      await Promise.allSettled([eventLoopPromise]);
-      return {
-        settled: false,
-        timedOut: false,
-        cancelled: true,
-        outcome: "cancelled",
-        promptEnqueuedAt,
-        deniedPermissions,
-        latestActiveJobs: [],
-      };
-    }
-    promptEnqueuedAt = enq.promptEnqueuedAt;
-    sawRunningOrEnqueued = true;
-  } else {
-    clearTimeout(connectGraceHandle);
-  }
-
-  let tick = 0;
-  const startedAt = Date.now();
-  const requireTurnAssistant = options.onEnqueued !== undefined;
-
-  const pollLoopPromise = (async (): Promise<void> => {
-    while (!waitController.signal.aborted && !settled) {
-      await delay(deps.pollIntervalMs, waitController.signal);
-      if (waitController.signal.aborted || settled) break;
-      tick++;
-
-      try {
-        const trackedSessions = [sessionID, ...bgTracker.getChildSessionIds()];
-        await Promise.all(
-          trackedSessions.map(async (targetSid) => {
-            const pendingPerms = await client.permission
-              .list({ sessionID: targetSid })
-              .catch(() => []);
-            for (const req of pendingPerms) {
-              await resolvePermission(targetSid, req);
-            }
-          }),
-        );
-
-        const activeMap = await client.session.active();
-        const isStillActive = Object.prototype.hasOwnProperty.call(activeMap, sessionID);
-        const activeJobs = await listActiveBackgroundJobs(
-          client,
-          sessionID,
-          deps.getSecrets(),
-          activeMap,
-        );
-        await bgTracker.record(activeJobs);
-
-        if (hooks.onProgress) {
-          const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
-          const bgHint =
-            activeJobs.length > 0
-              ? ` (${activeJobs.length} background job${activeJobs.length === 1 ? "" : "s"}: ${activeJobs[0]?.label ?? "running"})`
-              : "";
-          const prefix = requireTurnAssistant
-            ? `OpenCode session ${sessionID} still running`
-            : `Waiting for OpenCode session ${sessionID}`;
-          await hooks.onProgress(tick, `${prefix}${bgHint} (${elapsedSec}s elapsed)…`);
-        }
-
-        if (!isStillActive && activeJobs.length === 0) {
-          const [sessionSnap, recent] = await Promise.all([
-            client.session.get({ sessionID }),
-            client.message.list({ sessionID, limit: 10, order: "desc" }),
-          ]);
-          if (deriveSessionState(sessionSnap, false, false) === "running") {
-            continue;
-          }
-          const newestAssistant = recent.data.find(
-            (m): m is SessionMessageAssistant =>
-              m.type === "assistant" &&
-              (!requireTurnAssistant || m.time.created >= promptEnqueuedAt),
-          );
-          if (bgTracker.isInHandoffGrace(newestAssistant, deps.bgHandoffGraceMs)) {
-            continue;
-          }
-          if (!requireTurnAssistant && newestAssistant === undefined) {
-            settled = true;
-            waitController.abort();
-            break;
-          }
-          if (
-            newestAssistant !== undefined &&
-            newestAssistant.time.completed !== undefined &&
-            newestAssistant.finish !== "tool-calls" &&
-            newestAssistant.retry === undefined
-          ) {
-            if (newestAssistant.error !== undefined) {
-              if (requireTurnAssistant && sessionSnap.outcome !== "failed") {
-                continue;
-              }
-              outcome = "failed";
-              executionError = newestAssistant.error.message;
-            } else {
-              outcome = "completed";
-            }
-            settled = true;
-            waitController.abort();
-            break;
-          }
-        }
-      } catch (error) {
-        deps.logger.debug("Polling heartbeat check encountered transient error", {
-          session_id: sessionID,
-          error: formatSafeError(error, deps.getSecrets()),
-        });
+  let pollLoopPromise: Promise<void> | undefined;
+  try {
+    if (options.onEnqueued) {
+      await connectedPromise;
+      clearTimeout(connectGraceHandle);
+      if (cancelled) {
+        return {
+          settled: false,
+          timedOut: false,
+          cancelled: true,
+          outcome: "cancelled",
+          promptEnqueuedAt,
+          deniedPermissions,
+          latestActiveJobs: [],
+        };
       }
+      const enq = await options.onEnqueued(waitController.signal, resolveConnected);
+      if ("cancelledBeforeSend" in enq) {
+        return {
+          settled: false,
+          timedOut: false,
+          cancelled: true,
+          outcome: "cancelled",
+          promptEnqueuedAt,
+          deniedPermissions,
+          latestActiveJobs: [],
+        };
+      }
+      promptEnqueuedAt = enq.promptEnqueuedAt;
+      sawRunningOrEnqueued = true;
+    } else {
+      clearTimeout(connectGraceHandle);
     }
-  })();
 
-  await Promise.allSettled([eventLoopPromise, pollLoopPromise]);
-  clearTimeout(timeoutHandle);
-  hooks.signal?.removeEventListener("abort", onExternalAbort);
+    let tick = 0;
+    const startedAt = Date.now();
+    const requireTurnAssistant = options.onEnqueued !== undefined;
 
-  return {
-    settled,
-    timedOut,
-    cancelled,
-    outcome,
-    ...(executionError !== undefined ? { executionError } : {}),
-    promptEnqueuedAt,
-    deniedPermissions,
-    latestActiveJobs: bgTracker.getLatestJobs(),
-  };
+    pollLoopPromise = (async (): Promise<void> => {
+      while (!waitController.signal.aborted && !settled) {
+        await delay(deps.pollIntervalMs, waitController.signal);
+        if (waitController.signal.aborted || settled) break;
+        tick++;
+
+        try {
+          const trackedSessions = [sessionID, ...bgTracker.getChildSessionIds()];
+          await Promise.all(
+            trackedSessions.map(async (targetSid) => {
+              const pendingPerms = await client.permission
+                .list({ sessionID: targetSid })
+                .catch(() => []);
+              for (const req of pendingPerms) {
+                await resolvePermission(targetSid, req);
+              }
+              // Forms created while SSE was down must not block headless runs.
+              await cancelPendingForms(client, targetSid, deps);
+            }),
+          );
+
+          const activeMap = await client.session.active();
+          const isStillActive = Object.prototype.hasOwnProperty.call(activeMap, sessionID);
+          const activeJobs = await listActiveBackgroundJobs(
+            client,
+            sessionID,
+            deps.getSecrets(),
+            activeMap,
+          );
+          await bgTracker.record(activeJobs);
+
+          if (hooks.onProgress) {
+            const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+            const bgHint =
+              activeJobs.length > 0
+                ? ` (${activeJobs.length} background job${activeJobs.length === 1 ? "" : "s"}: ${activeJobs[0]?.label ?? "running"})`
+                : "";
+            const prefix = requireTurnAssistant
+              ? `OpenCode session ${sessionID} still running`
+              : `Waiting for OpenCode session ${sessionID}`;
+            await hooks.onProgress(tick, `${prefix}${bgHint} (${elapsedSec}s elapsed)…`);
+          }
+
+          if (!isStillActive && activeJobs.length === 0) {
+            const [sessionSnap, recent] = await Promise.all([
+              client.session.get({ sessionID }),
+              client.message.list({ sessionID, limit: 10, order: "desc" }),
+            ]);
+            if (deriveSessionState(sessionSnap, false, false) === "running") {
+              continue;
+            }
+            if ((await countQueuedInboxItems(client, sessionID)) > 0) {
+              continue;
+            }
+            const newestAssistant = recent.data.find(
+              (m): m is SessionMessageAssistant =>
+                m.type === "assistant" &&
+                (!requireTurnAssistant || m.time.created >= promptEnqueuedAt),
+            );
+            if (bgTracker.isInHandoffGrace(newestAssistant, deps.bgHandoffGraceMs)) {
+              continue;
+            }
+            if (!requireTurnAssistant && newestAssistant === undefined) {
+              settled = true;
+              waitController.abort();
+              break;
+            }
+            if (
+              newestAssistant !== undefined &&
+              newestAssistant.time.completed !== undefined &&
+              newestAssistant.finish !== "tool-calls" &&
+              newestAssistant.retry === undefined
+            ) {
+              if (newestAssistant.error !== undefined) {
+                if (requireTurnAssistant && sessionSnap.outcome !== "failed") {
+                  continue;
+                }
+                outcome = "failed";
+                executionError = redactSecrets(newestAssistant.error.message, deps.getSecrets());
+              } else {
+                outcome = "completed";
+              }
+              settled = true;
+              waitController.abort();
+              break;
+            }
+          }
+        } catch (error) {
+          deps.logger.debug("Polling heartbeat check encountered transient error", {
+            session_id: sessionID,
+            error: formatSafeError(error, deps.getSecrets()),
+          });
+        }
+      }
+    })();
+
+    await Promise.allSettled([eventLoopPromise, pollLoopPromise]);
+
+    return {
+      settled,
+      timedOut,
+      cancelled,
+      outcome,
+      ...(executionError !== undefined ? { executionError } : {}),
+      promptEnqueuedAt,
+      deniedPermissions,
+      latestActiveJobs: bgTracker.getLatestJobs(),
+    };
+  } finally {
+    clearTimeout(timeoutHandle);
+    clearTimeout(connectGraceHandle);
+    hooks.signal?.removeEventListener("abort", onExternalAbort);
+    if (!waitController.signal.aborted) {
+      waitController.abort();
+    }
+    await Promise.allSettled(
+      pollLoopPromise === undefined ? [eventLoopPromise] : [eventLoopPromise, pollLoopPromise],
+    );
+  }
 }
 
 export async function enqueueAndWaitForPrompt(
@@ -562,6 +609,11 @@ export async function enqueueAndWaitForPrompt(
       outcome = "failed";
     }
   }
+  if (executionError !== undefined) {
+    // Defensive final pass: never return unredacted provider errors even if a
+    // new secret was registered after the waiter captured the message.
+    executionError = redactSecrets(executionError, secrets);
+  }
 
   const diffSummary =
     diffRaw !== undefined
@@ -605,7 +657,11 @@ export async function waitUntilSessionSettles(
     initialActive,
   );
   const initialIsActive = Object.prototype.hasOwnProperty.call(initialActive, sessionID);
-  if (deriveSessionState(initialInfo, initialIsActive, initialJobs.length > 0) !== "running") {
+  const queuedInboxItems = await countQueuedInboxItems(client, sessionID);
+  if (
+    queuedInboxItems === 0 &&
+    deriveSessionState(initialInfo, initialIsActive, initialJobs.length > 0) !== "running"
+  ) {
     return;
   }
 

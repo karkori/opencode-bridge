@@ -3,9 +3,9 @@ import {
   handleDeleteSession,
   handleForkSession,
   handleSetSessionArchived,
+  invalidateListRequests,
   loadMoreSessions,
   maybeStartSessionsListPolling,
-  openSessionDetail,
   refreshSessions,
 } from "../api";
 import { buildOverflowButton } from "../components/overflow-menu";
@@ -21,8 +21,24 @@ import {
   formatRelativeTime,
   shortWorkspaceName,
 } from "../dom";
+import { openChatRoute, registerRouteCleanup } from "../router";
 import { getKnownWorkspaces, setSessionsListContainer, state } from "../state";
 import type { SessionSummary, StatusFilter } from "../types";
+
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let listCleanupRegistered = false;
+
+function ensureListCleanupRegistered(): void {
+  if (listCleanupRegistered) return;
+  listCleanupRegistered = true;
+  registerRouteCleanup(() => {
+    if (searchDebounceTimer !== null) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    setSessionsListContainer(null);
+  });
+}
 
 export function countActiveFilters(): number {
   let count = 0;
@@ -107,7 +123,7 @@ export function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElem
   ]
     .filter(Boolean)
     .join(" · ");
-  row.addEventListener("click", () => void openSessionDetail(s.session_id));
+  row.addEventListener("click", () => openChatRoute(s.session_id));
 
   const top = el("div", "session-row-top");
   const left = el("div", "session-row-left");
@@ -119,7 +135,7 @@ export function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElem
     buildOverflowButton([
       {
         label: "Open",
-        onSelect: () => void openSessionDetail(s.session_id),
+        onSelect: () => openChatRoute(s.session_id),
       },
       {
         label: "Copy session ID",
@@ -207,7 +223,11 @@ export function renderSessionCardsInto(resultsContainer: HTMLElement): void {
     for (const [cwd, items] of groups.entries()) {
       const details = document.createElement("details");
       details.className = "workspace-group";
-      details.open = true;
+      details.open = !state.collapsedWorkspaces.has(cwd);
+      details.addEventListener("toggle", () => {
+        if (details.open) state.collapsedWorkspaces.delete(cwd);
+        else state.collapsedWorkspaces.add(cwd);
+      });
 
       const summary = document.createElement("summary");
       summary.className = "workspace-summary";
@@ -253,6 +273,7 @@ function updateFilterButtonLabel(btn: HTMLButtonElement): void {
 }
 
 export function renderSessionsList(container: HTMLElement): void {
+  ensureListCleanupRegistered();
   const resultsContainer = el("div", "workspace-cards");
   setSessionsListContainer(resultsContainer);
 
@@ -261,18 +282,22 @@ export function renderSessionsList(container: HTMLElement): void {
   searchInput.type = "search";
   searchInput.placeholder = "Search sessions…";
   searchInput.value = state.searchQuery;
-  let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   searchInput.addEventListener("input", () => {
     state.searchQuery = searchInput.value;
+    invalidateListRequests();
     renderSessionCardsInto(resultsContainer);
     if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer);
     searchDebounceTimer = setTimeout(() => {
+      searchDebounceTimer = null;
       void refreshSessions(true);
     }, 300);
   });
   searchInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Enter") {
-      if (searchDebounceTimer !== null) clearTimeout(searchDebounceTimer);
+      if (searchDebounceTimer !== null) {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = null;
+      }
       void refreshSessions();
     }
   });

@@ -4,10 +4,18 @@ import { openPopover } from "../../components/popover";
 import { BUILTIN_PROMPT_PRESETS } from "../../components/prompt-presets";
 import { buildSubagentInspector } from "../../components/subagent-inspector";
 import { el, renderDiffPatch } from "../../dom";
-import { state } from "../../state";
+import {
+  getOpenDiffFiles,
+  getPromptDraft,
+  isAbortInFlight,
+  isPermissionReplyInFlight,
+  isSendingPrompt,
+  setDiffFileOpen,
+  setPromptDraft,
+  state,
+} from "../../state";
 import type { SessionStatusData } from "../../types";
 
-const openDiffFiles = new Set<string>();
 let permsSlot: HTMLElement | null = null;
 let jobsSlot: HTMLElement | null = null;
 let changesSlot: HTMLElement | null = null;
@@ -15,7 +23,11 @@ let actionsSlot: HTMLElement | null = null;
 let currentDetail: SessionStatusData | null = null;
 
 export function clearComposerCaches(): void {
-  openDiffFiles.clear();
+  permsSlot = null;
+  jobsSlot = null;
+  changesSlot = null;
+  actionsSlot = null;
+  currentDetail = null;
 }
 
 function buildPendingPermissionsBar(detail: SessionStatusData): HTMLElement | null {
@@ -29,14 +41,21 @@ function buildPendingPermissionsBar(detail: SessionStatusData): HTMLElement | nu
       info.append(el("span", "muted mono", perm.resources.join(", ")));
     }
     const btns = el("div", "inline-bar");
-    const allowBtn = el("button", "btn btn-sm btn-primary", "Allow once");
+    const replyInFlight = isPermissionReplyInFlight(detail.session_id, perm.id);
+    const allowBtn = el(
+      "button",
+      "btn btn-sm btn-primary",
+      replyInFlight ? "Replying…" : "Allow once",
+    );
     allowBtn.type = "button";
+    allowBtn.disabled = replyInFlight;
     allowBtn.addEventListener(
       "click",
       () => void handleReplyPermission(detail.session_id, perm.id, "once"),
     );
     const rejectBtn = el("button", "btn btn-sm btn-danger", "Reject");
     rejectBtn.type = "button";
+    rejectBtn.disabled = replyInFlight;
     rejectBtn.addEventListener(
       "click",
       () => void handleReplyPermission(detail.session_id, perm.id, "reject"),
@@ -69,12 +88,12 @@ function buildChangesCollapsible(detail: SessionStatusData): HTMLElement | null 
   det.append(sum);
 
   const list = el("div", "step-body");
+  const openDiffFiles = getOpenDiffFiles(detail.session_id);
   for (const f of detail.diff.files) {
     const fileDet = document.createElement("details");
     fileDet.open = openDiffFiles.has(f.file);
     fileDet.addEventListener("toggle", () => {
-      if (fileDet.open) openDiffFiles.add(f.file);
-      else openDiffFiles.delete(f.file);
+      setDiffFileOpen(detail.session_id, f.file, fileDet.open);
     });
     const fileSum = document.createElement("summary");
     fileSum.className = "mono";
@@ -89,7 +108,11 @@ function buildChangesCollapsible(detail: SessionStatusData): HTMLElement | null 
   return det;
 }
 
-function openPresetsPopover(anchor: HTMLElement, textarea: HTMLTextAreaElement): void {
+function openPresetsPopover(
+  anchor: HTMLElement,
+  textarea: HTMLTextAreaElement,
+  sessionId: string,
+): void {
   const allPresets = [...BUILTIN_PROMPT_PRESETS, ...(state.bridgeDefaults.prompt_presets ?? [])];
   const menu = el("div", "menu");
   let closeFn: (() => void) | null = null;
@@ -98,7 +121,7 @@ function openPresetsPopover(anchor: HTMLElement, textarea: HTMLTextAreaElement):
     btn.type = "button";
     btn.title = preset.prompt;
     btn.addEventListener("click", () => {
-      state.promptDraft = preset.prompt;
+      setPromptDraft(sessionId, preset.prompt);
       textarea.value = preset.prompt;
       autoGrowTextarea(textarea);
       textarea.focus();
@@ -118,19 +141,22 @@ function autoGrowTextarea(ta: HTMLTextAreaElement): void {
 function renderComposerActions(detail: SessionStatusData): void {
   if (!actionsSlot) return;
   const isRunning = detail.status === "running";
+  const sending = isSendingPrompt(detail.session_id);
   const sendBtn = el(
     "button",
     "btn btn-sm btn-primary",
-    state.sendingPrompt ? "Sending…" : isRunning ? "Queue" : "Send",
+    sending ? "Sending…" : isRunning ? "Queue" : "Send",
   );
   sendBtn.type = "button";
-  sendBtn.disabled = state.sendingPrompt;
+  sendBtn.disabled = sending;
   sendBtn.addEventListener("click", () => void handleSendPrompt());
 
   const nodes: HTMLElement[] = [];
   if (isRunning) {
-    const stopBtn = el("button", "btn btn-sm btn-danger", "Stop");
+    const aborting = isAbortInFlight(detail.session_id);
+    const stopBtn = el("button", "btn btn-sm btn-danger", aborting ? "Stopping…" : "Stop");
     stopBtn.type = "button";
+    stopBtn.disabled = aborting;
     stopBtn.addEventListener("click", () => void handleAbortSession(detail.session_id));
     nodes.push(stopBtn);
   }
@@ -168,19 +194,24 @@ export function buildChatComposer(detail: SessionStatusData): HTMLElement {
   const textarea = el("textarea", "textarea composer-textarea");
   textarea.rows = 2;
   textarea.placeholder = "Message OpenCode… (Enter to send, Shift+Enter for newline)";
-  textarea.value = state.promptDraft;
+  textarea.value = getPromptDraft(detail.session_id);
 
   textarea.addEventListener("input", () => {
-    const prev = state.promptDraft;
-    state.promptDraft = textarea.value;
+    const prev = getPromptDraft(detail.session_id);
+    setPromptDraft(detail.session_id, textarea.value);
     autoGrowTextarea(textarea);
     if (prev.length === 0 && textarea.value === "/") {
-      openPresetsPopover(presetsBtn, textarea);
+      openPresetsPopover(presetsBtn, textarea, detail.session_id);
     }
   });
 
   textarea.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !state.sendingPrompt) {
+    if (
+      ev.key === "Enter" &&
+      !ev.shiftKey &&
+      !ev.isComposing &&
+      !isSendingPrompt(detail.session_id)
+    ) {
       ev.preventDefault();
       void handleSendPrompt();
     }
@@ -217,7 +248,9 @@ export function buildChatComposer(detail: SessionStatusData): HTMLElement {
 
   const presetsBtn = el("button", "chip", "Presets ▾");
   presetsBtn.type = "button";
-  presetsBtn.addEventListener("click", () => openPresetsPopover(presetsBtn, textarea));
+  presetsBtn.addEventListener("click", () =>
+    openPresetsPopover(presetsBtn, textarea, detail.session_id),
+  );
 
   leftChips.append(pickerSlot, presetsBtn);
   chipsRow.append(leftChips, actionsSlot);

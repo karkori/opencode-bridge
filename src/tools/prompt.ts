@@ -31,10 +31,10 @@ const inputSchema = z.object({
     .number()
     .int()
     .min(5_000)
-    .max(3_600_000)
+    .max(540_000)
     .optional()
     .describe(
-      "Wait budget in ms before returning status='running' without aborting OpenCode (defaults to OPENCODE_PROMPT_TIMEOUT_MS).",
+      "Wait budget in ms before returning status='running' without aborting OpenCode (defaults to OPENCODE_PROMPT_TIMEOUT_MS, max 540000 ms to fit the host's 600s call timeout).",
     ),
   include_diff: z
     .boolean()

@@ -241,9 +241,11 @@ export interface TimelineState {
 }
 
 export interface OptimisticPrompt {
+  clientId: string;
   session_id: string;
   text: string;
   created_at_ms: number;
+  status: "queued" | "sending" | "failed";
 }
 
 export interface ExportedTranscript {
@@ -269,10 +271,7 @@ export interface UiState {
   loadingMore: boolean;
   renamingSessionId: string | null;
   renameDraft: string;
-  confirmDeleteSessionId: string | null;
   handoffFocusOpen: boolean;
-  handoffFocusDraft: string;
-  confirmRevertMessageId: string | null;
   presetLabelDraft: string;
   presetPromptDraft: string;
   searchQuery: string;
@@ -282,18 +281,23 @@ export interface UiState {
   selectedSessionId: string | null;
   sessionDetail: SessionStatusData | null;
   timeline: TimelineState | null;
-  optimisticPrompt: OptimisticPrompt | null;
+  optimisticPrompts: Record<string, OptimisticPrompt[]>;
   exportedTranscript: ExportedTranscript | null;
-  promptDraft: string;
+  promptDrafts: Record<string, string>;
+  handoffFocusDrafts: Record<string, string>;
+  confirmRevertMessageIds: Record<string, string | null>;
+  openDiffFilesBySession: Record<string, Set<string>>;
+  sendingPrompts: Record<string, boolean>;
+  abortInFlight: Record<string, boolean>;
+  permissionRepliesInFlight: Record<string, boolean>;
   promptSel: ModelSelection;
-  sendingPrompt: boolean;
   modelsData: ModelsData | null;
   bridgeDefaults: BridgeDefaults;
   defaultsDraft: ModelSelection & { permissionMode: "safe" | "readonly" };
   savingDefaults: boolean;
   providerFilter: string;
   modelSearch: string;
-  cardVariantSelection: Record<string, string>;
+  collapsedWorkspaces: Set<string>;
   newWorkspaceMode: "recent" | "custom";
   newCwd: string;
   newTitle: string;

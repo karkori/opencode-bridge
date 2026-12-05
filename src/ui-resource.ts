@@ -3,6 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 
 export const OPENCODE_PANEL_URI = "ui://opencode-bridge/panel.html";
 export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+export const PANEL_PLACEHOLDER_MARKER = "<!-- opencode-bridge:placeholder -->";
 
 const FALLBACK_HTML = `<!doctype html>
 <html lang="en">
@@ -12,6 +13,7 @@ const FALLBACK_HTML = `<!doctype html>
     <title>OpenCode Bridge</title>
   </head>
   <body>
+    ${PANEL_PLACEHOLDER_MARKER}
     <div id="app">OpenCode Bridge UI bundle not found. Run npm run build.</div>
   </body>
 </html>`;

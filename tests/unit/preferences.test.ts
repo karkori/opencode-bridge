@@ -1,15 +1,32 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import type * as FsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import { createLogger } from "../../src/logger.js";
 import { PreferencesStore, resolveDefaultDataDir } from "../../src/preferences.js";
+
+const fsState = vi.hoisted(() => ({
+  readFileError: undefined as NodeJS.ErrnoException | undefined,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof FsPromises>();
+  return {
+    ...actual,
+    readFile: async (...args: Parameters<typeof actual.readFile>) => {
+      if (fsState.readFileError !== undefined) throw fsState.readFileError;
+      return actual.readFile(...args);
+    },
+  };
+});
 
 const silentLogger = createLogger({ level: "error", write: () => undefined });
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+  fsState.readFileError = undefined;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
@@ -24,7 +41,7 @@ describe("PreferencesStore", () => {
     expect(resolveDefaultDataDir({}, "/custom/cli")).toBe("/custom/cli");
     expect(resolveDefaultDataDir({ OPENCODE_BRIDGE_DATA_DIR: "/custom/env" })).toBe("/custom/env");
     expect(resolveDefaultDataDir({ XDG_STATE_HOME: "/xdg/state" })).toBe(
-      "/xdg/state/opencode-bridge",
+      join("/xdg/state", "opencode-bridge"),
     );
   });
 
@@ -131,4 +148,36 @@ describe("PreferencesStore", () => {
     expect(withPresets.prompt_presets).toHaveLength(1);
     expect((await store2.load()).prompt_presets?.[0]?.label).toBe("Lint check");
   });
+});
+
+describe("PreferencesStore transient filesystem errors", () => {
+  it.each(["EBUSY", "EACCES", "EPERM", "EMFILE"] as const)(
+    "propagates %s instead of wiping persisted defaults",
+    async (code) => {
+      const dir = await mkdtemp(join(tmpdir(), "oc-bridge-prefs-"));
+      tempDirs.push(dir);
+      const cfg = loadConfig({ OPENCODE_PERMISSION_MODE: "safe" });
+
+      const seed = new PreferencesStore(dir, silentLogger);
+      await seed.update(
+        { default_model: "opencode-go/deepseek-v4.1-flash", default_agent: "build" },
+        cfg,
+      );
+
+      fsState.readFileError = Object.assign(new Error(`${code}: transient lock`), { code });
+
+      const locked = new PreferencesStore(dir, silentLogger);
+      await expect(locked.load()).rejects.toMatchObject({ code });
+      await expect(
+        locked.update({ default_permission_mode: "readonly" }, cfg),
+      ).rejects.toMatchObject({ code });
+
+      // Once the lock clears, the original defaults must still be intact.
+      fsState.readFileError = undefined;
+      const reloaded = await new PreferencesStore(dir, silentLogger).load();
+      expect(reloaded.default_model).toBe("opencode-go/deepseek-v4.1-flash");
+      expect(reloaded.default_agent).toBe("build");
+      expect(reloaded.default_permission_mode).toBeUndefined();
+    },
+  );
 });

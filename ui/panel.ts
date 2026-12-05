@@ -3,124 +3,20 @@ import {
   applyHostFonts,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
-import {
-  app,
-  handleReconnectDaemon,
-  loadModels,
-  openSessionDetail,
-  refreshSessions,
-  stopSessionPolling,
-  stopSessionsListPolling,
-} from "./api";
-import { closeAllOverlays, hasOpenOverlay } from "./components/overlay";
+import { app, loadModels, refreshSessions } from "./api";
+import { hasOpenOverlay } from "./components/overlay";
 import { showToast } from "./components/toast";
-import { createRefreshIcon, createSettingsIcon, el } from "./dom";
-import {
-  applySessionsPayload,
-  extractError,
-  setPatchSessionDetailFn,
-  setRefreshButton,
-  setRenderFn,
-  setRenderSessionCardsFn,
-  state,
-  syncDraftsFromDefaults,
-} from "./state";
-import type { Route, SessionsData } from "./types";
+import { buildTopbar } from "./components/topbar";
+import { el } from "./dom";
+import { handleToolInput, handleToolResult } from "./panel-handlers";
+import { navigateBack } from "./router";
+import { setPatchSessionDetailFn, setRenderFn, setRenderSessionCardsFn, state } from "./state";
 import { renderNewSessionView } from "./views/new-session";
-import { patchSessionDetail, renderSessionDetail } from "./views/session-detail";
+import { patchSessionDetail, renderSessionDetail } from "./views/chat";
 import { renderSessionCardsInto, renderSessionsList } from "./views/sessions-list";
 import { renderSettingsView } from "./views/settings-view";
 
 let lastToastNotice: string | null = null;
-
-function navigateTo(route: Route): void {
-  closeAllOverlays();
-  stopSessionPolling();
-  stopSessionsListPolling();
-  state.route = route;
-  state.error = null;
-  if (route === "list") {
-    state.selectedSessionId = null;
-    state.sessionDetail = null;
-    state.timeline = null;
-    state.optimisticPrompt = null;
-    void refreshSessions(true);
-  } else if (route === "new") {
-    if (!state.modelsData) void loadModels();
-    else if (!state.newSelFromCard) syncDraftsFromDefaults(true);
-  } else if (route === "settings") {
-    if (!state.modelsData) void loadModels();
-  }
-  render();
-}
-
-function buildTopbar(): HTMLElement {
-  const topbar = el("header", "topbar");
-  const brand = el("div", "brand");
-
-  const dot = el("span", `brand-dot${state.daemonConnected ? "" : " is-offline"}`);
-  dot.title = state.daemonConnected
-    ? `Connected to OpenCode daemon${state.serverVersion ? ` v${state.serverVersion}` : ""}`
-    : "OpenCode daemon unreachable — click Reconnect";
-  brand.append(dot);
-
-  const titleEl = el("span", "brand-title", "OpenCode");
-  if (state.daemonConnected && state.serverVersion) {
-    titleEl.title = `OpenCode Bridge v${state.serverVersion}`;
-  }
-  brand.append(titleEl);
-
-  if (!state.daemonConnected) {
-    const reconnectBtn = el("button", "btn btn-sm btn-danger", "Reconnect");
-    reconnectBtn.disabled = state.loading;
-    reconnectBtn.addEventListener("click", () => void handleReconnectDaemon());
-    brand.append(reconnectBtn);
-  }
-  if (state.activeCount > 0) {
-    brand.append(el("span", "pill pill-running", `${state.activeCount} running`));
-  }
-
-  const topActions = el("div", "topbar-actions");
-
-  const newBtn = el("button", "btn btn-sm btn-primary", "+ New");
-  newBtn.type = "button";
-  newBtn.addEventListener("click", () => navigateTo("new"));
-
-  const settingsBtn = el(
-    "button",
-    `btn btn-sm btn-ghost btn-icon${state.route === "settings" ? " active" : ""}`,
-  );
-  settingsBtn.type = "button";
-  settingsBtn.title = "Settings & Defaults";
-  settingsBtn.setAttribute("aria-label", "Settings");
-  settingsBtn.append(createSettingsIcon());
-  settingsBtn.addEventListener("click", () => {
-    navigateTo(state.route === "settings" ? "list" : "settings");
-  });
-
-  const refreshBtn = el(
-    "button",
-    `btn btn-sm btn-ghost btn-icon${state.loading || state.syncing ? " is-spinning" : ""}`,
-  );
-  refreshBtn.type = "button";
-  refreshBtn.title = "Refresh";
-  refreshBtn.setAttribute("aria-label", "Refresh");
-  refreshBtn.disabled = state.loading;
-  refreshBtn.append(createRefreshIcon());
-  refreshBtn.addEventListener("click", () => {
-    if (state.route === "settings") void loadModels();
-    else if (state.route === "chat" && state.selectedSessionId) {
-      void openSessionDetail(state.selectedSessionId);
-    } else {
-      void refreshSessions();
-    }
-  });
-  setRefreshButton(refreshBtn);
-
-  topActions.append(newBtn, settingsBtn, refreshBtn);
-  topbar.append(brand, topActions);
-  return topbar;
-}
 
 function render(): void {
   const root = document.getElementById("app");
@@ -173,7 +69,7 @@ document.addEventListener("keydown", (ev) => {
   if (active === "INPUT" || active === "TEXTAREA" || active === "SELECT") return;
   if (state.route !== "list") {
     ev.preventDefault();
-    navigateTo("list");
+    navigateBack();
   }
 });
 
@@ -182,18 +78,11 @@ setRenderSessionCardsFn(renderSessionCardsInto);
 setPatchSessionDetailFn(patchSessionDetail);
 
 app.ontoolinput = () => {
-  state.loading = true;
-  render();
+  handleToolInput();
 };
 
 app.ontoolresult = (result) => {
-  state.loading = false;
-  const err = extractError(result);
-  if (err) {
-    state.error = err;
-  } else if (result.structuredContent) {
-    applySessionsPayload(result.structuredContent as unknown as SessionsData);
-  }
+  handleToolResult(result);
   render();
 };
 

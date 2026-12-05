@@ -4,6 +4,12 @@ import type { ModelsData } from "../../ui/types";
 
 vi.mock("../../ui/api", () => ({
   handleCreateSession: vi.fn().mockResolvedValue(undefined),
+  loadModels: vi.fn().mockResolvedValue(undefined),
+  openSessionDetail: vi.fn(),
+  refreshSessions: vi.fn().mockResolvedValue(undefined),
+  startSessionPolling: vi.fn(),
+  stopSessionPolling: vi.fn(),
+  stopSessionsListPolling: vi.fn(),
 }));
 
 import { handleCreateSession } from "../../ui/api";

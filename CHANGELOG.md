@@ -2,7 +2,7 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
-## [Unreleased]
+## [0.4.0] — 2026-12-05
 
 ### Added
 
@@ -12,10 +12,21 @@ All notable changes to `opencode-bridge` are documented in this file.
 
 ### Changed
 
-- **Navigation & Topbar:** replaced the 3-tab bar with route navigation (`list | chat | new | settings`) and a 1-line topbar (`+ New`, `⚙`, Refresh).
+- **Navigation & Topbar:** replaced the 3-tab bar with route navigation (`list | chat | new | settings`), a clickable **OpenCode** brand home, explicit **← Back** headers in Chat/Settings/New, and a 1-line topbar (`+ New`, `⚙`, Refresh).
 - **Composer-first New Session:** prompt-first layout with workspace/model/permission chips and optimistic transition into chat.
 - **Simplified Sessions List:** 2-line rows with `Needs attention / Running / Today / Earlier` sections, `Filters ▾` popover with active count badge, and per-row `⋯` quick actions.
 - **Consolidated Settings View:** unified Defaults, Prompt presets, Usage & activity, and a collapsed-by-default compact `Models (N)` catalog.
+- **Single-source versioning (`0.4.0`):** `package.json` is the canonical version and `esbuild` injects it into `server.mjs` and `panel.html`; the build fails if `plugin/plugin.json` drifts. The bundled stdio smoke test now exercises `initialize`, `tools/list`, and `resources/read` against the real compiled panel.
+- **Timeout alignment:** `OPENCODE_PROMPT_TIMEOUT_MS` and `opencode_prompt.timeout_ms` cap at `540000` ms to stay inside `plugin/mcp_config.json`'s `timeoutSeconds: 600` host limit; `parsePositiveInt` rejects partial numbers and permission/log enums are case-insensitive.
+- **Docs sync:** README and AGENTS describe the v0.4 Chat-first navigation, 4 app-only tools (including `opencode_session_timeline` and `export`), the 540s timeout ceiling, and Windows/macOS/Linux support.
+
+### Fixed
+
+- **Waiter reliability (`src/opencode/waiter.ts`):** permission replies are retried on transient failures instead of being marked handled prematurely; execution errors always pass through `redactSecrets`; enqueue failures clean up SSE subscriptions and timers.
+- **Models catalog (`Providers (0)`):** `provider.list` cold-start retries plus provider synthesis from `models[].provider` keep provider groups populated when the daemon returns a partial catalog.
+- **UI races:** request-generation tokens in session detail/list/search/timeline prevent stale responses from overwriting newer state or clearing loading flags; per-session state isolates drafts and diff expansions.
+- **`app.ontoolresult` guard:** unrelated MCP tool results no longer wipe `state.sessions`, and `app.ontoolinput` no longer forces a full re-render that steals composer focus.
+- **Build hygiene:** `npm run check` builds `dist/plugin/` before running tests (clean-clone safe), and the build refuses empty/small UI bundles while the smoke test rejects the fallback placeholder `panel.html`.
 
 ## [0.3.0] — 2026-12-04
 

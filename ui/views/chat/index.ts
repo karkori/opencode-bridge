@@ -1,4 +1,7 @@
+import { openSessionDetail } from "../../api";
+import { buildViewHeader } from "../../components/view-header";
 import { el } from "../../dom";
+import { goHome } from "../../router";
 import { state } from "../../state";
 import type { SessionStatusData } from "../../types";
 import { buildChatComposer, clearComposerCaches, patchComposerDynamic } from "./composer";
@@ -84,10 +87,39 @@ export function patchSessionDetail(): boolean {
   return true;
 }
 
+function renderChatFallback(container: HTMLElement): void {
+  const actions: HTMLElement[] = [];
+  if (state.error && state.selectedSessionId) {
+    const retryBtn = el("button", "btn btn-sm btn-primary", "Retry");
+    retryBtn.type = "button";
+    retryBtn.addEventListener("click", () => {
+      if (state.selectedSessionId) void openSessionDetail(state.selectedSessionId);
+    });
+    actions.push(retryBtn);
+  }
+
+  container.append(
+    buildViewHeader({
+      title: state.error ? "Session unavailable" : "Loading session…",
+      subtitle: state.error ?? undefined,
+      backLabel: "Back to sessions",
+      onBack: goHome,
+      titleClassName: "view-header-title chat-fallback-title",
+      actions,
+    }),
+  );
+
+  if (!state.error) {
+    container.append(el("div", "empty-state", "Loading session…"));
+  } else if (!state.selectedSessionId) {
+    container.append(el("div", "empty-state", state.error));
+  }
+}
+
 export function renderSessionDetail(container: HTMLElement): void {
   const detail = state.sessionDetail;
   if (!detail) {
-    container.append(el("div", "empty-state", "Loading session…"));
+    renderChatFallback(container);
     return;
   }
 

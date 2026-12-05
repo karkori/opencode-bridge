@@ -6,8 +6,6 @@ import {
   handleImportContext,
   handleRenameSession,
   handleSetSessionArchived,
-  refreshSessions,
-  stopSessionPolling,
 } from "../../api";
 import { buildOverflowButton } from "../../components/overflow-menu";
 import { openSheet } from "../../components/sheet";
@@ -21,7 +19,14 @@ import {
   formatCostUsd,
   shortWorkspaceName,
 } from "../../dom";
-import { parseModelString, requestRender, state } from "../../state";
+import { goHome } from "../../router";
+import {
+  getHandoffFocusDraft,
+  parseModelString,
+  requestRender,
+  setHandoffFocusDraft,
+  state,
+} from "../../state";
 import type { SessionStatusData } from "../../types";
 
 export function openExportSheet(detail: SessionStatusData): void {
@@ -131,19 +136,8 @@ export function buildChatHeader(detail: SessionStatusData, onBack: () => void): 
   backBtn.title = "Back to sessions";
   backBtn.setAttribute("aria-label", "Back to sessions");
   backBtn.addEventListener("click", () => {
-    stopSessionPolling();
-    state.route = "list";
-    state.selectedSessionId = null;
-    state.sessionDetail = null;
-    state.timeline = null;
-    state.optimisticPrompt = null;
-    state.exportedTranscript = null;
-    state.renamingSessionId = null;
-    state.confirmDeleteSessionId = null;
-    state.handoffFocusOpen = false;
     onBack();
-    void refreshSessions(true);
-    requestRender();
+    goHome();
   });
   left.append(backBtn);
 
@@ -301,17 +295,17 @@ export function buildChatHeader(detail: SessionStatusData, onBack: () => void): 
     const focusBar = el("div", "inline-bar");
     const focusInput = el("input", "input input-grow");
     focusInput.placeholder = "Optional handoff focus (e.g. root cause & test results)…";
-    focusInput.value = state.handoffFocusDraft;
+    focusInput.value = getHandoffFocusDraft(detail.session_id);
     focusInput.addEventListener("input", () => {
-      state.handoffFocusDraft = focusInput.value;
+      setHandoffFocusDraft(detail.session_id, focusInput.value);
     });
     const goBtn = el("button", "btn btn-sm btn-primary", "Generate & Attach");
     goBtn.type = "button";
     goBtn.disabled = state.importingContext;
     goBtn.addEventListener("click", () => {
-      const focus = state.handoffFocusDraft;
+      const focus = getHandoffFocusDraft(detail.session_id);
       state.handoffFocusOpen = false;
-      state.handoffFocusDraft = "";
+      setHandoffFocusDraft(detail.session_id, "");
       void handleImportContext(detail.session_id, focus);
     });
     const cancelFocusBtn = el("button", "btn btn-sm btn-ghost", "Cancel");

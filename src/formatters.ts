@@ -100,26 +100,44 @@ export function formatTokenUsage(
   return { input, output, reasoning, cache_read, cache_write, total };
 }
 
+const TRUNCATION_SUFFIX = "\n…[truncated]";
+const MAX_DATE_MS = 8.64e15;
+
+/**
+ * Slices a string without leaving a dangling UTF-16 high surrogate at the end,
+ * which would otherwise produce an invalid half-emoji.
+ */
+function sliceSafely(text: string, end: number): string {
+  const limit = Math.max(0, Math.min(end, text.length));
+  if (limit === 0) return "";
+  const lastCodeUnit = text.charCodeAt(limit - 1);
+  const safeEnd = lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff ? limit - 1 : limit;
+  return text.slice(0, safeEnd);
+}
+
 export function truncateText(
   text: string,
   maxChars: number,
 ): { readonly text: string; readonly truncated: boolean } {
-  if (text.length <= maxChars) {
+  const limit = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  if (text.length <= limit) {
     return { text, truncated: false };
   }
-  const suffix = "\n…[truncated]";
-  const budget = Math.max(0, maxChars - suffix.length);
+  const marker = limit >= TRUNCATION_SUFFIX.length ? TRUNCATION_SUFFIX : limit > 0 ? "…" : "";
+  const budget = Math.max(0, limit - marker.length);
   return {
-    text: `${text.slice(0, budget).trimEnd()}${suffix}`,
+    text: `${sliceSafely(text, budget).trimEnd()}${marker}`,
     truncated: true,
   };
 }
 
 export function toIsoTimestamp(epochMs: number | undefined): string {
-  if (epochMs === undefined || !Number.isFinite(epochMs)) {
-    return new Date(0).toISOString();
+  const epochFallback = new Date(0).toISOString();
+  if (epochMs === undefined || !Number.isFinite(epochMs) || Math.abs(epochMs) > MAX_DATE_MS) {
+    return epochFallback;
   }
-  return new Date(epochMs).toISOString();
+  const date = new Date(epochMs);
+  return Number.isNaN(date.getTime()) ? epochFallback : date.toISOString();
 }
 
 export function deriveSessionState(
@@ -176,7 +194,7 @@ function summarizeInline(
 ): string {
   const redacted = redactSecrets(raw, secrets).replace(/\s+/g, " ").trim();
   if (redacted.length <= maxLen) return redacted;
-  return `${redacted.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
+  return `${sliceSafely(redacted, Math.max(0, maxLen - 1)).trimEnd()}…`;
 }
 
 export function toolInputPreview(
@@ -457,10 +475,15 @@ export function formatCompactMessages(
     return sliced.map((e) => e.message);
   }
 
-  const maxTotal = options.maxTotalChars;
+  const maxTotal = Number.isFinite(options.maxTotalChars)
+    ? Math.max(0, Math.floor(options.maxTotalChars))
+    : 0;
   const totalLen = sliced.reduce((sum, e) => sum + e.message.text.length, 0);
   if (totalLen <= maxTotal) {
     return sliced.map((e) => e.message);
+  }
+  if (maxTotal === 0) {
+    return [];
   }
 
   // Prioritize the newest completed non-error assistant message so the final answer stays intact
@@ -476,24 +499,57 @@ export function formatCompactMessages(
   }
 
   const primaryEntry = sliced[primaryIdx];
-  const primaryCap = Math.min(maxMessageChars, Math.max(500, Math.floor(maxTotal * 0.72)));
-  const primaryLen = Math.min(primaryEntry ? primaryEntry.message.text.length : 0, primaryCap);
-  let remainingBudget = Math.max(0, maxTotal - primaryLen);
-  const otherCount = Math.max(1, sliced.length - 1);
+  if (!primaryEntry) {
+    return [];
+  }
 
-  return sliced.map((entry, idx) => {
-    if (idx === primaryIdx) {
-      const { text, truncated } = truncateText(entry.message.text, primaryCap);
-      return truncated ? { ...entry.message, text, truncated: true } : entry.message;
-    }
-    const baseCap = entry.isErroredDraft
-      ? Math.min(450, Math.floor(remainingBudget / otherCount))
-      : Math.max(180, Math.floor(remainingBudget / otherCount));
+  const messageCharCap = Number.isFinite(maxMessageChars)
+    ? Math.max(0, Math.floor(maxMessageChars))
+    : maxTotal;
+  const primaryCap = Math.min(messageCharCap, maxTotal, Math.max(500, Math.floor(maxTotal * 0.72)));
+  const primaryResult = truncateText(primaryEntry.message.text, primaryCap);
+  let remainingBudget = Math.max(0, maxTotal - primaryResult.text.length);
+
+  // Allocate budgets from newest to oldest so recent context survives, while never
+  // exceeding the remaining global budget (no per-message minimum may overflow it).
+  const capped = new Map<number, { readonly text: string; readonly truncated: boolean }>();
+  capped.set(primaryIdx, primaryResult);
+
+  const otherIndexes: number[] = [];
+  for (let i = 0; i < sliced.length; i++) {
+    if (i !== primaryIdx) otherIndexes.push(i);
+  }
+
+  for (let pos = otherIndexes.length - 1; pos >= 0; pos--) {
+    if (remainingBudget <= 0) break;
+    const idx = otherIndexes[pos];
+    if (idx === undefined) continue;
+    const entry = sliced[idx];
+    if (!entry) continue;
+
+    const remainingCount = pos + 1;
+    const fairShare = Math.floor(remainingBudget / remainingCount);
+    const baseCap = entry.isErroredDraft ? Math.min(450, fairShare) : Math.max(180, fairShare);
     const cap = Math.min(baseCap, remainingBudget);
-    const { text, truncated } = truncateText(entry.message.text, Math.max(80, cap));
-    remainingBudget = Math.max(0, remainingBudget - text.length);
-    return truncated ? { ...entry.message, text, truncated: true } : entry.message;
-  });
+    if (cap <= 0) continue;
+
+    const result = truncateText(entry.message.text, cap);
+    capped.set(idx, result);
+    remainingBudget = Math.max(0, remainingBudget - result.text.length);
+  }
+
+  const output: CompactMessage[] = [];
+  for (let i = 0; i < sliced.length; i++) {
+    const entry = sliced[i];
+    const replacement = capped.get(i);
+    if (!entry || !replacement) continue;
+    output.push(
+      replacement.truncated
+        ? { ...entry.message, text: replacement.text, truncated: true }
+        : entry.message,
+    );
+  }
+  return output;
 }
 
 export function formatCompactDiff(
@@ -514,6 +570,9 @@ export function formatCompactDiff(
 
     const patchText = redactSecrets(item.patch.trim(), secrets);
     if (patchText.length === 0) {
+      if (item.more === true) {
+        anyTruncated = true;
+      }
       files.push({
         file: item.file,
         status: item.status,
