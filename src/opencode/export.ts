@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { OpenCodeClient, SessionInfo, SessionMessageInfo } from "@opencode/client";
 import { redactSecrets } from "../config.js";
@@ -7,6 +7,21 @@ import { assertValidSessionId, formatModelRef } from "../security.js";
 import type { ExportSessionResult } from "./types.js";
 
 const EXPORT_MAX_MESSAGE_CHARS = 32_000;
+
+/** Upper bound for cursor pagination of the `session.get` + `message.list` fallback. */
+export const EXPORT_MAX_PAGED_MESSAGES = 2_000;
+/** Page size used while walking `message.list` cursors. */
+export const EXPORT_FALLBACK_PAGE_SIZE = 200;
+/** Default cap for the Markdown preview returned to the caller (the full file is still saved). */
+export const EXPORT_DEFAULT_PREVIEW_MAX_CHARS = 100_000;
+/** Hard ceiling so a hostile configuration cannot re-create an unbounded preview. */
+const EXPORT_HARD_PREVIEW_MAX_CHARS = 1_000_000;
+const SAFE_EXPORT_FILE_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+export interface ExportSessionOptions {
+  /** Maximum characters returned in `markdown` (clamped to 1..1,000,000). Defaults to 100k. */
+  readonly maxPreviewChars?: number;
+}
 
 function formatRoleHeading(role: string): string {
   switch (role) {
@@ -22,32 +37,193 @@ function formatRoleHeading(role: string): string {
 }
 
 /**
+ * Builds a Windows- and traversal-safe file name component for daemon-supplied IDs.
+ * Only `[A-Za-z0-9_-]` survives; everything else is collapsed into `-`.
+ */
+function sanitizeExportFileId(rawId: string): string {
+  const trimmed = rawId.trim();
+  if (SAFE_EXPORT_FILE_ID.test(trimmed)) {
+    return trimmed;
+  }
+  const sanitized = trimmed
+    .replace(/[^A-Za-z0-9_-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 128);
+  return sanitized.length > 0 ? sanitized : "session";
+}
+
+function isPathInside(parent: string, candidate: string): boolean {
+  const relative = path.relative(parent, candidate);
+  return (
+    relative === "" ||
+    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
+}
+
+/**
+ * Creates `<cwd>/.opencode/exports` and verifies with `realpath` that neither
+ * `.opencode` nor `.opencode/exports` is a symlink escaping the real workspace.
+ */
+async function resolveExportDirectory(workspace: string): Promise<string> {
+  const workspacePath = path.resolve(workspace);
+  const workspaceReal = await realpath(workspacePath);
+
+  const opencodePath = path.join(workspacePath, ".opencode");
+  await mkdir(opencodePath, { recursive: true, mode: 0o700 });
+  const opencodeReal = await realpath(opencodePath);
+  if (!isPathInside(workspaceReal, opencodeReal)) {
+    throw new Error(
+      `Refusing to export: ${opencodePath} resolves outside the workspace (${opencodeReal}). Remove the symlink or choose a workspace-local export directory.`,
+    );
+  }
+
+  const exportsPath = path.join(opencodePath, "exports");
+  await mkdir(exportsPath, { recursive: true, mode: 0o700 });
+  const exportsReal = await realpath(exportsPath);
+  if (!isPathInside(workspaceReal, exportsReal)) {
+    throw new Error(
+      `Refusing to export: ${exportsPath} resolves outside the workspace (${exportsReal}). Remove the symlink or choose a workspace-local export directory.`,
+    );
+  }
+
+  return exportsPath;
+}
+
+interface PagedMessages {
+  readonly messages: readonly SessionMessageInfo[];
+  readonly capped: boolean;
+}
+
+/**
+ * Walks `message.list` cursors up to `EXPORT_MAX_PAGED_MESSAGES` instead of
+ * silently truncating the transcript at a single 200-message page.
+ */
+async function fetchAllMessages(client: OpenCodeClient, sessionID: string): Promise<PagedMessages> {
+  const messages: SessionMessageInfo[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  let capped = false;
+
+  for (;;) {
+    const room = EXPORT_MAX_PAGED_MESSAGES - messages.length;
+    if (room <= 0) {
+      capped = true;
+      break;
+    }
+    const limit = Math.min(EXPORT_FALLBACK_PAGE_SIZE, room);
+    const response = await client.message.list({
+      sessionID,
+      limit,
+      order: "asc",
+      ...(cursor !== undefined ? { cursor } : {}),
+    });
+    const page = Array.isArray(response.data) ? response.data : [];
+    if (page.length === 0) {
+      break;
+    }
+    if (page.length > room) {
+      messages.push(...page.slice(0, room));
+      capped = true;
+      break;
+    }
+    messages.push(...page);
+    const next = response.cursor?.next?.trim();
+    if (next === undefined || next.length === 0 || seenCursors.has(next)) {
+      break;
+    }
+    if (messages.length >= EXPORT_MAX_PAGED_MESSAGES) {
+      capped = true;
+      break;
+    }
+    seenCursors.add(next);
+    cursor = next;
+  }
+
+  return { messages, capped };
+}
+
+function normalizePreviewLimit(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return EXPORT_DEFAULT_PREVIEW_MAX_CHARS;
+  }
+  return Math.max(1, Math.min(Math.floor(value), EXPORT_HARD_PREVIEW_MAX_CHARS));
+}
+
+function truncateAtSafeBoundary(text: string, maxChars: number): string {
+  if (maxChars <= 0) {
+    return "";
+  }
+  let end = Math.min(maxChars, text.length);
+  const lastCodeUnit = text.charCodeAt(end - 1);
+  if (lastCodeUnit >= 0xd800 && lastCodeUnit <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+/** Returns at most `maxPreviewChars` characters, never splitting a surrogate pair. */
+function boundMarkdownPreview(
+  markdown: string,
+  maxPreviewChars: number | undefined,
+  savedToFile: boolean,
+): string {
+  const limit = normalizePreviewLimit(maxPreviewChars);
+  if (markdown.length <= limit) {
+    return markdown;
+  }
+  const suffix = savedToFile
+    ? "\n\n…[preview truncated; full transcript saved to disk]"
+    : "\n\n…[preview truncated]";
+  if (limit <= suffix.length) {
+    return truncateAtSafeBoundary(suffix, limit);
+  }
+  const budget = limit - suffix.length;
+  return `${truncateAtSafeBoundary(markdown, budget)}${suffix}`;
+}
+
+/**
  * Exports a complete OpenCode session transcript as sanitized Markdown.
- * Prefers `client.experimental.session.export` and falls back to `session.get` + `message.list`.
+ * Prefers `client.experimental.session.export` and falls back to a cursor-paginated
+ * `session.get` + `message.list` transcript builder when the experimental API is
+ * missing or fails at runtime.
  */
 export async function exportSessionMarkdown(
   client: OpenCodeClient,
   sessionId: string,
   secrets: readonly (string | undefined)[],
   saveToFile = false,
+  options: ExportSessionOptions = {},
 ): Promise<ExportSessionResult> {
   const sessionID = assertValidSessionId(sessionId);
 
-  let info: SessionInfo;
-  let messages: readonly SessionMessageInfo[];
+  let info: SessionInfo | undefined;
+  let messages: readonly SessionMessageInfo[] = [];
+  let capped = false;
 
   const experimentalExport = client.experimental?.session?.export;
   if (typeof experimentalExport === "function") {
-    const transfer = await experimentalExport({ sessionID });
-    info = transfer.info;
-    messages = transfer.messages;
-  } else {
-    const [sessionInfo, messagesRes] = await Promise.all([
+    try {
+      const transfer = await experimentalExport({ sessionID });
+      if (transfer.info !== undefined && Array.isArray(transfer.messages)) {
+        info = transfer.info;
+        messages = transfer.messages;
+      }
+    } catch {
+      // Runtime failure of the experimental API must never abort the export.
+      info = undefined;
+      messages = [];
+    }
+  }
+
+  if (info === undefined) {
+    const [sessionInfo, paged] = await Promise.all([
       client.session.get({ sessionID }),
-      client.message.list({ sessionID, limit: 200, order: "asc" }),
+      fetchAllMessages(client, sessionID),
     ]);
     info = sessionInfo;
-    messages = messagesRes.data;
+    messages = paged.messages;
+    capped = paged.capped;
   }
 
   const title = info.title?.trim() || "(untitled)";
@@ -67,6 +243,13 @@ export async function exportSessionMarkdown(
     "",
     "---",
   ];
+
+  if (capped) {
+    lines.push(
+      "",
+      `> **Note:** Transcript pagination was capped at ${EXPORT_MAX_PAGED_MESSAGES} messages; older messages are not included.`,
+    );
+  }
 
   if (compact.length === 0) {
     lines.push("", "_No messages in this session._");
@@ -88,14 +271,20 @@ export async function exportSessionMarkdown(
     }
   }
 
-  const markdown = redactSecrets(lines.join("\n"), secrets);
+  const fullMarkdown = redactSecrets(lines.join("\n"), secrets);
   let savedPath: string | undefined;
   if (saveToFile) {
-    const exportsDir = path.join(info.location.directory, ".opencode", "exports");
-    await mkdir(exportsDir, { recursive: true });
-    savedPath = path.join(exportsDir, `opencode-${info.id}.md`);
-    await writeFile(savedPath, markdown, "utf8");
+    const exportsDir = await resolveExportDirectory(info.location.directory);
+    const fileName = `opencode-${sanitizeExportFileId(info.id)}.md`;
+    savedPath = path.join(exportsDir, fileName);
+    await writeFile(savedPath, fullMarkdown, { encoding: "utf8", mode: 0o600 });
   }
+
+  const markdown = boundMarkdownPreview(
+    fullMarkdown,
+    options.maxPreviewChars,
+    savedPath !== undefined,
+  );
 
   return {
     session_id: info.id,

@@ -1,4 +1,5 @@
-import { type LogLevel, redactSecrets } from "./config.js";
+import type { LogLevel } from "./config.js";
+import { redactSecrets } from "./secrets.js";
 
 const LEVEL_PRIORITY: Record<LogLevel, number> = {
   error: 0,
@@ -20,15 +21,12 @@ export interface LoggerOptions {
   readonly write?: (line: string) => void;
 }
 
-const SENSITIVE_KEYS = new Set([
-  "password",
-  "token",
-  "secret",
-  "authorization",
-  "apikey",
-  "api_key",
-  "cookie",
-]);
+const SENSITIVE_KEY_PATTERN =
+  /^(?:password|passwd|token|secret|authorization|(?:x[-_])?api[-_]?key|apikey|cookie|set[-_]?cookie|private[-_]?key|client[-_]?secret|access[-_]?token|refresh[-_]?token)$/i;
+
+function isSensitiveKey(key: string): boolean {
+  return SENSITIVE_KEY_PATTERN.test(key);
+}
 
 function sanitizeMeta(
   value: unknown,
@@ -56,7 +54,7 @@ function sanitizeMeta(
     try {
       const out: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value)) {
-        if (SENSITIVE_KEYS.has(k.toLowerCase())) {
+        if (isSensitiveKey(k)) {
           out[k] = "[REDACTED]";
         } else {
           out[k] = sanitizeMeta(v, secrets, seen);

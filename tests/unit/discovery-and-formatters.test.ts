@@ -37,7 +37,10 @@ describe("discovery", () => {
   it("normalizes wildcard bind addresses to loopback", () => {
     expect(normalizeLoopbackUrl("http://0.0.0.0:49374/")).toBe("http://127.0.0.1:49374");
     expect(normalizeLoopbackUrl("http://[::]:4096")).toBe("http://[::1]:4096");
-    expect(normalizeLoopbackUrl("http://127.0.0.1:4096/")).toBe("http://127.0.0.1:4096");
+    expect(normalizeLoopbackUrl("http://[::ffff:127.0.0.1]:4096/prefix")).toBe(
+      "http://127.0.0.1:4096/prefix",
+    );
+    expect(normalizeLoopbackUrl("http://user:pass@127.0.0.1:4096/")).toBe("http://127.0.0.1:4096");
   });
 
   it("builds Basic auth headers only when password is present", () => {

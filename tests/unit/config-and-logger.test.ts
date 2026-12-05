@@ -1,5 +1,6 @@
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { loadConfig, redactSecrets } from "../../src/config.js";
+import { loadConfig, redactSecrets, SecretRegistry } from "../../src/config.js";
 import { createLogger } from "../../src/logger.js";
 
 describe("loadConfig", () => {
@@ -12,6 +13,8 @@ describe("loadConfig", () => {
     expect(cfg.allowedModels).toEqual([]);
     expect(cfg.blockedModels).toEqual([]);
     expect(cfg.permissionMode).toBe("safe");
+    expect(cfg.allowedRoots).toEqual([]);
+    expect(cfg.allowRemote).toBe(false);
     expect(cfg.promptTimeoutMs).toBe(300_000);
     expect(cfg.maxDiffChars).toBe(12_000);
     expect(cfg.maxMessageChars).toBe(8_000);
@@ -80,6 +83,34 @@ describe("loadConfig", () => {
     expect(cfg.permissionMode).toBe("safe");
     expect(cfg.logLevel).toBe("debug");
   });
+
+  it("parses OPENCODE_ALLOWED_ROOTS and OPENCODE_ALLOW_REMOTE", () => {
+    const cfg = loadConfig({
+      OPENCODE_ALLOWED_ROOTS: " /allowed/one, /allowed/two ",
+      OPENCODE_ALLOW_REMOTE: "TRUE",
+    });
+    expect(cfg.allowedRoots).toEqual([resolve("/allowed/one"), resolve("/allowed/two")]);
+    expect(cfg.allowRemote).toBe(true);
+    expect(loadConfig({ OPENCODE_ALLOW_REMOTE: "off" }).allowRemote).toBe(false);
+    expect(() => loadConfig({ OPENCODE_ALLOW_REMOTE: "sometimes" })).toThrow(/Invalid boolean/);
+  });
+});
+
+describe("SecretRegistry", () => {
+  it("registers, deduplicates, lists and redacts explicit secrets", () => {
+    const registry = new SecretRegistry()
+      .register("short-3")
+      .register("short-3")
+      .register(undefined)
+      .registerMany(["longer-secret-value", "short-3"]);
+
+    expect(registry.list()).toEqual(["short-3", "longer-secret-value"]);
+    const redacted = registry.redact("a short-3 and longer-secret-value and ses_abc");
+    expect(redacted).not.toContain("short-3");
+    expect(redacted).not.toContain("longer-secret-value");
+    expect(redacted).toContain("ses_abc");
+    expect(redacted).toContain("[REDACTED]");
+  });
 });
 
 describe("redactSecrets and createLogger", () => {
@@ -113,5 +144,42 @@ describe("redactSecrets and createLogger", () => {
     expect(lines[0]).not.toContain("raw-password");
     expect(lines[0]).toContain("[REDACTED]");
     expect(lines[0]).toContain("http://127.0.0.1:4096");
+  });
+
+  it("redacts expanded sensitive metadata keys", () => {
+    const lines: string[] = [];
+    const logger = createLogger({
+      level: "info",
+      write: (line) => lines.push(line),
+    });
+
+    logger.info("expanded sensitive metadata", {
+      access_token: "access-token-value",
+      refresh_token: "refresh-token-value",
+      client_secret: "client-secret-value",
+      private_key: "private-key-value",
+      passwd: "passwd-value",
+      "x-api-key": "x-api-key-value",
+      cookie: "cookie-value",
+      "set-cookie": "set-cookie-value",
+      session_id: "ses_test123",
+    });
+
+    expect(lines).toHaveLength(1);
+    const suffix = lines[0]?.slice(lines[0].indexOf("{"));
+    const parsed = JSON.parse(suffix ?? "{}") as Record<string, unknown>;
+    for (const key of [
+      "access_token",
+      "refresh_token",
+      "client_secret",
+      "private_key",
+      "passwd",
+      "x-api-key",
+      "cookie",
+      "set-cookie",
+    ]) {
+      expect(parsed[key]).toBe("[REDACTED]");
+    }
+    expect(parsed["session_id"]).toBe("ses_test123");
   });
 });

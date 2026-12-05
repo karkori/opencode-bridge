@@ -1479,3 +1479,48 @@ describe("OpenCodeBridgeService hardening (Track 7B)", () => {
     expect(result.status).toBe("completed");
   });
 });
+
+describe("OpenCodeBridgeService OPENCODE_ALLOWED_ROOTS containment", () => {
+  it("rejects cwd outside the configured roots and accepts a workspace inside them", async () => {
+    const allowedRoot = await mkdtemp(path.join(tmpdir(), "bridge-allowed-"));
+    const outsideRoot = await mkdtemp(path.join(tmpdir(), "bridge-outside-"));
+
+    try {
+      const listSpy = vi.fn().mockResolvedValue({ data: [], cursor: {} });
+      const createSpy = vi.fn().mockResolvedValue(
+        baseSession({
+          location: { directory: allowedRoot },
+        }),
+      );
+      const fakeClient = {
+        session: {
+          list: listSpy,
+          create: createSpy,
+          active: vi.fn().mockResolvedValue({}),
+        },
+        project: { list: vi.fn().mockResolvedValue([]) },
+        experimental: { job: { list: vi.fn().mockResolvedValue([]) } },
+      } as unknown as OpenCodeClient;
+
+      const service = new OpenCodeBridgeService(
+        loadConfig({ OPENCODE_ALLOWED_ROOTS: allowedRoot }),
+        silentLogger,
+        undefined,
+        { client: fakeClient },
+      );
+
+      await expect(service.listSessions({ cwd: outsideRoot })).rejects.toThrow(
+        /outside the configured OPENCODE_ALLOWED_ROOTS/,
+      );
+      expect(listSpy).not.toHaveBeenCalled();
+
+      const created = await service.createSession({ cwd: allowedRoot });
+      expect(created.session_id).toBe("ses_parent1234");
+      expect(created.cwd.length).toBeGreaterThan(0);
+      expect(createSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      await rm(allowedRoot, { recursive: true, force: true });
+      await rm(outsideRoot, { recursive: true, force: true });
+    }
+  });
+});

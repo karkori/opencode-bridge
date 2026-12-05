@@ -1,4 +1,7 @@
+import { resolve } from "node:path";
 import { z } from "zod";
+
+export { SecretRegistry, redactSecrets } from "./secrets.js";
 
 export const LOG_LEVELS = ["error", "warn", "info", "debug"] as const;
 export type LogLevel = (typeof LOG_LEVELS)[number];
@@ -15,6 +18,8 @@ export interface BridgeConfig {
   readonly allowedModels: readonly string[];
   readonly blockedModels: readonly string[];
   readonly permissionMode: PermissionMode;
+  readonly allowedRoots: readonly string[];
+  readonly allowRemote: boolean;
   readonly promptTimeoutMs: number;
   readonly maxDiffChars: number;
   readonly maxMessageChars: number;
@@ -69,6 +74,8 @@ const envSchema = z.object({
   OPENCODE_ALLOWED_MODELS: z.string().optional(),
   OPENCODE_BLOCKED_MODELS: z.string().optional(),
   OPENCODE_PERMISSION_MODE: z.enum(PERMISSION_MODES).optional(),
+  OPENCODE_ALLOWED_ROOTS: z.string().optional(),
+  OPENCODE_ALLOW_REMOTE: z.string().optional(),
   OPENCODE_PROMPT_TIMEOUT_MS: z.string().optional(),
   OPENCODE_MAX_DIFF_CHARS: z.string().optional(),
   OPENCODE_MAX_MESSAGE_CHARS: z.string().optional(),
@@ -98,6 +105,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     OPENCODE_ALLOWED_MODELS: env["OPENCODE_ALLOWED_MODELS"],
     OPENCODE_BLOCKED_MODELS: env["OPENCODE_BLOCKED_MODELS"],
     OPENCODE_PERMISSION_MODE: normalizeLowercaseOptionalString(env["OPENCODE_PERMISSION_MODE"]),
+    OPENCODE_ALLOWED_ROOTS: env["OPENCODE_ALLOWED_ROOTS"],
+    OPENCODE_ALLOW_REMOTE: env["OPENCODE_ALLOW_REMOTE"],
     OPENCODE_PROMPT_TIMEOUT_MS: env["OPENCODE_PROMPT_TIMEOUT_MS"],
     OPENCODE_MAX_DIFF_CHARS: env["OPENCODE_MAX_DIFF_CHARS"],
     OPENCODE_MAX_MESSAGE_CHARS: env["OPENCODE_MAX_MESSAGE_CHARS"],
@@ -129,6 +138,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     allowedModels: parseCommaList(parsed.OPENCODE_ALLOWED_MODELS),
     blockedModels: parseCommaList(parsed.OPENCODE_BLOCKED_MODELS),
     permissionMode: parsed.OPENCODE_PERMISSION_MODE ?? "safe",
+    allowedRoots: parseCommaList(parsed.OPENCODE_ALLOWED_ROOTS).map((root) => resolve(root)),
+    allowRemote: parseBoolean(parsed.OPENCODE_ALLOW_REMOTE, false),
     promptTimeoutMs: parsePositiveInt(
       parsed.OPENCODE_PROMPT_TIMEOUT_MS,
       "OPENCODE_PROMPT_TIMEOUT_MS",
@@ -152,23 +163,4 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     ),
     logLevel: parsed.OPENCODE_LOG_LEVEL ?? "info",
   };
-}
-
-export function redactSecrets(
-  input: string,
-  secrets: readonly (string | undefined)[] = [],
-): string {
-  let result = input;
-  for (const secret of secrets) {
-    if (secret && secret.length >= 4) {
-      result = result.split(secret).join("[REDACTED]");
-    }
-  }
-  result = result
-    .replace(/(Authorization:\s*(?:Basic|Bearer)\s+)[^\s'",}]+/gi, "$1[REDACTED]")
-    .replace(
-      /("?(?:password|token|authorization|secret)"?\s*[:=]\s*"?)[^",\s}]+/gi,
-      "$1[REDACTED]",
-    );
-  return result;
 }

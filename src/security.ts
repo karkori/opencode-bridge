@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
-import { stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import type { BridgeConfig, PermissionMode } from "./config.js";
 
 export interface ParsedModelRef {
@@ -21,6 +21,10 @@ export interface RuntimePermissionDecision {
   readonly reason: string;
 }
 
+export interface CwdValidationOptions {
+  readonly allowedRoots?: readonly string[];
+}
+
 export const SESSION_ID_PATTERN = /^ses_[A-Za-z0-9_-]{4,128}$/;
 
 export function assertValidSessionId(sessionId: string): string {
@@ -33,22 +37,133 @@ export function assertValidSessionId(sessionId: string): string {
   return trimmed;
 }
 
-export async function resolveAndValidateCwd(cwd: string): Promise<string> {
+function isUncPath(pathValue: string): boolean {
+  if (pathValue.startsWith("\\\\")) return true;
+  return process.platform === "win32" && pathValue.startsWith("//");
+}
+
+function hasWindowsAlternateDataStream(pathValue: string): boolean {
+  if (/^[A-Za-z]:/.test(pathValue)) {
+    // Skip the drive prefix; any remaining colon denotes an NTFS ADS.
+    return pathValue.slice(2).includes(":");
+  }
+  return process.platform === "win32" && pathValue.includes(":");
+}
+
+function isSensitiveDirectory(directoryPath: string): boolean {
+  const segments = directoryPath
+    .split(/[/\\]+/)
+    .filter((segment) => segment.length > 0)
+    .map((segment) => segment.toLowerCase());
+  return segments.some(
+    (segment) => segment === ".ssh" || segment === ".aws" || segment === ".gnupg",
+  );
+}
+
+function comparisonNormalize(value: string): string {
+  return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
+function isPathWithin(childPath: string, rootPath: string): boolean {
+  const child = comparisonNormalize(childPath);
+  const root = comparisonNormalize(rootPath);
+  const rel = relative(root, child);
+  if (rel === "") return true;
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+async function canonicalizeRoot(rootPath: string): Promise<string> {
+  const absolute = resolve(rootPath);
+  try {
+    return await realpath(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+/**
+ * Resolves a user-supplied `cwd` to its canonical real path, rejecting network
+ * shares, NTFS alternate data streams, filesystem roots and — when
+ * `allowedRoots` is configured — paths outside those roots. Symlinks are
+ * followed before the containment check so a link cannot escape the policy.
+ */
+export async function resolveAndValidateCwd(
+  cwd: string,
+  options: CwdValidationOptions | readonly string[] = {},
+): Promise<string> {
   const trimmed = cwd.trim();
   if (trimmed.length === 0) {
     throw new Error("cwd must be a non-empty directory path.");
   }
+  if (isUncPath(trimmed)) {
+    throw new Error("cwd must not be a Windows UNC network path.");
+  }
+  if (hasWindowsAlternateDataStream(trimmed)) {
+    throw new Error(
+      'cwd must not use Windows Alternate Data Streams (":" after the drive prefix).',
+    );
+  }
+
   const absolutePath = resolve(trimmed);
+  if (isUncPath(absolutePath)) {
+    throw new Error("cwd must not be a Windows UNC network path.");
+  }
+  if (hasWindowsAlternateDataStream(absolutePath)) {
+    throw new Error(
+      'cwd must not use Windows Alternate Data Streams (":" after the drive prefix).',
+    );
+  }
+  if (absolutePath === parse(absolutePath).root) {
+    throw new Error(`cwd must be a project directory, not a filesystem root: ${absolutePath}`);
+  }
+
+  try {
+    await lstat(absolutePath);
+  } catch {
+    throw new Error(`Directory does not exist or is not accessible: ${absolutePath}`);
+  }
+
+  let realPath: string;
+  try {
+    realPath = await realpath(absolutePath);
+  } catch {
+    throw new Error(`Directory does not exist or is not accessible: ${absolutePath}`);
+  }
+
+  if (hasWindowsAlternateDataStream(realPath)) {
+    throw new Error(
+      'cwd must not use Windows Alternate Data Streams (":" after the drive prefix).',
+    );
+  }
+
   let info;
   try {
-    info = await stat(absolutePath);
+    info = await stat(realPath);
   } catch {
     throw new Error(`Directory does not exist or is not accessible: ${absolutePath}`);
   }
   if (!info.isDirectory()) {
-    throw new Error(`Path is not a directory: ${absolutePath}`);
+    throw new Error(`Path is not a directory: ${realPath}`);
   }
-  return absolutePath;
+  if (isSensitiveDirectory(realPath)) {
+    throw new Error(`cwd must not point inside a secrets directory: ${realPath}`);
+  }
+
+  const allowedRoots: readonly string[] = Array.isArray(options)
+    ? (options as readonly string[])
+    : ((options as CwdValidationOptions).allowedRoots ?? []);
+  const roots = allowedRoots.filter((root) => root.trim().length > 0);
+  if (roots.length > 0) {
+    const canonicalRoots = await Promise.all(roots.map((root) => canonicalizeRoot(root)));
+    if (!canonicalRoots.some((root) => isPathWithin(realPath, root))) {
+      throw new Error(
+        `cwd "${realPath}" is outside the configured OPENCODE_ALLOWED_ROOTS. ` +
+          `Add the project root to OPENCODE_ALLOWED_ROOTS or choose a workspace inside an allowed root.`,
+      );
+    }
+  }
+
+  return realPath;
 }
 
 /**
@@ -159,9 +274,18 @@ export function resolveEffectivePermissionMode(
   return requested;
 }
 
+// Canonical action vocabulary shared by the static ruleset, session-mode
+// inference and the runtime evaluator. Keeping one table closes the drift that
+// previously let aliases such as `bash`, `write` and `patch` bypass readonly.
+const WRITE_ACTIONS: ReadonlySet<string> = new Set(["edit", "write", "patch"]);
+const EXEC_ACTIONS: ReadonlySet<string> = new Set(["shell", "execute", "bash"]);
+const WRITE_OR_EXEC_ACTIONS: ReadonlySet<string> = new Set([...WRITE_ACTIONS, ...EXEC_ACTIONS]);
+const WILDCARD_RESOURCES: ReadonlySet<string> = new Set(["*", "**"]);
+
 /**
  * Infers whether an existing OpenCode session was created in `readonly` mode
  * from its persisted `permissions` ruleset, so server restarts never downgrade it.
+ * Accepts both `*`/`**` resources and every write/exec action alias.
  */
 export function inferSessionPermissionMode(
   permissions: readonly SessionPermissionRule[] | undefined,
@@ -170,20 +294,15 @@ export function inferSessionPermissionMode(
   if (!permissions || permissions.length === 0) return fallbackMode;
   const deniedWildcards = new Set(
     permissions
-      .filter((r) => r.effect === "deny" && r.resource === "*")
-      .map((r) => r.action.toLowerCase()),
+      .filter((rule) => rule.effect === "deny" && WILDCARD_RESOURCES.has(rule.resource.trim()))
+      .map((rule) => rule.action.trim().toLowerCase()),
   );
-  if (
-    deniedWildcards.has("edit") &&
-    deniedWildcards.has("shell") &&
-    deniedWildcards.has("execute")
-  ) {
-    return "readonly";
-  }
-  return fallbackMode;
+  const deniesWrites = [...WRITE_ACTIONS].some((action) => deniedWildcards.has(action));
+  const deniesExec = [...EXEC_ACTIONS].some((action) => deniedWildcards.has(action));
+  return deniesWrites && deniesExec ? "readonly" : fallbackMode;
 }
 
-const SENSITIVE_RESOURCE_PATTERNS = [
+const SENSITIVE_RESOURCE_PATTERNS: readonly RegExp[] = [
   /(^|[/\\])\.env($|\.(?!example$).*)/i,
   /\.pem$/i,
   /\.key$/i,
@@ -192,9 +311,16 @@ const SENSITIVE_RESOURCE_PATTERNS = [
   /(^|[/\\])\.aws[/\\]credentials$/i,
   /(^|[/\\])\.npmrc$/i,
   /(^|[/\\])\.netrc$/i,
+  /(^|[/\\])\.git-credentials$/i,
 ];
 
-const DANGEROUS_SHELL_PATTERNS = [
+function isSensitiveResourcePath(resource: string): boolean {
+  return (
+    resource.length > 0 && SENSITIVE_RESOURCE_PATTERNS.some((pattern) => pattern.test(resource))
+  );
+}
+
+const DANGEROUS_SHELL_PATTERNS: readonly RegExp[] = [
   /\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+\/(\s|$)/i,
   /\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+\/(\s|$)/i,
   /\bgit\s+push\b[^\n]*(--force|-f)\b/i,
@@ -204,28 +330,83 @@ const DANGEROUS_SHELL_PATTERNS = [
   /:\(\)\s*\{\s*:\|:\s*&\s*\}\s*;/,
 ];
 
-const ALWAYS_BLOCKED_ACTIONS = new Set(["question", "browser"]);
-const WRITE_OR_EXEC_ACTIONS = new Set(["edit", "shell", "execute"]);
+const WINDOWS_DESTRUCTIVE_PATTERNS: readonly RegExp[] = [
+  // del /f /s /q in any flag order (one destructive flag is enough to block).
+  /\bdel(?:\.exe)?\s+(?:(?![\r\n]).)*\/[fsq]\b/i,
+  // rd/rmdir /s targeting a drive root (C:\, D:\ ...).
+  /\b(?:rd|rmdir)(?:\.exe)?\s+(?:(?![\r\n]).)*\/s\b(?:(?![\r\n]).)*\b[a-z]:[\\/]?["']?(?:\s|$)/i,
+  /\b(?:rd|rmdir)(?:\.exe)?\s+(?:(?![\r\n]).)*\b[a-z]:[\\/]?["']?(?:\s|$)(?:(?![\r\n]).)*\/s\b/i,
+  // format C: (any drive letter), including format /q C:
+  /\bformat(?:\.com)?\b(?:(?![\r\n]).)*\b[a-z]:/i,
+  /\bdiskpart(?:\.exe)?\b/i,
+  // Remove-Item -Recurse -Force (and aliases) in either flag order.
+  /\b(?:remove-item|ri|rm)(?:\.exe)?\b(?:(?![\r\n]).)*-recurse\b(?:(?![\r\n]).)*-force\b/i,
+  /\b(?:remove-item|ri|rm)(?:\.exe)?\b(?:(?![\r\n]).)*-force\b(?:(?![\r\n]).)*-recurse\b/i,
+  /\bclear-disk\b/i,
+  /\bbcdedit(?:\.exe)?\b/i,
+];
+
+const SENSITIVE_READ_COMMAND_PATTERN =
+  /(?:^|[;&|()\s`])(?:cat|head|tail|less|more|type|get-content|gc|cp|copy|scp|rsync|tar|zip|gzip|base64|xxd|od|strings|grep|egrep|fgrep|rg|sed|awk|cut|sort|uniq|tr|curl|wget|printenv)(?:\s|$)/i;
+
+const ALWAYS_BLOCKED_ACTIONS: ReadonlySet<string> = new Set(["question", "browser"]);
+
+function splitShellTokens(segment: string): string[] {
+  const matches = segment.match(/"[^"]*"|'[^']*'|[^\s]+/g);
+  if (!matches) return [];
+  return matches
+    .map((token) => token.replace(/^["']|["']$/g, ""))
+    .filter((token) => token.length > 0);
+}
+
+function normalizeShellToken(token: string): string {
+  let candidate = token;
+  if (candidate.startsWith("--")) {
+    const equalsIndex = candidate.indexOf("=");
+    if (equalsIndex !== -1) candidate = candidate.slice(equalsIndex + 1);
+  }
+  if (candidate.startsWith("@")) candidate = candidate.slice(1);
+  return candidate.replace(/^[<("'`]+/, "").replace(/[",;)|`]+$/, "");
+}
+
+function isSensitiveFileReadCommand(command: string): boolean {
+  // printenv dumps the whole process environment and needs no file token.
+  if (/\bprintenv\b/i.test(command)) return true;
+  if (!SENSITIVE_READ_COMMAND_PATTERN.test(command)) return false;
+  for (const segment of command.split(/[;&|\r\n]+/)) {
+    for (const token of splitShellTokens(segment)) {
+      const candidate = normalizeShellToken(token);
+      if (candidate.length > 0 && isSensitiveResourcePath(candidate)) return true;
+    }
+  }
+  return false;
+}
+
+function isDangerousShellCommand(command: string): boolean {
+  return [...DANGEROUS_SHELL_PATTERNS, ...WINDOWS_DESTRUCTIVE_PATTERNS].some((pattern) =>
+    pattern.test(command),
+  );
+}
 
 /**
- * Returns OpenCode's approved system temp directory prefixes (portable across macOS & Linux)
+ * Returns OpenCode's approved system temp directory prefixes (portable across macOS, Linux and Windows)
  * so headless runs can read/write OpenCode's own temp build logs while all other external
  * directories remain denied.
  */
 export function getApprovedTempDirPrefixes(): string[] {
   const roots = new Set<string>();
-  const rawTmp = tmpdir().replace(/\/+$/, "");
+  const rawTmp = tmpdir().replace(/[/\\]+$/, "");
   if (rawTmp.length > 0) {
     roots.add(rawTmp);
     try {
-      roots.add(realpathSync(rawTmp).replace(/\/+$/, ""));
+      roots.add(realpathSync(rawTmp).replace(/[/\\]+$/, ""));
     } catch {
       // ignore if tmpdir cannot be resolved
     }
   }
   roots.add("/tmp");
   try {
-    roots.add(realpathSync("/tmp").replace(/\/+$/, ""));
+    roots.add(realpathSync("/tmp").replace(/[/\\]+$/, ""));
   } catch {
     // ignore on platforms without /tmp
   }
@@ -238,12 +419,31 @@ export function getApprovedTempDirPrefixes(): string[] {
 }
 
 export function isApprovedOpenCodeTempPath(resourcePath: string): boolean {
-  const normalized = resourcePath.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  const trimmed = resourcePath.trim();
+  if (trimmed.length === 0) return false;
+
+  const normalized = trimmed.replace(/\\/g, "/").replace(/\/+$/, "");
   if (normalized.length === 0) return false;
-  if (normalized.includes("..")) return false;
-  return getApprovedTempDirPrefixes().some(
-    (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`),
-  );
+  // Reject traversal segments without rejecting legitimate names like foo..txt.
+  if (normalized.split("/").includes("..")) return false;
+
+  let candidate = normalized;
+  try {
+    // Existing symlinks are resolved so a link inside %TEMP%\opencode cannot
+    // point at an arbitrary external directory.
+    candidate = realpathSync(trimmed).replace(/\\/g, "/").replace(/\/+$/, "");
+  } catch {
+    // Path does not exist yet: keep the lexical form.
+  }
+
+  const normalizedCandidate = comparisonNormalize(candidate);
+  return getApprovedTempDirPrefixes().some((prefix) => {
+    const normalizedPrefix = comparisonNormalize(prefix);
+    return (
+      normalizedCandidate === normalizedPrefix ||
+      normalizedCandidate.startsWith(`${normalizedPrefix}/`)
+    );
+  });
 }
 
 /**
@@ -269,6 +469,15 @@ export function buildSessionPermissions(mode: PermissionMode): SessionPermission
     { action: "read", resource: "*.key", effect: "deny" },
     { action: "read", resource: "*id_rsa*", effect: "deny" },
     { action: "read", resource: "*id_ed25519*", effect: "deny" },
+    { action: "read", resource: "*id_ecdsa*", effect: "deny" },
+    { action: "read", resource: "*.ssh/*", effect: "deny" },
+    { action: "read", resource: "*.ssh", effect: "deny" },
+    { action: "read", resource: "*.aws/*", effect: "deny" },
+    { action: "read", resource: "*.aws", effect: "deny" },
+    { action: "read", resource: "*.aws/credentials", effect: "deny" },
+    { action: "read", resource: "*.npmrc", effect: "deny" },
+    { action: "read", resource: "*.netrc", effect: "deny" },
+    { action: "read", resource: "*.git-credentials", effect: "deny" },
   ];
 
   if (mode === "safe" || mode === "readonly") {
@@ -276,11 +485,9 @@ export function buildSessionPermissions(mode: PermissionMode): SessionPermission
   }
 
   if (mode === "readonly") {
-    rules.push(
-      { action: "edit", resource: "*", effect: "deny" },
-      { action: "shell", resource: "*", effect: "deny" },
-      { action: "execute", resource: "*", effect: "deny" },
-    );
+    for (const action of WRITE_OR_EXEC_ACTIONS) {
+      rules.push({ action, resource: "*", effect: "deny" });
+    }
   }
 
   return rules;
@@ -290,7 +497,7 @@ export function evaluateRuntimePermission(
   request: { readonly action: string; readonly resources: readonly string[] },
   mode: PermissionMode,
 ): RuntimePermissionDecision {
-  const action = request.action.toLowerCase();
+  const action = request.action.trim().toLowerCase();
 
   if (ALWAYS_BLOCKED_ACTIONS.has(action)) {
     return {
@@ -300,20 +507,25 @@ export function evaluateRuntimePermission(
   }
 
   for (const resource of request.resources) {
-    if (SENSITIVE_RESOURCE_PATTERNS.some((pattern) => pattern.test(resource))) {
+    if (isSensitiveResourcePath(resource)) {
       return {
         decision: "reject",
         reason: `Access to sensitive resource "${resource}" is blocked by opencode-bridge security policy.`,
       };
     }
-    if (
-      (action === "shell" || action === "execute") &&
-      DANGEROUS_SHELL_PATTERNS.some((pattern) => pattern.test(resource))
-    ) {
-      return {
-        decision: "reject",
-        reason: `Potentially destructive shell command blocked by opencode-bridge security policy.`,
-      };
+    if (EXEC_ACTIONS.has(action)) {
+      if (isDangerousShellCommand(resource)) {
+        return {
+          decision: "reject",
+          reason: `Potentially destructive shell command blocked by opencode-bridge security policy.`,
+        };
+      }
+      if (isSensitiveFileReadCommand(resource)) {
+        return {
+          decision: "reject",
+          reason: `Shell access to a local secret file is blocked by opencode-bridge security policy.`,
+        };
+      }
     }
   }
 

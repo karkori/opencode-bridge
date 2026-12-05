@@ -12,7 +12,7 @@ import { showToast } from "../../ui/components/toast";
 describe("ui foundation components", () => {
   afterEach(() => {
     closeAllOverlays();
-    document.body.innerHTML = "";
+    document.body.replaceChildren();
   });
 
   it("renders markdown safely without innerHTML and blocks unsafe tags/links", () => {

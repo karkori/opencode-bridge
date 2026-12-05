@@ -25,6 +25,7 @@ export default tseslint.config(
         "error",
         { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
       ],
+      "@typescript-eslint/no-floating-promises": "error",
       "no-console": ["error", { allow: ["error", "warn"] }],
     },
   },
@@ -44,6 +45,30 @@ export default tseslint.config(
       "@typescript-eslint/no-unused-vars": [
         "error",
         { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
+      ],
+      "@typescript-eslint/no-floating-promises": "error",
+      "no-restricted-properties": [
+        "error",
+        {
+          property: "innerHTML",
+          message:
+            "AGENTS.md invariant #7: never assign innerHTML with untrusted content. Build DOM safely via textContent or the ui/dom.ts helpers.",
+        },
+        {
+          property: "outerHTML",
+          message:
+            "AGENTS.md invariant #7: avoid outerHTML string assignment. Use textContent and ui/dom.ts helpers instead.",
+        },
+        {
+          property: "insertAdjacentHTML",
+          message:
+            "AGENTS.md invariant #7: avoid HTML string insertion. Build DOM nodes and insert them with replaceChildren/append.",
+        },
+        {
+          object: "document",
+          property: "write",
+          message: "AGENTS.md invariant #7: document.write is forbidden in the MCP App panel.",
+        },
       ],
     },
   },

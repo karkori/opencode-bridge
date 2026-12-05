@@ -101,7 +101,7 @@ function renderChatFallback(container: HTMLElement): void {
   container.append(
     buildViewHeader({
       title: state.error ? "Session unavailable" : "Loading session…",
-      subtitle: state.error ?? undefined,
+      ...(state.error ? { subtitle: state.error } : {}),
       backLabel: "Back to sessions",
       onBack: goHome,
       titleClassName: "view-header-title chat-fallback-title",

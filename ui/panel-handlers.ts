@@ -1,7 +1,7 @@
 import { applySessionsPayload, extractError, isSessionsPayload, setSyncing, state } from "./state";
 
 export interface ToolResultLike {
-  readonly isError?: boolean;
+  readonly isError?: boolean | undefined;
   readonly content?: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
   readonly structuredContent?: unknown;
 }

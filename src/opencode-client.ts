@@ -169,7 +169,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
   }
 
   async listModels(params: ListModelsParams): Promise<ListModelsResult> {
-    const cwd = params.cwd ? await resolveAndValidateCwd(params.cwd) : process.cwd();
+    const cwd = params.cwd
+      ? await resolveAndValidateCwd(params.cwd, { allowedRoots: this.config.allowedRoots })
+      : process.cwd();
     return this.withClient((client) =>
       listModelsCatalog(client, params, {
         cwd,
@@ -182,7 +184,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
   }
 
   async listSessions(params: ListSessionsParams): Promise<ListSessionsResult> {
-    const cwd = params.cwd ? await resolveAndValidateCwd(params.cwd) : undefined;
+    const cwd = params.cwd
+      ? await resolveAndValidateCwd(params.cwd, { allowedRoots: this.config.allowedRoots })
+      : undefined;
     const limit = params.limit ?? 10;
     const includeArchived = params.include_archived ?? false;
     const cursor = params.cursor?.trim() || undefined;
@@ -236,7 +240,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
   }
 
   async createSession(params: CreateSessionParams): Promise<CreateSessionResult> {
-    const cwd = await resolveAndValidateCwd(params.cwd);
+    const cwd = await resolveAndValidateCwd(params.cwd, {
+      allowedRoots: this.config.allowedRoots,
+    });
     const title = params.title?.trim();
     const explicitTitle = title && title.length > 0 ? title : undefined;
 

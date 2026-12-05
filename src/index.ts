@@ -3,7 +3,8 @@ import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { loadConfig, redactSecrets } from "./config.js";
 import { createLogger } from "./logger.js";
 import { OpenCodeBridgeService } from "./opencode-client.js";
-import { PreferencesStore, resolveDefaultDataDir } from "./preferences.js";
+import { PreferencesStore, resolveDefaultDataDir, resolveLegacyDataDir } from "./preferences.js";
+import { isModelAllowed } from "./security.js";
 import { SERVER_NAME, SERVER_VERSION, createBridgeServer } from "./server.js";
 
 function parseCliDataDir(argv: readonly string[]): string | undefined {
@@ -11,10 +12,22 @@ function parseCliDataDir(argv: readonly string[]): string | undefined {
     const arg = argv[i];
     if (!arg) continue;
     if (arg.startsWith("--data-dir=")) {
-      return arg.slice("--data-dir=".length);
+      const value = arg.slice("--data-dir=".length).trim();
+      if (value.length === 0 || value.startsWith("-")) {
+        throw new Error(
+          `Invalid --data-dir value "${value}". Expected a non-empty directory path.`,
+        );
+      }
+      return value;
     }
-    if (arg === "--data-dir" && argv[i + 1]) {
-      return argv[i + 1];
+    if (arg === "--data-dir") {
+      const value = argv[i + 1]?.trim();
+      if (value === undefined || value.length === 0 || value.startsWith("-")) {
+        throw new Error(
+          "Missing value for --data-dir. Pass --data-dir <path> or --data-dir=<path>.",
+        );
+      }
+      return value;
     }
   }
   return undefined;
@@ -22,7 +35,11 @@ function parseCliDataDir(argv: readonly string[]): string | undefined {
 
 function main(): void {
   const config = loadConfig(process.env);
-  const dataDir = resolveDefaultDataDir(process.env, parseCliDataDir(process.argv.slice(2)));
+  const envDataDir = process.env["OPENCODE_BRIDGE_DATA_DIR"]?.trim();
+  const cliDataDir = parseCliDataDir(process.argv.slice(2));
+  const hasExplicitDataDir =
+    cliDataDir !== undefined || (envDataDir !== undefined && envDataDir.length > 0);
+  const dataDir = resolveDefaultDataDir(process.env, cliDataDir);
   const backendRef: { current?: OpenCodeBridgeService } = {};
 
   const logger = createLogger({
@@ -31,7 +48,10 @@ function main(): void {
       backendRef.current?.getActiveSecrets() ?? (config.password ? [config.password] : []),
   });
 
-  const preferences = new PreferencesStore(dataDir, logger);
+  const preferences = new PreferencesStore(dataDir, logger, {
+    validateModel: (modelSpec) => isModelAllowed(modelSpec, config),
+    ...(hasExplicitDataDir ? {} : { legacyDataDir: resolveLegacyDataDir(process.env) }),
+  });
   const activeBackend = new OpenCodeBridgeService(config, logger, preferences);
   backendRef.current = activeBackend;
 
@@ -51,19 +71,34 @@ function main(): void {
   });
 
   let shuttingDown = false;
-  const shutdown = (signalName: string): void => {
+  const shutdown = (reason: string): void => {
     if (shuttingDown) return;
     shuttingDown = true;
-    logger.info(`Received ${signalName}; shutting down cleanly`);
-    activeBackend.close();
+    logger.info(`Received ${reason}; shutting down cleanly`);
+
+    let failed = false;
+    try {
+      activeBackend.close();
+    } catch (error) {
+      failed = true;
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn("Error while closing backend", {
+        error: redactSecrets(message, activeBackend.getActiveSecrets()),
+      });
+    }
+
     void handle
       .close()
       .catch((error: unknown) => {
-        const msg = error instanceof Error ? error.message : String(error);
-        logger.warn("Error while closing stdio handle", { error: msg });
+        failed = true;
+        const message = error instanceof Error ? error.message : String(error);
+        logger.warn("Error while closing stdio handle", {
+          error: redactSecrets(message, activeBackend.getActiveSecrets()),
+        });
       })
       .finally(() => {
-        process.exit(0);
+        const currentExitCode = typeof process.exitCode === "number" ? process.exitCode : 0;
+        process.exitCode = Math.max(currentExitCode, failed ? 1 : 0);
       });
   };
 
@@ -71,9 +106,9 @@ function main(): void {
   process.once("SIGTERM", () => shutdown("SIGTERM"));
 
   process.on("unhandledRejection", (reason) => {
-    const msg = reason instanceof Error ? reason.message : String(reason);
+    const message = reason instanceof Error ? reason.message : String(reason);
     logger.error("Unhandled promise rejection", {
-      error: redactSecrets(msg, activeBackend.getActiveSecrets()),
+      error: redactSecrets(message, activeBackend.getActiveSecrets()),
     });
   });
 
@@ -81,9 +116,18 @@ function main(): void {
     logger.error("Uncaught exception", {
       error: redactSecrets(error.message, activeBackend.getActiveSecrets()),
     });
-    activeBackend.close();
-    process.exit(1);
+    process.exitCode = 1;
+    shutdown("uncaughtException");
   });
 }
 
-main();
+try {
+  main();
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error);
+  const startupLogger = createLogger({ level: "error" });
+  startupLogger.error("Failed to start opencode-bridge", {
+    error: redactSecrets(message, [process.env["OPENCODE_PASSWORD"]]),
+  });
+  process.exitCode = 1;
+}

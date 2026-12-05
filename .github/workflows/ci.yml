@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }} / Node ${{ matrix.node-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node-version: [20, 22, 24]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck (Node + strict UI)
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Format check
+        run: npm run format:check
+
+      - name: Build plugin bundle
+        run: npm run build
+
+      # Runs backend unit tests, UI tests and the bundled stdio smoke test on
+      # Linux, macOS and Windows. Coverage thresholds are opt-in via --coverage.
+      - name: Unit, UI and bundled stdio smoke tests
+        run: npm test
+
+      - name: Verify version sync and build artifacts
+        shell: bash
+        run: |
+          node -e '
+          const fs = require("node:fs");
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const plugin = JSON.parse(fs.readFileSync("dist/plugin/plugin.json", "utf8"));
+          if (plugin.version !== pkg.version) {
+            console.error(`Version mismatch: package.json=${pkg.version} dist/plugin/plugin.json=${plugin.version}`);
+            process.exit(1);
+          }
+          const artifacts = ["dist/plugin/dist/panel.html", "dist/plugin/dist/server.mjs"];
+          for (const file of artifacts) {
+            if (!fs.existsSync(file)) {
+              console.error(`Missing build artifact: ${file}`);
+              process.exit(1);
+            }
+            const { size } = fs.statSync(file);
+            if (size === 0) {
+              console.error(`Empty build artifact: ${file}`);
+              process.exit(1);
+            }
+            console.log(`OK ${file} (${size} bytes)`);
+          }
+          console.log(`OK version sync: ${pkg.version}`);
+          '
+
+      # The agy CLI is not pre-installed on GitHub-hosted runners, so plugin
+      # validation is best-effort and must never fail the pipeline.
+      - name: Validate plugin manifest (optional, requires agy CLI)
+        shell: bash
+        run: |
+          if command -v agy >/dev/null 2>&1; then
+            npm run validate:plugin
+          else
+            echo "::notice title=agy CLI unavailable::Skipping 'agy plugin validate --strict' because the agy CLI is not installed on this runner."
+          fi

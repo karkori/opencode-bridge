@@ -2,6 +2,31 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
+## [0.5.0] — 2026-12-05
+
+### Added
+
+- **Unified secret registry (`src/secrets.ts`):** explicit secrets (including short, JSON-escaped, URL- and form-encoded variants), URL userinfo, Basic/Bearer headers, `x-api-key`/`cookie`/`set-cookie`, and common credential shapes (`sk-`, `ghp_`, `github_pat_`, `AKIA`/`ASIA`, Slack, JWT, PEM blocks) are redacted across discovery, logs, diffs, timelines, handoffs, exports and the permission waiter.
+- **Workspace containment (`OPENCODE_ALLOWED_ROOTS`):** every `cwd` accepted by `opencode_list_models`, `opencode_list_sessions` and `opencode_create_session` is canonicalized with `realpath` and must resolve inside a configured root; symlinks cannot escape containment.
+- **Remote discovery policy (`OPENCODE_ALLOW_REMOTE`):** loopback-only by default; non-loopback hosts require explicit opt-in and `https://`. URL userinfo is stripped before logging or headers, `service.json` reads are size-capped and validated with a real `/api/info` probe.
+- **OS-native durable defaults:** `%LOCALAPPDATA%\opencode-bridge` on Windows, `~/Library/Application Support/opencode-bridge` on macOS, and `$XDG_STATE_HOME/opencode-bridge` on Linux (standalone runs), with non-destructive migration from `~/.local/state/opencode-bridge`.
+- **Multi-OS CI:** GitHub Actions matrix (`windows-latest`, `macos-latest`, `ubuntu-latest` × Node 20/22/24) runs typecheck, lint, format check, build, unit/UI/stdio smoke tests, version/artifact checks and optional `agy plugin validate --strict`.
+- **Critical-path coverage:** `waiter.ts` edge cases, `handoff.ts`, `export.ts`, `jobs.ts`, `models.ts`, `ui-resource.ts`, `ui/api/*` polling/races, the navigation router, and expanded bundled stdio smoke assertions.
+
+### Changed
+
+- **Headless hardening (`src/security.ts`):** one canonical action vocabulary (`bash`, `write`, `patch`, `**`) shared by the permission ruleset, `readonly` inference and the runtime evaluator; sensitive-file read detection (`cat .env`, `printenv`, `curl -d @.env`, `.npmrc`, `.aws/credentials`, `.git-credentials`) and Windows destructive-command blocking (`del /f/s/q`, `rd /s`, `format`, `diskpart`, `Remove-Item -Recurse -Force`, `Clear-Disk`, `bcdedit`).
+- **Atomic preferences writes:** temp file + `fsync` + rename with `EPERM`/`EBUSY` backoff, temporary cleanup on failure, `schema_version`, `0600`/`0700` modes and mtime caching.
+- **Strict TS/ESLint:** UI tsconfig aligned with Node (`exactOptionalPropertyTypes`, `noImplicitOverride`, `noFallthroughCasesInSwitch`, `verbatimModuleSyntax`), `no-floating-promises`, `no-restricted-properties` banning `innerHTML`/`outerHTML`/`insertAdjacentHTML`/`document.write`, and opt-in coverage thresholds (70% lines/functions/statements, 60% branches).
+- **Export & panel safety:** export filenames sanitized, `.opencode/exports` checked with `realpath` against symlink escapes, full cursor pagination fallback, bounded Markdown preview; the panel resource declares empty CSP domains, caps HTML at 5 MB, rejects symlinks and falls back safely.
+- **Persisted model policy:** `default_model` is revalidated against `OPENCODE_ALLOWED_MODELS` / `OPENCODE_BLOCKED_MODELS` when `preferences.json` loads and dropped with a warning if no longer permitted.
+- **Release versioning:** `0.5.0` is injected from `package.json` into `server.mjs` and `panel.html`; `plugin/plugin.json` and `package-lock.json` stay in sync.
+
+### Fixed
+
+- **Windows first-class hardening:** drive-letter case comparison, NTFS alternate data stream rejection, UNC rejection, long-path-safe `realpath` handling, `%LOCALAPPDATA%` state resolution, and clean stdio shutdown using `process.exitCode` instead of relying on POSIX `SIGTERM` semantics.
+- **Discovery/export robustness:** stale `service.json` registrations are never reported as running, malformed/oversized JSON is ignored, and export pagination no longer silently truncates a transcript at one page.
+
 ## [0.4.0] — 2026-12-05
 
 ### Added

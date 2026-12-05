@@ -1,14 +1,21 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import type * as FsPromises from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import { createLogger } from "../../src/logger.js";
-import { PreferencesStore, resolveDefaultDataDir } from "../../src/preferences.js";
+import {
+  PreferencesStore,
+  resolveDefaultDataDir,
+  resolveLegacyDataDir,
+} from "../../src/preferences.js";
+import { isModelAllowed } from "../../src/security.js";
 
 const fsState = vi.hoisted(() => ({
   readFileError: undefined as NodeJS.ErrnoException | undefined,
+  renameErrors: [] as NodeJS.ErrnoException[],
+  renameCalls: 0,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -19,35 +26,104 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       if (fsState.readFileError !== undefined) throw fsState.readFileError;
       return actual.readFile(...args);
     },
+    rename: async (...args: Parameters<typeof actual.rename>) => {
+      fsState.renameCalls += 1;
+      const nextError = fsState.renameErrors.shift();
+      if (nextError !== undefined) throw nextError;
+      return actual.rename(...args);
+    },
   };
 });
 
 const silentLogger = createLogger({ level: "error", write: () => undefined });
 const tempDirs: string[] = [];
 
+function errnoError(code: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`${code}: simulated filesystem lock`), { code });
+}
+
+async function makeTempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "oc-bridge-prefs-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+async function readPersisted(dir: string): Promise<Record<string, unknown>> {
+  return JSON.parse(await readFile(join(dir, "preferences.json"), "utf8")) as Record<
+    string,
+    unknown
+  >;
+}
+
 afterEach(async () => {
   fsState.readFileError = undefined;
+  fsState.renameErrors = [];
+  fsState.renameCalls = 0;
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) await rm(dir, { recursive: true, force: true });
   }
 });
 
-describe("PreferencesStore", () => {
-  it("resolves data dir from env override, CLI arg, or XDG fallback", () => {
-    expect(resolveDefaultDataDir({ OPENCODE_BRIDGE_DATA_DIR: "/custom/env" }, "/custom/cli")).toBe(
-      "/custom/env",
+describe("resolveDefaultDataDir", () => {
+  it("resolves explicit env/CLI overrides, expands ~, and resolves relative paths", () => {
+    const home = homedir();
+    expect(
+      resolveDefaultDataDir({ OPENCODE_BRIDGE_DATA_DIR: "/custom/env" }, "/custom/cli", "linux"),
+    ).toBe(resolve("/custom/env"));
+    expect(resolveDefaultDataDir({}, "/custom/cli", "linux")).toBe(resolve("/custom/cli"));
+    expect(
+      resolveDefaultDataDir({ OPENCODE_BRIDGE_DATA_DIR: "/custom/env" }, undefined, "linux"),
+    ).toBe(resolve("/custom/env"));
+
+    expect(
+      resolveDefaultDataDir({ OPENCODE_BRIDGE_DATA_DIR: "~/bridge-data" }, undefined, "linux"),
+    ).toBe(join(home, "bridge-data"));
+    expect(resolveDefaultDataDir({}, "~/cli-data", "linux")).toBe(join(home, "cli-data"));
+    expect(resolveDefaultDataDir({}, "relative/prefs", "linux")).toBe(resolve("relative/prefs"));
+  });
+
+  it("uses OS-native defaults for Windows, macOS, and Linux", () => {
+    const home = homedir();
+    const localAppData = join(home, "AppData", "Local");
+    const roamingAppData = join(home, "AppData", "Roaming");
+
+    expect(resolveDefaultDataDir({ LOCALAPPDATA: localAppData }, undefined, "win32")).toBe(
+      join(localAppData, "opencode-bridge"),
     );
-    expect(resolveDefaultDataDir({}, "/custom/cli")).toBe("/custom/cli");
-    expect(resolveDefaultDataDir({ OPENCODE_BRIDGE_DATA_DIR: "/custom/env" })).toBe("/custom/env");
-    expect(resolveDefaultDataDir({ XDG_STATE_HOME: "/xdg/state" })).toBe(
-      join("/xdg/state", "opencode-bridge"),
+    expect(resolveDefaultDataDir({ APPDATA: roamingAppData }, undefined, "win32")).toBe(
+      join(roamingAppData, "opencode-bridge"),
+    );
+    expect(resolveDefaultDataDir({}, undefined, "win32")).toBe(
+      join(home, "AppData", "Local", "opencode-bridge"),
+    );
+
+    expect(resolveDefaultDataDir({}, undefined, "darwin")).toBe(
+      join(home, "Library", "Application Support", "opencode-bridge"),
+    );
+    expect(resolveDefaultDataDir({ XDG_STATE_HOME: "/xdg/state" }, undefined, "darwin")).toBe(
+      join(home, "Library", "Application Support", "opencode-bridge"),
+    );
+
+    expect(resolveDefaultDataDir({ XDG_STATE_HOME: "/xdg/state" }, undefined, "linux")).toBe(
+      join(resolve("/xdg/state"), "opencode-bridge"),
+    );
+    expect(resolveDefaultDataDir({}, undefined, "linux")).toBe(
+      join(home, ".local", "state", "opencode-bridge"),
     );
   });
 
+  it("resolves the legacy state directory used for non-destructive migration", () => {
+    expect(resolveLegacyDataDir({ XDG_STATE_HOME: "/xdg/state" })).toBe(
+      join(resolve("/xdg/state"), "opencode-bridge"),
+    );
+    expect(resolveLegacyDataDir({})).toBe(join(homedir(), ".local", "state", "opencode-bridge"));
+  });
+});
+
+describe("PreferencesStore", () => {
   it("persists and reloads pinned model, effort variant, agent, and permission mode", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "oc-bridge-prefs-"));
-    tempDirs.push(dir);
+    const dir = await makeTempDir();
 
     const cfg = loadConfig({
       OPENCODE_ALLOWED_MODELS: "github-copilot/*",
@@ -88,8 +164,7 @@ describe("PreferencesStore", () => {
   });
 
   it("rejects blocked models and permission escalation", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "oc-bridge-prefs-"));
-    tempDirs.push(dir);
+    const dir = await makeTempDir();
 
     const cfg = loadConfig({
       OPENCODE_BLOCKED_MODELS: "github-copilot/gpt-4*",
@@ -107,8 +182,7 @@ describe("PreferencesStore", () => {
   });
 
   it("reloads external changes when mtimeMs changes and serializes concurrent updates", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "oc-bridge-prefs-"));
-    tempDirs.push(dir);
+    const dir = await makeTempDir();
     const cfg = loadConfig({ OPENCODE_PERMISSION_MODE: "safe" });
 
     const store1 = new PreferencesStore(dir, silentLogger);
@@ -148,14 +222,160 @@ describe("PreferencesStore", () => {
     expect(withPresets.prompt_presets).toHaveLength(1);
     expect((await store2.load()).prompt_presets?.[0]?.label).toBe("Lint check");
   });
+
+  it("writes schema_version: 1 and still reads legacy files without it", async () => {
+    const dir = await makeTempDir();
+    const cfg = loadConfig({ OPENCODE_PERMISSION_MODE: "safe" });
+    const store = new PreferencesStore(dir, silentLogger);
+
+    await store.update({ default_agent: "build" }, cfg);
+    const persisted = await readPersisted(dir);
+    expect(persisted["schema_version"]).toBe(1);
+    expect(persisted["default_agent"]).toBe("build");
+
+    // Legacy file shape (no schema_version) remains readable.
+    await writeFile(
+      join(dir, "preferences.json"),
+      `${JSON.stringify({ default_model: "opencode-go/deepseek-v4.1-flash" })}\n`,
+      "utf8",
+    );
+    const reloaded = await new PreferencesStore(dir, silentLogger).load();
+    expect(reloaded.default_model).toBe("opencode-go/deepseek-v4.1-flash");
+  });
+
+  it("migrates legacy ~/.local/state preferences when the OS-native file is absent", async () => {
+    const primaryDir = await makeTempDir();
+    const legacyDir = await makeTempDir();
+    await mkdir(legacyDir, { recursive: true });
+    await writeFile(
+      join(legacyDir, "preferences.json"),
+      `${JSON.stringify({
+        default_model: "github-copilot/gemini-4-neon",
+        default_agent: "legacy-agent",
+      })}\n`,
+      "utf8",
+    );
+
+    const migrated = await new PreferencesStore(primaryDir, silentLogger, {
+      legacyDataDir: legacyDir,
+      renameRetryDelaysMs: [0, 0, 0, 0],
+    }).load();
+
+    expect(migrated.default_model).toBe("github-copilot/gemini-4-neon");
+    expect(migrated.default_agent).toBe("legacy-agent");
+    const primaryRaw = await readPersisted(primaryDir);
+    expect(primaryRaw["schema_version"]).toBe(1);
+    expect(primaryRaw["default_agent"]).toBe("legacy-agent");
+
+    // Non-destructive: the legacy file is still present after migration.
+    const legacyRaw = await readFile(join(legacyDir, "preferences.json"), "utf8");
+    expect(legacyRaw).toContain("legacy-agent");
+  });
+
+  it("prefers an existing primary file over legacy defaults", async () => {
+    const primaryDir = await makeTempDir();
+    const legacyDir = await makeTempDir();
+    await writeFile(
+      join(primaryDir, "preferences.json"),
+      `${JSON.stringify({ default_agent: "primary-agent" })}\n`,
+      "utf8",
+    );
+    await writeFile(
+      join(legacyDir, "preferences.json"),
+      `${JSON.stringify({ default_agent: "legacy-agent" })}\n`,
+      "utf8",
+    );
+
+    const loaded = await new PreferencesStore(primaryDir, silentLogger, {
+      legacyDataDir: legacyDir,
+    }).load();
+    expect(loaded.default_agent).toBe("primary-agent");
+  });
+
+  it("retries transient EPERM/EBUSY rename failures with backoff", async () => {
+    const dir = await makeTempDir();
+    const cfg = loadConfig({ OPENCODE_PERMISSION_MODE: "safe" });
+    const store = new PreferencesStore(dir, silentLogger, {
+      renameRetryDelaysMs: [0, 0, 0, 0],
+    });
+
+    fsState.renameErrors = [errnoError("EPERM"), errnoError("EBUSY")];
+    const updated = await store.update({ default_agent: "build" }, cfg);
+
+    expect(updated.default_agent).toBe("build");
+    expect(fsState.renameCalls).toBe(3);
+    expect((await readPersisted(dir))["schema_version"]).toBe(1);
+    const leftovers = (await readdir(dir)).filter((name) => name.includes(".tmp."));
+    expect(leftovers).toEqual([]);
+  });
+
+  it("cleans up the temp file when rename keeps failing", async () => {
+    const dir = await makeTempDir();
+    const cfg = loadConfig({ OPENCODE_PERMISSION_MODE: "safe" });
+    const store = new PreferencesStore(dir, silentLogger, {
+      renameRetryDelaysMs: [0, 0, 0, 0],
+    });
+
+    fsState.renameErrors = [
+      errnoError("EPERM"),
+      errnoError("EPERM"),
+      errnoError("EPERM"),
+      errnoError("EPERM"),
+      errnoError("EPERM"),
+    ];
+
+    await expect(store.update({ default_agent: "build" }, cfg)).rejects.toMatchObject({
+      code: "EPERM",
+    });
+    expect(fsState.renameCalls).toBe(5);
+    const leftovers = (await readdir(dir)).filter((name) => name.includes(".tmp."));
+    expect(leftovers).toEqual([]);
+    await expect(readFile(join(dir, "preferences.json"), "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("revalidates a persisted default_model against the current model policy", async () => {
+    const dir = await makeTempDir();
+    const cfg = loadConfig({ OPENCODE_BLOCKED_MODELS: "github-copilot/gpt-4*" });
+    await writeFile(
+      join(dir, "preferences.json"),
+      `${JSON.stringify({
+        default_model: "github-copilot/gpt-4o",
+        default_agent: "build",
+      })}\n`,
+      "utf8",
+    );
+
+    const store = new PreferencesStore(dir, silentLogger, {
+      validateModel: (modelSpec) => isModelAllowed(modelSpec, cfg),
+    });
+    const loaded = await store.load();
+    expect(loaded.default_model).toBeUndefined();
+    expect(loaded.default_agent).toBe("build");
+
+    // Revalidation is non-destructive: the persisted file is not rewritten on read.
+    const raw = await readFile(join(dir, "preferences.json"), "utf8");
+    expect(raw).toContain("github-copilot/gpt-4o");
+
+    // An allowed model is preserved.
+    await writeFile(
+      join(dir, "preferences.json"),
+      `${JSON.stringify({ default_model: "opencode-go/deepseek-v4.1-flash" })}\n`,
+      "utf8",
+    );
+    const allowedStore = new PreferencesStore(dir, silentLogger, {
+      validateModel: (modelSpec) => isModelAllowed(modelSpec, cfg),
+    });
+    expect((await allowedStore.load()).default_model).toBe("opencode-go/deepseek-v4.1-flash");
+  });
 });
 
 describe("PreferencesStore transient filesystem errors", () => {
   it.each(["EBUSY", "EACCES", "EPERM", "EMFILE"] as const)(
     "propagates %s instead of wiping persisted defaults",
     async (code) => {
-      const dir = await mkdtemp(join(tmpdir(), "oc-bridge-prefs-"));
-      tempDirs.push(dir);
+      const dir = await makeTempDir();
       const cfg = loadConfig({ OPENCODE_PERMISSION_MODE: "safe" });
 
       const seed = new PreferencesStore(dir, silentLogger);
@@ -164,7 +384,7 @@ describe("PreferencesStore transient filesystem errors", () => {
         cfg,
       );
 
-      fsState.readFileError = Object.assign(new Error(`${code}: transient lock`), { code });
+      fsState.readFileError = errnoError(code);
 
       const locked = new PreferencesStore(dir, silentLogger);
       await expect(locked.load()).rejects.toMatchObject({ code });
