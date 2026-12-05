@@ -380,7 +380,7 @@ describe("readLiveStatusSync and formatLiveStatusSystemMessage", () => {
     expect(formatLiveStatusSystemMessage(read, { nowMs: now })).toContain("ses_bom");
   });
 
-  it("formats active sessions plus only recently completed ones, within 3 lines", async () => {
+  it("formats only actively running sessions by default, within 3 lines", async () => {
     const dir = await makeTempDir();
     const now = Date.now();
 
@@ -416,9 +416,8 @@ describe("readLiveStatusSync and formatLiveStatusSystemMessage", () => {
       }),
     });
 
-    const message = formatLiveStatusSystemMessage(readLiveStatusSync(dir, { nowMs: now }), {
-      nowMs: now,
-    });
+    const snapshot = readLiveStatusSync(dir, { nowMs: now });
+    const message = formatLiveStatusSystemMessage(snapshot, { nowMs: now });
 
     expect(message).toBeDefined();
     expect(message).toContain("[OpenCode live status]");
@@ -428,11 +427,56 @@ describe("readLiveStatusSync and formatLiveStatusSystemMessage", () => {
     expect(message).toContain("running · testing");
     expect(message).toContain("Step 4 · vitest");
     expect(message).toContain("$0.02");
-    expect(message).toContain("ses_done");
+    expect(message).not.toContain("ses_done");
     expect(message).not.toContain("ses_old_done");
     expect(message).not.toContain("ses_stale_run");
     expect(message?.split("\n").length).toBeLessThanOrEqual(3);
     expect(message?.length).toBeLessThanOrEqual(MAX_LIVE_STATUS_MESSAGE_LENGTH);
+
+    const withTerminal = formatLiveStatusSystemMessage(snapshot, {
+      nowMs: now,
+      includeTerminal: true,
+    });
+    expect(withTerminal).toContain("ses_done");
+    expect(withTerminal).not.toContain("ses_old_done");
+  });
+
+  it("returns undefined when only completed, failed, or interrupted sessions remain", async () => {
+    const dir = await makeTempDir();
+    const now = Date.now();
+
+    await writeSnapshotFile(dir, {
+      ses_done: makeEntry({
+        session_id: "ses_done",
+        status: "completed",
+        updated_at: iso(now - 60_000),
+        completed_at: iso(now - 60_000),
+      }),
+      ses_failed: makeEntry({
+        session_id: "ses_failed",
+        status: "failed",
+        updated_at: iso(now - 30_000),
+        completed_at: iso(now - 30_000),
+      }),
+      ses_interrupted: makeEntry({
+        session_id: "ses_interrupted",
+        status: "interrupted",
+        updated_at: iso(now - 15_000),
+        completed_at: iso(now - 15_000),
+      }),
+    });
+
+    const snapshot = readLiveStatusSync(dir, { nowMs: now });
+    // Terminal states remain persisted; only the PreInvocation view ignores them.
+    expect(snapshot.sessions["ses_done"]?.status).toBe("completed");
+    expect(snapshot.sessions["ses_failed"]?.status).toBe("failed");
+    expect(snapshot.sessions["ses_interrupted"]?.status).toBe("interrupted");
+    expect(snapshot.sessions["ses_done"]?.completed_at).toBeDefined();
+
+    expect(formatLiveStatusSystemMessage(snapshot, { nowMs: now })).toBeUndefined();
+    expect(
+      formatLiveStatusSystemMessage(snapshot, { nowMs: now, includeTerminal: true }),
+    ).toBeDefined();
   });
 
   it("does not duplicate elapsed/cost suffixes already embedded in latest_milestone", async () => {
@@ -459,9 +503,11 @@ describe("readLiveStatusSync and formatLiveStatusSystemMessage", () => {
       }),
     });
 
-    const message = formatLiveStatusSystemMessage(readLiveStatusSync(dir, { nowMs: now }), {
+    const snapshot = readLiveStatusSync(dir, { nowMs: now });
+    const message = formatLiveStatusSystemMessage(snapshot, {
       nowMs: now,
       maxLines: 3,
+      includeTerminal: true,
     });
     expect(message).toBeDefined();
     const lines = message?.split("\n") ?? [];
@@ -473,6 +519,10 @@ describe("readLiveStatusSync and formatLiveStatusSystemMessage", () => {
     expect(completedLine).not.toContain("(updated");
     expect(completedLine).not.toContain("· 8s");
     expect(completedLine.match(/\$0\.00/g)).toHaveLength(1);
+
+    const defaultMessage = formatLiveStatusSystemMessage(snapshot, { nowMs: now, maxLines: 3 });
+    expect(defaultMessage).toContain("ses_dup_run");
+    expect(defaultMessage).not.toContain("ses_dup_done");
   });
 
   it("caps output lines and total message length", async () => {
@@ -527,9 +577,36 @@ describe("readLiveStatusSync and formatLiveStatusSystemMessage", () => {
 });
 
 describe("PreInvocation hook", () => {
-  it("returns {} when there is nothing active or recently completed", async () => {
+  it("returns {} when no session is actively running", async () => {
     const dir = await makeTempDir();
     expect(buildPreInvocationOutput(dir)).toEqual({});
+  });
+
+  it("returns {} when only completed, failed, or interrupted sessions remain", async () => {
+    const dir = await makeTempDir();
+    const now = Date.now();
+    await writeSnapshotFile(dir, {
+      ses_done: makeEntry({
+        session_id: "ses_done",
+        status: "completed",
+        updated_at: iso(now - 60_000),
+        completed_at: iso(now - 60_000),
+      }),
+      ses_failed: makeEntry({
+        session_id: "ses_failed",
+        status: "failed",
+        updated_at: iso(now - 30_000),
+        completed_at: iso(now - 30_000),
+      }),
+      ses_interrupted: makeEntry({
+        session_id: "ses_interrupted",
+        status: "interrupted",
+        updated_at: iso(now - 10_000),
+        completed_at: iso(now - 10_000),
+      }),
+    });
+
+    expect(buildPreInvocationOutput(dir, { nowMs: now })).toEqual({});
   });
 
   it("returns the exact nested injectSteps/systemMessage contract when active", async () => {
@@ -565,7 +642,7 @@ describe("PreInvocation hook", () => {
     expect(buildPreInvocationOutput(dir)).toEqual({});
   });
 
-  it("writes compact JSON for idle, active, invalid-stdin, and corrupt-file CLI runs", async () => {
+  it("writes compact JSON for idle, active, terminal-only, invalid-stdin, and corrupt-file CLI runs", async () => {
     const dir = await makeTempDir();
     const now = Date.now();
 
@@ -593,6 +670,28 @@ describe("PreInvocation hook", () => {
     const activeOutput = parseOutput(activeStdout.text());
     expect(activeOutput.injectSteps).toHaveLength(1);
     expect(activeOutput.injectSteps?.[0]?.systemMessage.systemMessage).toContain("ses_cli");
+
+    await writeSnapshotFile(dir, {
+      ses_cli_done: makeEntry({
+        session_id: "ses_cli_done",
+        status: "completed",
+        updated_at: iso(now - 5_000),
+        completed_at: iso(now - 5_000),
+      }),
+      ses_cli_failed: makeEntry({
+        session_id: "ses_cli_failed",
+        status: "failed",
+        updated_at: iso(now - 5_000),
+        completed_at: iso(now - 5_000),
+      }),
+    });
+    const terminalStdout = new MemoryWritable();
+    await runPreInvocationCli({
+      env: { PLUGIN_DATA: dir },
+      stdin: Readable.from(["{}"]),
+      stdout: terminalStdout,
+    });
+    expect(terminalStdout.text()).toBe("{}\n");
 
     await writeFile(join(dir, LIVE_STATUS_FILE_NAME), "{corrupt", "utf8");
     const corruptStdout = new MemoryWritable();

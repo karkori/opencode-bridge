@@ -90,6 +90,11 @@ export interface ReadLiveStatusSyncOptions {
 export interface FormatLiveStatusOptions {
   readonly nowMs?: number;
   readonly ttlMs?: number;
+  /**
+   * Also include recently completed/failed/interrupted sessions.
+   * Default: false — the PreInvocation hook only injects actively running work.
+   */
+  readonly includeTerminal?: boolean;
   readonly recentCompletedWindowMs?: number;
   /** Maximum total lines in the injected message (default: 3). */
   readonly maxLines?: number;
@@ -491,7 +496,10 @@ function describeHeader(runningCount: number, completedCount: number): string {
 
 /**
  * Builds the concise (1–3 line, ≤600 character) system message injected before
- * an Antigravity turn. Returns `undefined` when no session is active or recent.
+ * an Antigravity turn. By default it only reports actively `running` sessions
+ * and returns `undefined` when none are active, even if terminal
+ * (completed/failed/interrupted) entries are still persisted. Pass
+ * `includeTerminal: true` to opt into the recent-terminal view.
  */
 export function formatLiveStatusSystemMessage(
   snapshot: LiveStatusSnapshot,
@@ -512,14 +520,19 @@ export function formatLiveStatusSystemMessage(
   const running = entries
     .filter((entry) => entry.status === "running" && entryFreshnessMs(entry) >= activeCutoff)
     .sort((a, b) => entryFreshnessMs(b) - entryFreshnessMs(a));
-  const completed = entries
-    .filter(
-      (entry) =>
-        entry.status !== "running" &&
-        entryStatusTimestampMs(entry) >= completedCutoff &&
-        entryStatusTimestampMs(entry) >= activeCutoff,
-    )
-    .sort((a, b) => entryStatusTimestampMs(b) - entryStatusTimestampMs(a));
+  if (running.length === 0 && options.includeTerminal !== true) return undefined;
+
+  const completed =
+    options.includeTerminal === true
+      ? entries
+          .filter(
+            (entry) =>
+              entry.status !== "running" &&
+              entryStatusTimestampMs(entry) >= completedCutoff &&
+              entryStatusTimestampMs(entry) >= activeCutoff,
+          )
+          .sort((a, b) => entryStatusTimestampMs(b) - entryStatusTimestampMs(a))
+      : [];
 
   const ordered = [...running, ...completed];
   if (ordered.length === 0) return undefined;

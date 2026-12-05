@@ -2,7 +2,7 @@
  * Ultra-fast Antigravity `PreInvocation` hook.
  *
  * Contract (stdout JSON):
- * - `{}` when nothing is active or recently completed.
+ * - `{}` when no session is actively running.
  * - `{ "injectSteps": [{ "systemMessage": { "systemMessage": "..." } }] }` otherwise.
  *
  * The hook deliberately imports only the lightweight synchronous reader and
@@ -42,7 +42,8 @@ export interface RunPreInvocationCliOptions {
 
 /**
  * Pure builder shared by the CLI entrypoint and unit tests.
- * Returns `{}` when the snapshot has no active or recently completed session.
+ * Returns `{}` immediately when the snapshot has no actively running session,
+ * including when it only holds completed/failed/interrupted entries.
  */
 export function buildPreInvocationOutput(
   dataDir: string,
@@ -51,6 +52,10 @@ export function buildPreInvocationOutput(
   const snapshot = readLiveStatusSync(dataDir, {
     ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
   });
+  const hasRunningSession = Object.values(snapshot.sessions).some(
+    (entry) => entry.status === "running",
+  );
+  if (!hasRunningSession) return {};
   const message = formatLiveStatusSystemMessage(snapshot, {
     ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
   });

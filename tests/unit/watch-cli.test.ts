@@ -872,7 +872,7 @@ describe.skipIf(!bundlesExist)("compiled `server.mjs watch` (run `npm run build`
 });
 
 describe.skipIf(!bundlesExist)("compiled PreInvocation hook (run `npm run build` first)", () => {
-  it("returns {} for an empty data dir and injects active live status quickly", async () => {
+  it("returns {} for empty and terminal-only data dirs and injects active live status quickly", async () => {
     const emptyDir = await makeTempDir();
     const emptyEnv: NodeJS.ProcessEnv = { ...process.env, PLUGIN_DATA: emptyDir };
     delete emptyEnv["OPENCODE_BRIDGE_DATA_DIR"];
@@ -916,5 +916,46 @@ describe.skipIf(!bundlesExist)("compiled PreInvocation hook (run `npm run build`
     };
     expect(injected.injectSteps).toHaveLength(1);
     expect(injected.injectSteps?.[0]?.systemMessage?.systemMessage).toContain(sessionID);
+
+    await writeFile(
+      join(dataDir, LIVE_STATUS_FILE_NAME),
+      `${JSON.stringify({
+        schema_version: LIVE_STATUS_SCHEMA_VERSION,
+        sessions: {
+          ses_hook_done: {
+            session_id: "ses_hook_done",
+            title: "Finished session",
+            status: "completed",
+            phase: "completed",
+            latest_milestone: "All done",
+            updated_at: now,
+            completed_at: now,
+          },
+          ses_hook_failed: {
+            session_id: "ses_hook_failed",
+            title: "Failed session",
+            status: "failed",
+            phase: "failed",
+            latest_milestone: "Build failed",
+            updated_at: now,
+            completed_at: now,
+          },
+          ses_hook_interrupted: {
+            session_id: "ses_hook_interrupted",
+            title: "Interrupted session",
+            status: "interrupted",
+            phase: "interrupted",
+            latest_milestone: "Cancelled",
+            updated_at: now,
+            completed_at: now,
+          },
+        },
+      })}\n`,
+      "utf8",
+    );
+
+    const terminalOnly = await runPreInvocationHook(activeEnv);
+    expect(terminalOnly.code).toBe(0);
+    expect(terminalOnly.stdout.trim()).toBe("{}");
   });
 });
