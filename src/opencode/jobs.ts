@@ -97,12 +97,44 @@ export async function fetchChildSessionActivity(
   return newestAssistant.time.completed === undefined ? "thinking / streaming…" : undefined;
 }
 
+export const DEFAULT_CHILD_ACTIVITY_CONCURRENCY = 6;
+
+/**
+ * Runs an async mapper with a bounded number of in-flight operations while
+ * preserving the exact input order in the returned array.
+ */
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.floor(concurrency));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= items.length) return;
+      const item = items[index];
+      if (item === undefined) continue;
+      results[index] = await mapper(item, index);
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+  return results;
+}
+
 export async function listActiveBackgroundJobs(
   client: OpenCodeClient,
   sessionID: string,
   secrets: readonly (string | undefined)[],
   knownActiveMap?: Record<string, unknown>,
   includeChildActivity = false,
+  childActivityConcurrency = DEFAULT_CHILD_ACTIVITY_CONCURRENCY,
 ): Promise<ActiveBackgroundJob[]> {
   const now = Date.now();
   const [jobsRaw, childrenRes, activeMap] = await Promise.all([
@@ -154,13 +186,11 @@ export async function listActiveBackgroundJobs(
     return result;
   }
 
-  return Promise.all(
-    result.map(async (job) => {
-      if (!job.child_session_id) return job;
-      const activity = await fetchChildSessionActivity(client, job.child_session_id, secrets);
-      return activity !== undefined ? { ...job, current_activity: activity } : job;
-    }),
-  );
+  return mapWithConcurrency(result, childActivityConcurrency, async (job) => {
+    if (!job.child_session_id) return job;
+    const activity = await fetchChildSessionActivity(client, job.child_session_id, secrets);
+    return activity !== undefined ? { ...job, current_activity: activity } : job;
+  });
 }
 
 export async function cascadeAbortSession(

@@ -1,4 +1,4 @@
-import { handleCreateSession } from "../api";
+import { handleCreateSession, loadModels } from "../api";
 import { buildAgentChip, buildModelChip } from "../components/model-picker";
 import { openPopover } from "../components/popover";
 import { buildPromptPresetChips } from "../components/prompt-presets";
@@ -37,6 +37,8 @@ function buildWorkspaceChip(): HTMLButtonElement {
         state.newCwd = ws.cwd;
         closeFn?.();
         requestRender();
+        // Models/agents are resolved per workspace, so refresh the catalog.
+        void loadModels(ws.cwd);
       });
       list.append(btn);
     }
@@ -54,6 +56,8 @@ function buildWorkspaceChip(): HTMLButtonElement {
       state.newCwd = val;
       closeFn?.();
       requestRender();
+      // Models/agents are resolved per workspace, so refresh the catalog.
+      void loadModels(val);
     };
     applyBtn.addEventListener("click", applyCustom);
     customInput.addEventListener("keydown", (ev) => {

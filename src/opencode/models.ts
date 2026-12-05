@@ -20,6 +20,159 @@ import type {
   ListModelsResult,
 } from "./types.js";
 
+export const DEFAULT_MODEL_CATALOG_CACHE_TTL_MS = 15_000;
+const DEFAULT_MODEL_CATALOG_CACHE_MAX_ENTRIES = 32;
+
+export interface ModelCatalogCacheOptions {
+  /** How long a catalog stays fresh. Defaults to 15 seconds. */
+  readonly ttlMs?: number;
+  /** Injectable clock for deterministic tests. */
+  readonly now?: () => number;
+  /** Upper bound on cached catalogs (oldest evicted first). Defaults to 32. */
+  readonly maxEntries?: number;
+}
+
+export interface ListModelsCatalogOptions {
+  /**
+   * Explicit cache instance (useful for tests and shared invalidation), or
+   * `false` to bypass caching entirely for this call.
+   */
+  readonly cache?: ModelCatalogCache | false;
+}
+
+interface ModelCatalogCacheEntry {
+  readonly value: ListModelsResult;
+  readonly expiresAt: number;
+  readonly cwd: string;
+}
+
+function nonNegativeInteger(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+function isCacheableCatalog(value: ListModelsResult): boolean {
+  // Never cache a cold-start/empty catalog: the daemon may still be loading its
+  // providers, and pinning that empty answer would blank the model picker.
+  return value.models.length > 0 && value.providers.length > 0;
+}
+
+/**
+ * Small TTL cache for `listModelsCatalog`. Entries are keyed by the client
+ * instance, cwd, provider filter, `include_agents`, and the model allow/block
+ * policy so a config change cannot return a stale catalog.
+ */
+export class ModelCatalogCache {
+  readonly #entries = new Map<string, ModelCatalogCacheEntry>();
+  readonly #ttlMs: number;
+  readonly #now: () => number;
+  readonly #maxEntries: number;
+
+  constructor(options: ModelCatalogCacheOptions = {}) {
+    this.#ttlMs = nonNegativeInteger(options.ttlMs, DEFAULT_MODEL_CATALOG_CACHE_TTL_MS);
+    this.#now = options.now ?? Date.now;
+    this.#maxEntries = Math.max(
+      1,
+      nonNegativeInteger(options.maxEntries, DEFAULT_MODEL_CATALOG_CACHE_MAX_ENTRIES),
+    );
+  }
+
+  get size(): number {
+    this.#prune();
+    return this.#entries.size;
+  }
+
+  get(key: string): ListModelsResult | undefined {
+    const entry = this.#entries.get(key);
+    if (entry === undefined) return undefined;
+    if (entry.expiresAt <= this.#now()) {
+      this.#entries.delete(key);
+      return undefined;
+    }
+    return entry.value;
+  }
+
+  set(key: string, cwd: string, value: ListModelsResult): boolean {
+    if (!isCacheableCatalog(value)) return false;
+    this.#prune();
+    if (!this.#entries.has(key) && this.#entries.size >= this.#maxEntries) {
+      const oldest = this.#entries.keys().next();
+      if (!oldest.done) {
+        this.#entries.delete(oldest.value);
+      }
+    }
+    this.#entries.set(key, { value, expiresAt: this.#now() + this.#ttlMs, cwd });
+    return true;
+  }
+
+  invalidate(cwd?: string): number {
+    if (cwd === undefined) {
+      const removed = this.#entries.size;
+      this.#entries.clear();
+      return removed;
+    }
+    let removed = 0;
+    for (const [key, entry] of [...this.#entries]) {
+      if (entry.cwd !== cwd) continue;
+      this.#entries.delete(key);
+      removed++;
+    }
+    return removed;
+  }
+
+  clear(): void {
+    this.#entries.clear();
+  }
+
+  #prune(): void {
+    const now = this.#now();
+    for (const [key, entry] of [...this.#entries]) {
+      if (entry.expiresAt <= now) {
+        this.#entries.delete(key);
+      }
+    }
+  }
+}
+
+const defaultModelCatalogCache = new ModelCatalogCache();
+
+/**
+ * Invalidate the shared catalog cache. Pass a `cwd` to invalidate only that
+ * workspace; omit it to clear every workspace (e.g. after a reconnect).
+ */
+export function invalidateModelsCatalogCache(cwd?: string): number {
+  return defaultModelCatalogCache.invalidate(cwd);
+}
+
+const modelCatalogClientTokens = new WeakMap<OpenCodeClient, number>();
+let nextModelCatalogClientToken = 1;
+
+function modelCatalogClientToken(client: OpenCodeClient): number {
+  const existing = modelCatalogClientTokens.get(client);
+  if (existing !== undefined) return existing;
+  const token = nextModelCatalogClientToken++;
+  modelCatalogClientTokens.set(client, token);
+  return token;
+}
+
+function buildModelCatalogCacheKey(
+  client: OpenCodeClient,
+  cwd: string,
+  providerFilter: string | undefined,
+  includeAgents: boolean,
+  config: Pick<BridgeConfig, "allowedModels" | "blockedModels">,
+): string {
+  return [
+    "models-v1",
+    String(modelCatalogClientToken(client)),
+    cwd,
+    providerFilter ?? "",
+    includeAgents ? "agents" : "no-agents",
+    config.allowedModels.join("\u0001"),
+    config.blockedModels.join("\u0001"),
+  ].join("\u0000");
+}
+
 function mapUsageMeter(meter: UsageLimitsMeter): CompactUsageMeter {
   return {
     percent: meter.percent,
@@ -60,18 +213,40 @@ function mapUsageStats(raw: SessionStatsInfo | undefined): CompactUsageStats | u
   };
 }
 
-export async function listModelsCatalog(
+interface CatalogFilters {
+  readonly includeAgents: boolean;
+  readonly providerFilter: string | undefined;
+}
+
+function hasBridgeDefaults(bridgeDefaults: BridgeDefaults): boolean {
+  return (
+    bridgeDefaults.default_model !== undefined ||
+    bridgeDefaults.default_agent !== undefined ||
+    bridgeDefaults.default_permission_mode !== undefined
+  );
+}
+
+function attachBridgeDefaults(
+  catalog: ListModelsResult,
+  bridgeDefaults: BridgeDefaults,
+): ListModelsResult {
+  return hasBridgeDefaults(bridgeDefaults)
+    ? { ...catalog, bridge_defaults: bridgeDefaults }
+    : catalog;
+}
+
+async function fetchModelsCatalog(
   client: OpenCodeClient,
-  params: ListModelsParams,
   deps: {
     readonly cwd: string;
     readonly config: BridgeConfig;
     readonly logger: Logger;
     readonly modelListRetryDelayMs: number;
-    readonly getBridgeDefaults: () => Promise<BridgeDefaults>;
   },
+  filters: CatalogFilters,
 ): Promise<ListModelsResult> {
-  const includeAgents = params.include_agents ?? true;
+  const includeAgents = filters.includeAgents;
+  const providerFilter = filters.providerFilter;
   const location = { directory: deps.cwd };
 
   const [initialModelsRes, defaultRes, initialProvidersRes, agentsRes, usageRes, statsRes] =
@@ -111,7 +286,6 @@ export async function listModelsCatalog(
     ]);
   }
 
-  const providerFilter = params.provider?.trim().toLowerCase();
   let filteredOutCount = 0;
   const models: CompactModelInfo[] = [];
 
@@ -177,19 +351,12 @@ export async function listModelsCatalog(
         }))
     : undefined;
 
-  const bridgeDefaults = await deps.getBridgeDefaults();
-  const hasBridgeDefaults =
-    bridgeDefaults.default_model !== undefined ||
-    bridgeDefaults.default_agent !== undefined ||
-    bridgeDefaults.default_permission_mode !== undefined;
-
   const usageLimits = mapUsageLimits(usageRes?.data);
   const usageStats = mapUsageStats(statsRes);
 
   return {
     cwd: modelsRes.location.directory,
     ...(visibleDefault !== undefined ? { default_model: visibleDefault } : {}),
-    ...(hasBridgeDefaults ? { bridge_defaults: bridgeDefaults } : {}),
     providers,
     models,
     filtered_out_count: filteredOutCount,
@@ -197,4 +364,43 @@ export async function listModelsCatalog(
     ...(usageLimits !== undefined ? { usage_limits: usageLimits } : {}),
     ...(usageStats !== undefined ? { usage_stats: usageStats } : {}),
   };
+}
+
+export async function listModelsCatalog(
+  client: OpenCodeClient,
+  params: ListModelsParams,
+  deps: {
+    readonly cwd: string;
+    readonly config: BridgeConfig;
+    readonly logger: Logger;
+    readonly modelListRetryDelayMs: number;
+    readonly getBridgeDefaults: () => Promise<BridgeDefaults>;
+  },
+  options: ListModelsCatalogOptions = {},
+): Promise<ListModelsResult> {
+  const includeAgents = params.include_agents ?? true;
+  const providerFilter = params.provider?.trim().toLowerCase();
+  const cache = options.cache === undefined ? defaultModelCatalogCache : options.cache;
+  const cacheKey =
+    cache === false
+      ? undefined
+      : buildModelCatalogCacheKey(client, deps.cwd, providerFilter, includeAgents, deps.config);
+
+  if (cache !== false && cacheKey !== undefined) {
+    const cached = cache.get(cacheKey);
+    if (cached !== undefined) {
+      deps.logger.debug("Model catalog cache hit", {
+        cwd: deps.cwd,
+        provider: providerFilter ?? null,
+        include_agents: includeAgents,
+      });
+      return attachBridgeDefaults(cached, await deps.getBridgeDefaults());
+    }
+  }
+
+  const catalog = await fetchModelsCatalog(client, deps, { includeAgents, providerFilter });
+  if (cache !== false && cacheKey !== undefined) {
+    cache.set(cacheKey, deps.cwd, catalog);
+  }
+  return attachBridgeDefaults(catalog, await deps.getBridgeDefaults());
 }

@@ -1,7 +1,6 @@
 import { dirname } from "node:path";
-import { type JobInfo, OpenCode, type OpenCodeClient } from "@opencode/client";
+import type { JobInfo, OpenCodeClient } from "@opencode/client";
 import type { BridgeConfig, PermissionMode } from "./config.js";
-import { type DiscoveredEndpoint, discoverOpenCodeEndpoint } from "./discovery.js";
 import {
   type CompactSessionSummary,
   deriveSessionState,
@@ -18,11 +17,13 @@ import type {
   LiveStatusStore,
 } from "./live-status.js";
 import type { Logger } from "./logger.js";
+import { DiscoveryManager, isConnectionError } from "./opencode/discovery-manager.js";
 import { exportSessionMarkdown } from "./opencode/export.js";
 import { generateSessionSummary } from "./opencode/handoff.js";
 import { cascadeAbortSession, listActiveBackgroundJobs } from "./opencode/jobs.js";
-import { listModelsCatalog } from "./opencode/models.js";
+import { ModelCatalogCache, listModelsCatalog } from "./opencode/models.js";
 import type { MilestoneSnapshot } from "./opencode/milestones.js";
+import { SessionOperationQueue } from "./opencode/session-queue.js";
 import { fetchSessionTimeline } from "./opencode/timeline.js";
 import type {
   AbortSessionParams,
@@ -73,20 +74,12 @@ export type * from "./opencode/types.js";
 
 const POLL_INTERVAL_MS = 3_000;
 
-function isConnectionError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  const text = `${error.message} ${error.cause instanceof Error ? error.cause.message : ""}`;
-  return /ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed|UND_ERR_CONNECT|socket hang up/i.test(
-    text,
-  );
-}
-
 export class OpenCodeBridgeService implements BridgeBackend {
-  private endpoint: DiscoveredEndpoint | undefined;
-  private client: OpenCodeClient | undefined;
+  private readonly discovery: DiscoveryManager;
+  private readonly promptQueue = new SessionOperationQueue();
+  private readonly modelCatalogCache = new ModelCatalogCache();
   private readonly sessionModes = new Map<string, PermissionMode>();
   private readonly liveTitles = new Map<string, string>();
-  private readonly knownSecrets = new Set<string>();
   private readonly liveStatus: LiveStatusStore | undefined;
   private readonly pollIntervalMs: number;
   private readonly bgHandoffGraceMs: number;
@@ -99,10 +92,15 @@ export class OpenCodeBridgeService implements BridgeBackend {
     private readonly preferences?: PreferencesStore,
     overrides?: OpenCodeBridgeServiceOverrides,
   ) {
-    if (config.password) {
-      this.knownSecrets.add(config.password);
-    }
-    this.client = overrides?.client;
+    this.discovery = new DiscoveryManager({
+      config,
+      logger,
+      ...(overrides?.client !== undefined ? { client: overrides.client } : {}),
+      onClientEstablished: () => {
+        // A new daemon may expose a different catalog; never serve a stale one.
+        this.modelCatalogCache.invalidate();
+      },
+    });
     this.liveStatus = overrides?.liveStatus;
     this.pollIntervalMs = overrides?.pollIntervalMs ?? POLL_INTERVAL_MS;
     this.bgHandoffGraceMs = overrides?.bgHandoffGraceMs ?? 8_000;
@@ -232,30 +230,15 @@ export class OpenCodeBridgeService implements BridgeBackend {
   }
 
   getActiveSecrets(): readonly (string | undefined)[] {
-    return [...this.knownSecrets];
+    return this.discovery.getActiveSecrets();
   }
 
   close(): void {
-    this.endpoint = undefined;
-    this.client = undefined;
+    this.discovery.close();
   }
 
   private async ensureClient(forceRediscover = false): Promise<OpenCodeClient> {
-    if (!forceRediscover && this.client !== undefined) {
-      return this.client;
-    }
-
-    const discovered = await discoverOpenCodeEndpoint(this.config, this.logger);
-    if (discovered.secret) {
-      this.knownSecrets.add(discovered.secret);
-    }
-
-    this.endpoint = discovered;
-    this.client = OpenCode.make({
-      baseUrl: discovered.url,
-      headers: discovered.headers,
-    });
-    return this.client;
+    return this.discovery.ensureClient(forceRediscover);
   }
 
   private async withClient<T>(
@@ -264,6 +247,10 @@ export class OpenCodeBridgeService implements BridgeBackend {
   ): Promise<T> {
     const retryOnConnectionError = options.retryOnConnectionError ?? true;
     const client = await this.ensureClient(false);
+    // Remember which client generation this operation observed. A slow
+    // operation must not tear down a client that a newer discovery installed.
+    const generation = this.discovery.generationOf(client);
+    this.discovery.beginOperation();
     try {
       return await fn(client);
     } catch (error) {
@@ -273,9 +260,13 @@ export class OpenCodeBridgeService implements BridgeBackend {
       this.logger.warn("OpenCode connection error detected; attempting rediscovery", {
         error: formatSafeError(error, this.getActiveSecrets()),
       });
-      this.close();
-      const refreshedClient = await this.ensureClient(true);
+      const invalidated = this.discovery.invalidate(generation);
+      const refreshedClient = invalidated
+        ? await this.ensureClient(true)
+        : (this.discovery.client ?? (await this.ensureClient(true)));
       return await fn(refreshedClient);
+    } finally {
+      this.discovery.endOperation();
     }
   }
 
@@ -284,13 +275,18 @@ export class OpenCodeBridgeService implements BridgeBackend {
       ? await resolveAndValidateCwd(params.cwd, { allowedRoots: this.config.allowedRoots })
       : process.cwd();
     return this.withClient((client) =>
-      listModelsCatalog(client, params, {
-        cwd,
-        config: this.config,
-        logger: this.logger,
-        modelListRetryDelayMs: this.modelListRetryDelayMs,
-        getBridgeDefaults: () => this.getBridgeDefaults(),
-      }),
+      listModelsCatalog(
+        client,
+        params,
+        {
+          cwd,
+          config: this.config,
+          logger: this.logger,
+          modelListRetryDelayMs: this.modelListRetryDelayMs,
+          getBridgeDefaults: () => this.getBridgeDefaults(),
+        },
+        { cache: this.modelCatalogCache },
+      ),
     );
   }
 
@@ -353,7 +349,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
             .filter((dir): dir is string => typeof dir === "string" && dir.length > 0),
         ),
       ];
-      const serverVersion = this.endpoint?.version;
+      const serverVersion = this.discovery.endpoint?.version;
 
       return {
         sessions,
@@ -451,65 +447,70 @@ export class OpenCodeBridgeService implements BridgeBackend {
       throw new Error("prompt must be non-empty.");
     }
 
-    const wait = params.wait ?? true;
-    const timeoutMs = params.timeout_ms ?? this.config.promptTimeoutMs;
-    const includeDiff = params.include_diff ?? true;
+    // Serialize every prompt turn for this session: two concurrent
+    // `opencode_prompt` calls must never interleave `switchModel`/`switchAgent`
+    // pre-flight or cross-wire their waiters. Different sessions stay parallel.
+    return this.promptQueue.enqueue(sessionID, async () => {
+      const wait = params.wait ?? true;
+      const timeoutMs = params.timeout_ms ?? this.config.promptTimeoutMs;
+      const includeDiff = params.include_diff ?? true;
 
-    let parsedModel: ParsedModelRef | undefined;
-    if (params.model !== undefined && params.model.trim().length > 0) {
-      parsedModel = parseModelSpec(params.model);
-      assertModelAllowed(formatModelRef(parsedModel) ?? params.model, this.config);
-    }
-
-    // Only idempotent pre-flight runs inside withClient so a transient error after
-    // enqueuing session.prompt() never retries and duplicates the prompt.
-    const { client, existing } = await this.withClient(async (c) => {
-      const info = await c.session.get({ sessionID });
-      if (parsedModel !== undefined) {
-        await c.session.switchModel({ sessionID, model: parsedModel });
+      let parsedModel: ParsedModelRef | undefined;
+      if (params.model !== undefined && params.model.trim().length > 0) {
+        parsedModel = parseModelSpec(params.model);
+        assertModelAllowed(formatModelRef(parsedModel) ?? params.model, this.config);
       }
-      if (params.agent !== undefined && params.agent.trim().length > 0) {
-        await c.session.switchAgent({ sessionID, agent: params.agent.trim() });
-      }
-      return { client: c, existing: info };
-    });
 
-    const effectiveMode =
-      this.sessionModes.get(sessionID) ??
-      inferSessionPermissionMode(existing.permissions, this.config.permissionMode);
-    this.sessionModes.set(sessionID, effectiveMode);
-    this.liveTitles.set(sessionID, existing.title?.trim() || "(untitled)");
-
-    if (!wait) {
-      await client.session.prompt({ sessionID, text: promptText });
-      await this.upsertLiveEntry({
-        session_id: sessionID,
-        title: this.liveTitles.get(sessionID) ?? "(untitled)",
-        status: "running",
-        phase: "planning",
-        latest_milestone: "Prompt enqueued",
-        updated_at: new Date().toISOString(),
+      // Only idempotent pre-flight runs inside withClient so a transient error after
+      // enqueuing session.prompt() never retries and duplicates the prompt.
+      const { client, existing } = await this.withClient(async (c) => {
+        const info = await c.session.get({ sessionID });
+        if (parsedModel !== undefined) {
+          await c.session.switchModel({ sessionID, model: parsedModel });
+        }
+        if (params.agent !== undefined && params.agent.trim().length > 0) {
+          await c.session.switchAgent({ sessionID, agent: params.agent.trim() });
+        }
+        return { client: c, existing: info };
       });
-      const modelStr = formatModelRef(parsedModel ?? existing.model);
-      const watchHint = this.buildWatchCommandHint(sessionID);
-      const note =
-        watchHint.length > 0
-          ? `Prompt enqueued asynchronously (wait=false).${watchHint} (or call opencode_session_status / opencode_abort).`
-          : "Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.";
-      return {
-        session_id: sessionID,
-        status: "running",
-        ...(modelStr !== undefined ? { model: modelStr } : {}),
-        ...((params.agent ?? existing.agent) ? { agent: params.agent ?? existing.agent } : {}),
-        note,
-      };
-    }
 
-    return enqueueAndWaitForPrompt(
-      client,
-      { sessionID, promptText, timeoutMs, includeDiff, effectiveMode, hooks },
-      this.getWaiterDeps(),
-    );
+      const effectiveMode =
+        this.sessionModes.get(sessionID) ??
+        inferSessionPermissionMode(existing.permissions, this.config.permissionMode);
+      this.sessionModes.set(sessionID, effectiveMode);
+      this.liveTitles.set(sessionID, existing.title?.trim() || "(untitled)");
+
+      if (!wait) {
+        await client.session.prompt({ sessionID, text: promptText });
+        await this.upsertLiveEntry({
+          session_id: sessionID,
+          title: this.liveTitles.get(sessionID) ?? "(untitled)",
+          status: "running",
+          phase: "planning",
+          latest_milestone: "Prompt enqueued",
+          updated_at: new Date().toISOString(),
+        });
+        const modelStr = formatModelRef(parsedModel ?? existing.model);
+        const watchHint = this.buildWatchCommandHint(sessionID);
+        const note =
+          watchHint.length > 0
+            ? `Prompt enqueued asynchronously (wait=false).${watchHint} (or call opencode_session_status / opencode_abort).`
+            : "Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.";
+        return {
+          session_id: sessionID,
+          status: "running",
+          ...(modelStr !== undefined ? { model: modelStr } : {}),
+          ...((params.agent ?? existing.agent) ? { agent: params.agent ?? existing.agent } : {}),
+          note,
+        };
+      }
+
+      return enqueueAndWaitForPrompt(
+        client,
+        { sessionID, promptText, timeoutMs, includeDiff, effectiveMode, hooks },
+        this.getWaiterDeps(),
+      );
+    });
   }
 
   async getSessionStatus(
@@ -752,10 +753,11 @@ export class OpenCodeBridgeService implements BridgeBackend {
   }> {
     this.close();
     await this.ensureClient(true);
+    const endpoint = this.discovery.endpoint;
     return {
       connected: true,
-      ...(this.endpoint?.version !== undefined ? { version: this.endpoint.version } : {}),
-      ...(this.endpoint?.source !== undefined ? { source: this.endpoint.source } : {}),
+      ...(endpoint?.version !== undefined ? { version: endpoint.version } : {}),
+      ...(endpoint?.source !== undefined ? { source: endpoint.source } : {}),
     };
   }
 

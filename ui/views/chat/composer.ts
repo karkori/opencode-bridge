@@ -20,14 +20,87 @@ let permsSlot: HTMLElement | null = null;
 let jobsSlot: HTMLElement | null = null;
 let changesSlot: HTMLElement | null = null;
 let actionsSlot: HTMLElement | null = null;
-let currentDetail: SessionStatusData | null = null;
+
+let lastPermsSignature = "";
+let lastJobsSignature = "";
+let lastChangesSignature = "";
+let lastActionsSignature = "";
 
 export function clearComposerCaches(): void {
   permsSlot = null;
   jobsSlot = null;
   changesSlot = null;
   actionsSlot = null;
-  currentDetail = null;
+  lastPermsSignature = "";
+  lastJobsSignature = "";
+  lastChangesSignature = "";
+  lastActionsSignature = "";
+}
+
+function hashText(text: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+function permissionsSignature(detail: SessionStatusData): string {
+  const perms = detail.pending_permissions
+    .map((perm) =>
+      [
+        perm.id,
+        perm.action,
+        perm.resources.join(","),
+        isPermissionReplyInFlight(detail.session_id, perm.id) ? "1" : "0",
+      ].join(":"),
+    )
+    .join("|");
+  return `${detail.session_id}|${perms}`;
+}
+
+function subagentsSignature(detail: SessionStatusData): string {
+  const jobs = (detail.active_background_jobs ?? [])
+    .map((job) =>
+      [
+        job.id,
+        job.kind,
+        job.status,
+        job.label,
+        job.child_session_id ?? "",
+        job.elapsed_seconds ?? "",
+        job.current_activity ?? "",
+      ].join(":"),
+    )
+    .join("|");
+  return `${detail.session_id}|${jobs}`;
+}
+
+function changesSignature(detail: SessionStatusData): string {
+  const diff = detail.diff;
+  if (!diff || diff.files_changed === 0) return `${detail.session_id}|`;
+  const files = diff.files
+    .map((file) =>
+      [
+        file.file,
+        file.status,
+        file.additions,
+        file.deletions,
+        file.patch ? hashText(file.patch) : "",
+      ].join(":"),
+    )
+    .join("|");
+  return `${detail.session_id}|${diff.files_changed}:${diff.total_additions}:${diff.total_deletions}|${files}`;
+}
+
+function actionsSignature(detail: SessionStatusData): string {
+  return [
+    detail.session_id,
+    detail.status,
+    isSendingPrompt(detail.session_id) ? "1" : "0",
+    isAbortInFlight(detail.session_id) ? "1" : "0",
+  ].join("|");
 }
 
 function buildPendingPermissionsBar(detail: SessionStatusData): HTMLElement | null {
@@ -165,24 +238,42 @@ function renderComposerActions(detail: SessionStatusData): void {
 }
 
 export function patchComposerDynamic(detail: SessionStatusData): void {
-  currentDetail = detail;
-  const perms = buildPendingPermissionsBar(detail);
-  if (perms) permsSlot?.replaceChildren(perms);
-  else permsSlot?.replaceChildren();
+  const permsSig = permissionsSignature(detail);
+  if (permsSig !== lastPermsSignature) {
+    lastPermsSignature = permsSig;
+    const perms = buildPendingPermissionsBar(detail);
+    if (perms) permsSlot?.replaceChildren(perms);
+    else permsSlot?.replaceChildren();
+  }
 
-  const jobs = buildSubagentsCollapsible(detail);
-  if (jobs) jobsSlot?.replaceChildren(jobs);
-  else jobsSlot?.replaceChildren();
+  const jobsSig = subagentsSignature(detail);
+  if (jobsSig !== lastJobsSignature) {
+    lastJobsSignature = jobsSig;
+    const jobs = buildSubagentsCollapsible(detail);
+    if (jobs) jobsSlot?.replaceChildren(jobs);
+    else jobsSlot?.replaceChildren();
+  }
 
-  const changes = buildChangesCollapsible(detail);
-  if (changes) changesSlot?.replaceChildren(changes);
-  else changesSlot?.replaceChildren();
+  const changesSig = changesSignature(detail);
+  if (changesSig !== lastChangesSignature) {
+    lastChangesSignature = changesSig;
+    const changes = buildChangesCollapsible(detail);
+    if (changes) changesSlot?.replaceChildren(changes);
+    else changesSlot?.replaceChildren();
+  }
 
-  renderComposerActions(detail);
+  const actionsSig = actionsSignature(detail);
+  if (actionsSig !== lastActionsSignature) {
+    lastActionsSignature = actionsSig;
+    renderComposerActions(detail);
+  }
 }
 
 export function buildChatComposer(detail: SessionStatusData): HTMLElement {
-  currentDetail = detail;
+  lastPermsSignature = "";
+  lastJobsSignature = "";
+  lastChangesSignature = "";
+  lastActionsSignature = "";
   const composer = el("div", "chat-composer");
 
   permsSlot = el("div");
@@ -258,6 +349,6 @@ export function buildChatComposer(detail: SessionStatusData): HTMLElement {
   box.append(textarea, chipsRow);
   composer.append(permsSlot, jobsSlot, changesSlot, box);
 
-  patchComposerDynamic(currentDetail);
+  patchComposerDynamic(detail);
   return composer;
 }

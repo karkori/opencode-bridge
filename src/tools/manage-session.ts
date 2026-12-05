@@ -1,6 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { type ToolDeps, sessionIdSchema, toToolError, toToolSuccess } from "./helpers.js";
+import {
+  type BridgeToolOutcome,
+  type ToolDeps,
+  defineBridgeTool,
+  sessionIdSchema,
+} from "./helpers.js";
 
 const inputSchema = z.discriminatedUnion("action", [
   z.object({
@@ -85,8 +90,12 @@ const outputSchema = z.object({
 });
 
 type ManageArgs = z.infer<typeof inputSchema>;
+type ManageOutput = z.output<typeof outputSchema>;
 
-async function executeManageAction(args: ManageArgs, deps: ToolDeps) {
+async function executeManageAction(
+  args: ManageArgs,
+  deps: ToolDeps,
+): Promise<BridgeToolOutcome<ManageOutput>> {
   switch (args.action) {
     case "reply_permission": {
       const res = await deps.backend.replyPermission({
@@ -95,26 +104,29 @@ async function executeManageAction(args: ManageArgs, deps: ToolDeps) {
         decision: args.decision,
         ...(args.message !== undefined ? { message: args.message } : {}),
       });
-      return toToolSuccess(
-        `Permission ${res.request_id} in session ${res.session_id}: ${res.decision}.`,
-        {
+      return {
+        text: `Permission ${res.request_id} in session ${res.session_id}: ${res.decision}.`,
+        structuredContent: {
           action: "reply_permission" as const,
           session_id: res.session_id,
           request_id: res.request_id,
           decision: res.decision,
         },
-      );
+      };
     }
     case "rename": {
       const res = await deps.backend.renameSession({
         session_id: args.session_id,
         title: args.title,
       });
-      return toToolSuccess(`Renamed session ${res.session_id} to "${res.title}".`, {
-        action: "rename" as const,
-        session_id: res.session_id,
-        title: res.title,
-      });
+      return {
+        text: `Renamed session ${res.session_id} to "${res.title}".`,
+        structuredContent: {
+          action: "rename" as const,
+          session_id: res.session_id,
+          title: res.title,
+        },
+      };
     }
     case "archive":
     case "unarchive": {
@@ -123,31 +135,37 @@ async function executeManageAction(args: ManageArgs, deps: ToolDeps) {
         session_id: args.session_id,
         archived,
       });
-      return toToolSuccess(`${archived ? "Archived" : "Unarchived"} session ${res.session_id}.`, {
-        action: args.action,
-        session_id: res.session_id,
-        archived: res.archived,
-      });
+      return {
+        text: `${archived ? "Archived" : "Unarchived"} session ${res.session_id}.`,
+        structuredContent: {
+          action: args.action,
+          session_id: res.session_id,
+          archived: res.archived,
+        },
+      };
     }
     case "delete": {
       const res = await deps.backend.deleteSession({ session_id: args.session_id });
-      return toToolSuccess(`Deleted session ${res.session_id}.`, {
-        action: "delete" as const,
-        session_id: res.session_id,
-        deleted: res.deleted,
-      });
+      return {
+        text: `Deleted session ${res.session_id}.`,
+        structuredContent: {
+          action: "delete" as const,
+          session_id: res.session_id,
+          deleted: res.deleted,
+        },
+      };
     }
     case "reconnect": {
       const res = await deps.backend.reconnectDaemon();
-      return toToolSuccess(
-        `Reconnected to OpenCode daemon${res.version ? ` v${res.version}` : ""}.`,
-        {
+      return {
+        text: `Reconnected to OpenCode daemon${res.version ? ` v${res.version}` : ""}.`,
+        structuredContent: {
           action: "reconnect" as const,
           connected: res.connected,
           ...(res.version !== undefined ? { version: res.version } : {}),
           ...(res.source !== undefined ? { source: res.source } : {}),
         },
-      );
+      };
     }
     case "revert": {
       const res = await deps.backend.revertSession({
@@ -155,15 +173,15 @@ async function executeManageAction(args: ManageArgs, deps: ToolDeps) {
         message_id: args.message_id,
         ...(args.files !== undefined ? { files: args.files } : {}),
       });
-      return toToolSuccess(
-        `Reverted session ${res.session_id} to ${res.message_id} (${res.reverted_files} file(s) reverted).`,
-        {
+      return {
+        text: `Reverted session ${res.session_id} to ${res.message_id} (${res.reverted_files} file(s) reverted).`,
+        structuredContent: {
           action: "revert" as const,
           session_id: res.session_id,
           message_id: res.message_id,
           reverted_files: res.reverted_files,
         },
-      );
+      };
     }
     case "cancel_job": {
       const res = await deps.backend.cancelJob({
@@ -171,28 +189,28 @@ async function executeManageAction(args: ManageArgs, deps: ToolDeps) {
         job_id: args.job_id,
         ...(args.child_session_id !== undefined ? { child_session_id: args.child_session_id } : {}),
       });
-      return toToolSuccess(
-        res.cancelled
+      return {
+        text: res.cancelled
           ? `Cancelled background job ${res.job_id} in session ${res.session_id}.`
           : `Background job ${res.job_id} was no longer running.`,
-        {
+        structuredContent: {
           action: "cancel_job" as const,
           session_id: res.session_id,
           job_id: res.job_id,
           cancelled: res.cancelled,
         },
-      );
+      };
     }
     case "export": {
       const res = await deps.backend.exportSession({
         session_id: args.session_id,
         ...(args.save_to_file !== undefined ? { save_to_file: args.save_to_file } : {}),
       });
-      return toToolSuccess(
-        res.saved_path
+      return {
+        text: res.saved_path
           ? `Saved ${res.message_count} message(s) from session ${res.session_id} to ${res.saved_path}.`
           : `Exported ${res.message_count} message(s) from session ${res.session_id}.`,
-        {
+        structuredContent: {
           action: "export" as const,
           session_id: res.session_id,
           title: res.title,
@@ -200,7 +218,7 @@ async function executeManageAction(args: ManageArgs, deps: ToolDeps) {
           markdown: res.markdown,
           ...(res.saved_path !== undefined ? { saved_path: res.saved_path } : {}),
         },
-      );
+      };
     }
   }
 }
@@ -210,32 +228,26 @@ async function executeManageAction(args: ManageArgs, deps: ToolDeps) {
  * OpenCode Bridge UI panel to manage sessions, permissions, and daemon connection.
  */
 export function registerManageSessionTool(server: McpServer, deps: ToolDeps): void {
-  server.registerTool(
-    "opencode_manage_session",
-    {
-      title: "Manage OpenCode Session",
-      description:
-        "App-only helper to resolve pending runtime permissions, rename/archive/delete sessions, or reconnect to the OpenCode daemon from the UI panel.",
-      inputSchema,
-      outputSchema,
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      _meta: {
-        ui: {
-          visibility: ["app"],
-        },
+  defineBridgeTool(server, deps, {
+    name: "opencode_manage_session",
+    title: "Manage OpenCode Session",
+    description:
+      "App-only helper to resolve pending runtime permissions, rename/archive/delete sessions, or reconnect to the OpenCode daemon from the UI panel.",
+    inputSchema,
+    outputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"],
       },
     },
-    async (args) => {
-      try {
-        return await executeManageAction(args, deps);
-      } catch (error) {
-        return toToolError("opencode_manage_session", error, deps);
-      }
+    async execute(args) {
+      return executeManageAction(args, deps);
     },
-  );
+  });
 }

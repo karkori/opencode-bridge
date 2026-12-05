@@ -5,9 +5,8 @@ import {
   type ToolDeps,
   activeBackgroundJobSchema,
   compactDiffSummarySchema,
+  defineBridgeTool,
   sessionIdSchema,
-  toToolError,
-  toToolSuccess,
 } from "./helpers.js";
 
 const inputSchema = z.object({
@@ -66,95 +65,78 @@ const outputSchema = z.object({
 });
 
 export function registerPromptTool(server: McpServer, deps: ToolDeps): void {
-  server.registerTool(
-    "opencode_prompt",
-    {
-      title: "Prompt OpenCode Session",
-      description:
-        "Send a prompt to an explicit existing OpenCode session (ses_...), optionally switching model/agent. Preserves multi-turn context, handles long-running tasks gracefully without aborting on wait timeout, and returns a compact response + diff summary.",
-      inputSchema,
-      outputSchema,
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true,
-      },
+  defineBridgeTool(server, deps, {
+    name: "opencode_prompt",
+    title: "Prompt OpenCode Session",
+    description:
+      "Send a prompt to an explicit existing OpenCode session (ses_...), optionally switching model/agent. Preserves multi-turn context, handles long-running tasks gracefully without aborting on wait timeout, and returns a compact response + diff summary.",
+    inputSchema,
+    outputSchema,
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
     },
-    async (args, ctx) => {
-      try {
-        const progressToken = ctx.mcpReq._meta?.progressToken;
+    async execute(args, _ctx, progress) {
+      const result = await deps.backend.promptSession(
+        {
+          session_id: args.session_id,
+          prompt: args.prompt,
+          ...(args.model !== undefined ? { model: args.model } : {}),
+          ...(args.agent !== undefined ? { agent: args.agent } : {}),
+          ...(args.wait !== undefined ? { wait: args.wait } : {}),
+          ...(args.timeout_ms !== undefined ? { timeout_ms: args.timeout_ms } : {}),
+          ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
+        },
+        progress,
+      );
 
-        const result = await deps.backend.promptSession(
-          {
-            session_id: args.session_id,
-            prompt: args.prompt,
-            ...(args.model !== undefined ? { model: args.model } : {}),
-            ...(args.agent !== undefined ? { agent: args.agent } : {}),
-            ...(args.wait !== undefined ? { wait: args.wait } : {}),
-            ...(args.timeout_ms !== undefined ? { timeout_ms: args.timeout_ms } : {}),
-            ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
-          },
-          {
-            signal: ctx.mcpReq.signal,
-            ...(progressToken !== undefined
-              ? {
-                  onProgress: async (progress: number, message: string) => {
-                    await ctx.mcpReq
-                      .notify({
-                        method: "notifications/progress",
-                        params: { progressToken, progress, message },
-                      })
-                      .catch(() => undefined);
-                  },
-                }
-              : {}),
-          },
+      const lines: string[] = [
+        `Session: ${result.session_id} | Status: ${result.status}`,
+        `Model: ${result.model ?? "(default)"} | Agent: ${result.agent ?? "(default)"}`,
+      ];
+
+      if (result.tools_used && result.tools_used.length > 0) {
+        lines.push(`Tools used: ${result.tools_used.join(", ")}`);
+      }
+      if (result.error) {
+        lines.push(`Error: ${result.error}`);
+      }
+      if (result.response) {
+        lines.push("", result.response);
+      }
+      if (result.active_background_jobs && result.active_background_jobs.length > 0) {
+        lines.push(
+          "",
+          `Active background jobs (${result.active_background_jobs.length}):`,
+          ...result.active_background_jobs.map((j) => {
+            const elapsed = j.elapsed_seconds !== undefined ? ` (${j.elapsed_seconds}s)` : "";
+            const child = j.child_session_id ? ` [${j.child_session_id}]` : "";
+            const activity = j.current_activity ? ` — current: ${j.current_activity}` : "";
+            return `- [${j.kind}] ${j.label}${elapsed}${child}${activity}`;
+          }),
         );
+      }
+      if (result.note) {
+        lines.push("", `Note: ${result.note}`);
+      }
+      if (result.denied_permissions && result.denied_permissions.length > 0) {
+        lines.push(
+          "",
+          `Denied headless permissions (${result.denied_permissions.length}):`,
+          ...result.denied_permissions.map(
+            (p) => `- ${p.action} [${p.resources.join(", ")}]: ${p.reason}`,
+          ),
+        );
+      }
+      if (result.diff && result.diff.files_changed > 0) {
+        lines.push("", renderDiffMarkdown(result.diff));
+      }
 
-        const lines: string[] = [
-          `Session: ${result.session_id} | Status: ${result.status}`,
-          `Model: ${result.model ?? "(default)"} | Agent: ${result.agent ?? "(default)"}`,
-        ];
-
-        if (result.tools_used && result.tools_used.length > 0) {
-          lines.push(`Tools used: ${result.tools_used.join(", ")}`);
-        }
-        if (result.error) {
-          lines.push(`Error: ${result.error}`);
-        }
-        if (result.response) {
-          lines.push("", result.response);
-        }
-        if (result.active_background_jobs && result.active_background_jobs.length > 0) {
-          lines.push(
-            "",
-            `Active background jobs (${result.active_background_jobs.length}):`,
-            ...result.active_background_jobs.map((j) => {
-              const elapsed = j.elapsed_seconds !== undefined ? ` (${j.elapsed_seconds}s)` : "";
-              const child = j.child_session_id ? ` [${j.child_session_id}]` : "";
-              const activity = j.current_activity ? ` — current: ${j.current_activity}` : "";
-              return `- [${j.kind}] ${j.label}${elapsed}${child}${activity}`;
-            }),
-          );
-        }
-        if (result.note) {
-          lines.push("", `Note: ${result.note}`);
-        }
-        if (result.denied_permissions && result.denied_permissions.length > 0) {
-          lines.push(
-            "",
-            `Denied headless permissions (${result.denied_permissions.length}):`,
-            ...result.denied_permissions.map(
-              (p) => `- ${p.action} [${p.resources.join(", ")}]: ${p.reason}`,
-            ),
-          );
-        }
-        if (result.diff && result.diff.files_changed > 0) {
-          lines.push("", renderDiffMarkdown(result.diff));
-        }
-
-        return toToolSuccess(lines.join("\n"), {
+      return {
+        text: lines.join("\n"),
+        structuredContent: {
           session_id: result.session_id,
           status: result.status,
           ...(result.model !== undefined ? { model: result.model } : {}),
@@ -185,10 +167,8 @@ export function registerPromptTool(server: McpServer, deps: ToolDeps): void {
               }
             : {}),
           ...(result.note !== undefined ? { note: result.note } : {}),
-        });
-      } catch (error) {
-        return toToolError("opencode_prompt", error, deps);
-      }
+        },
+      };
     },
-  );
+  });
 }

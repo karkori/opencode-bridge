@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { OPENCODE_PANEL_URI } from "../ui-resource.js";
-import { type ToolDeps, toToolError, toToolSuccess, tokenUsageSchema } from "./helpers.js";
+import { type ToolDeps, defineBridgeTool, tokenUsageSchema } from "./helpers.js";
 
 const inputSchema = z.object({
   cwd: z.string().optional().describe("Filter sessions by absolute workspace directory path."),
@@ -42,60 +42,55 @@ const outputSchema = z.object({
 });
 
 export function registerListSessionsTool(server: McpServer, deps: ToolDeps): void {
-  server.registerTool(
-    "opencode_list_sessions",
-    {
-      title: "List OpenCode Sessions",
-      description:
-        "List active or recent OpenCode 2.x sessions (optionally filtered by cwd), showing explicit session_id (ses_...), title, status, model, and recent activity.",
-      inputSchema,
-      outputSchema,
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
+  defineBridgeTool(server, deps, {
+    name: "opencode_list_sessions",
+    title: "List OpenCode Sessions",
+    description:
+      "List active or recent OpenCode 2.x sessions (optionally filtered by cwd), showing explicit session_id (ses_...), title, status, model, and recent activity.",
+    inputSchema,
+    outputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        resourceUri: OPENCODE_PANEL_URI,
       },
-      _meta: {
-        ui: {
-          resourceUri: OPENCODE_PANEL_URI,
-        },
-        "com.google.antigravity/ui": {
-          entrypoints: [
-            { type: "aux_pane", title: "OpenCode" },
-            { type: "global", title: "OpenCode" },
-          ],
-        },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "OpenCode" },
+          { type: "global", title: "OpenCode" },
+        ],
       },
     },
-    async (args) => {
-      try {
-        const result = await deps.backend.listSessions({
-          ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
-          ...(args.search !== undefined ? { search: args.search } : {}),
-          ...(args.limit !== undefined ? { limit: args.limit } : {}),
-          ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
-          ...(args.include_archived !== undefined
-            ? { include_archived: args.include_archived }
-            : {}),
-        });
+    async execute(args) {
+      const result = await deps.backend.listSessions({
+        ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+        ...(args.search !== undefined ? { search: args.search } : {}),
+        ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
+        ...(args.include_archived !== undefined ? { include_archived: args.include_archived } : {}),
+      });
 
-        const lines: string[] = [
-          `Sessions (${result.sessions.length}, running: ${result.active_count}):`,
-        ];
-        for (const s of result.sessions) {
-          const meta = [s.status, s.model ?? "default-model", s.agent ?? "default-agent"].join(
-            " | ",
-          );
-          lines.push(
-            `- ${s.session_id} | "${s.title}" | ${meta} | cwd: ${s.cwd} | updated: ${s.updated_at}`,
-          );
-        }
-        if (result.sessions.length === 0) {
-          lines.push("(no matching sessions found)");
-        }
+      const lines: string[] = [
+        `Sessions (${result.sessions.length}, running: ${result.active_count}):`,
+      ];
+      for (const s of result.sessions) {
+        const meta = [s.status, s.model ?? "default-model", s.agent ?? "default-agent"].join(" | ");
+        lines.push(
+          `- ${s.session_id} | "${s.title}" | ${meta} | cwd: ${s.cwd} | updated: ${s.updated_at}`,
+        );
+      }
+      if (result.sessions.length === 0) {
+        lines.push("(no matching sessions found)");
+      }
 
-        return toToolSuccess(lines.join("\n"), {
+      return {
+        text: lines.join("\n"),
+        structuredContent: {
           active_count: result.active_count,
           ...(result.next_cursor !== undefined ? { next_cursor: result.next_cursor } : {}),
           ...(result.workspaces !== undefined ? { workspaces: [...result.workspaces] } : {}),
@@ -104,10 +99,8 @@ export function registerListSessionsTool(server: McpServer, deps: ToolDeps): voi
             ...s,
             ...(s.tokens !== undefined ? { tokens: { ...s.tokens } } : {}),
           })),
-        });
-      } catch (error) {
-        return toToolError("opencode_list_sessions", error, deps);
-      }
+        },
+      };
     },
-  );
+  });
 }

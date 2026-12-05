@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { type ToolDeps, sessionIdSchema, toToolError, toToolSuccess } from "./helpers.js";
+import { type ToolDeps, defineBridgeTool, sessionIdSchema } from "./helpers.js";
 
 const inputSchema = z.object({
   session_id: sessionIdSchema.describe(
@@ -101,35 +101,34 @@ const outputSchema = z.object({
  * including reasoning blocks, tool calls, shell output, and per-turn metadata.
  */
 export function registerSessionTimelineTool(server: McpServer, deps: ToolDeps): void {
-  server.registerTool(
-    "opencode_session_timeline",
-    {
-      title: "Get Session Timeline (UI)",
-      description:
-        "Fetch structured timeline items (user, assistant with reasoning & tools, shell, compaction) for the OpenCode Bridge UI panel.",
-      inputSchema,
-      outputSchema,
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      _meta: {
-        ui: {
-          visibility: ["app"],
-        },
+  defineBridgeTool(server, deps, {
+    name: "opencode_session_timeline",
+    title: "Get Session Timeline (UI)",
+    description:
+      "Fetch structured timeline items (user, assistant with reasoning & tools, shell, compaction) for the OpenCode Bridge UI panel.",
+    inputSchema,
+    outputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"],
       },
     },
-    async (args) => {
-      try {
-        const result = await deps.backend.getSessionTimeline({
-          session_id: args.session_id,
-          ...(args.limit !== undefined ? { limit: args.limit } : {}),
-          ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
-        });
+    async execute(args) {
+      const result = await deps.backend.getSessionTimeline({
+        session_id: args.session_id,
+        ...(args.limit !== undefined ? { limit: args.limit } : {}),
+        ...(args.cursor !== undefined ? { cursor: args.cursor } : {}),
+      });
 
-        return toToolSuccess(`${result.items.length} timeline items`, {
+      return {
+        text: `${result.items.length} timeline items`,
+        structuredContent: {
           session_id: result.session_id,
           items: result.items.map((item) =>
             item.kind === "assistant"
@@ -142,10 +141,8 @@ export function registerSessionTimelineTool(server: McpServer, deps: ToolDeps): 
           ),
           ...(result.next_cursor !== undefined ? { next_cursor: result.next_cursor } : {}),
           has_more: result.has_more,
-        });
-      } catch (error) {
-        return toToolError("opencode_session_timeline", error, deps);
-      }
+        },
+      };
     },
-  );
+  });
 }

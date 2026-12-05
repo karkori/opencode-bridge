@@ -34,6 +34,24 @@ import { loadTimeline } from "./timeline";
 let detailRequestGeneration = 0;
 let listLoadingGeneration: number | null = null;
 
+/**
+ * Cheap identity for a session status payload. Polling only pays for the heavy
+ * `include_diff: true` + timeline refresh when this signature moved.
+ */
+export function sessionDetailSignature(
+  detail: Pick<SessionStatusData, "updated_at" | "status"> | null | undefined,
+): string | null {
+  if (!detail) return null;
+  return `${detail.status}\u0000${detail.updated_at}`;
+}
+
+export function hasSessionDetailChanged(
+  previous: Pick<SessionStatusData, "updated_at" | "status"> | null | undefined,
+  next: Pick<SessionStatusData, "updated_at" | "status"> | null | undefined,
+): boolean {
+  return sessionDetailSignature(previous) !== sessionDetailSignature(next);
+}
+
 function isViewingSession(sessionId: string): boolean {
   return state.route === "chat" && state.selectedSessionId === sessionId;
 }

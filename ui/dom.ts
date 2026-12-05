@@ -11,6 +11,116 @@ export function el<K extends keyof HTMLElementTagNameMap>(
   return node;
 }
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "area[href]",
+  "button:not([disabled])",
+  "input:not([disabled]):not([type='hidden'])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "iframe",
+  "summary",
+  "[contenteditable='true']",
+  "[tabindex]:not([tabindex='-1'])",
+].join(",");
+
+/**
+ * Returns the focusable descendants of a container in DOM order.
+ * Hidden subtrees (via the `hidden` attribute) and aria-hidden nodes are skipped.
+ */
+export function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  const nodes = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+  return [...nodes].filter(
+    (node) =>
+      !node.hasAttribute("disabled") &&
+      node.getAttribute("tabindex") !== "-1" &&
+      !node.closest("[hidden]") &&
+      node.getAttribute("aria-hidden") !== "true",
+  );
+}
+
+/** Captures the currently focused element so focus can be restored when a dialog closes. */
+export function captureActiveElement(): HTMLElement | null {
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active !== document.body) return active;
+  return null;
+}
+
+/** Restores focus to a previously captured element, if it is still in the document. */
+export function restoreFocusTo(target: HTMLElement | null): void {
+  if (target && target.isConnected) target.focus();
+}
+
+/** Moves focus to the first focusable descendant, or to the container itself as a fallback. */
+export function focusFirstElement(container: HTMLElement): void {
+  const focusables = getFocusableElements(container);
+  const first = focusables[0];
+  if (first) {
+    first.focus();
+    return;
+  }
+  if (!container.hasAttribute("tabindex")) container.setAttribute("tabindex", "-1");
+  container.focus();
+}
+
+/**
+ * Keeps Tab / Shift+Tab focus cycling inside a dialog container.
+ * Returns true when the event was handled and default tabbing should be prevented.
+ */
+export function trapFocusWithin(event: KeyboardEvent, container: HTMLElement): boolean {
+  if (event.key !== "Tab") return false;
+  const active = document.activeElement;
+  if (!active || !container.contains(active)) return false;
+
+  const focusables = getFocusableElements(container);
+  if (focusables.length === 0) {
+    event.preventDefault();
+    if (!container.hasAttribute("tabindex")) container.setAttribute("tabindex", "-1");
+    container.focus();
+    return true;
+  }
+
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1] ?? first;
+  if (!first || !last) return false;
+
+  const shouldWrap = active === container || (event.shiftKey ? active === first : active === last);
+  if (!shouldWrap) return false;
+
+  event.preventDefault();
+  (event.shiftKey ? last : first).focus();
+  return true;
+}
+
+function createStatusIcon(status: SessionSummary["status"]): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 12 12");
+  svg.setAttribute("width", "10");
+  svg.setAttribute("height", "10");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.6");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("class", "status-icon");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+
+  const path = document.createElementNS(ns, "path");
+  if (status === "running") {
+    path.setAttribute("d", "M6 2.5a3.5 3.5 0 1 1-3.5 3.5");
+  } else if (status === "idle") {
+    path.setAttribute("d", "M2.6 6.4 5 8.6 9.4 3.6");
+  } else if (status === "failed") {
+    path.setAttribute("d", "M3.2 3.2l5.6 5.6M8.8 3.2 3.2 8.8");
+  } else {
+    path.setAttribute("d", "M4.2 3.2v5.6M7.8 3.2v5.6");
+  }
+  svg.append(path);
+  return svg;
+}
+
 export function createRefreshIcon(): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -58,6 +168,7 @@ export function createSettingsIcon(): SVGSVGElement {
 
 export function createStatusPill(status: SessionSummary["status"]): HTMLElement {
   const pill = el("span", `pill pill-${status}`);
+  pill.append(createStatusIcon(status));
   if (status === "running") {
     pill.append(el("span", "status-dot"));
   }

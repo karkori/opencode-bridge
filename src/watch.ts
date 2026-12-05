@@ -57,6 +57,8 @@ export interface WatchCommandOptions {
   readonly dataDir?: string;
   readonly cwd?: string;
   readonly permissionMode?: WatchPermissionMode;
+  /** Suppress per-step `[watch]` milestone lines on stderr (live-status still updates). */
+  readonly quiet?: boolean;
 }
 
 export interface WatchCommandDeps {
@@ -158,6 +160,7 @@ export function parseWatchArgs(argv: readonly string[]): WatchCommandOptions {
   let mode: WatchMode = "all";
   let modeFlag: WatchMode | undefined;
   let json = false;
+  let quiet = false;
   let dataDir: string | undefined;
   let cwd: string | undefined;
   let permissionMode: WatchPermissionMode | undefined;
@@ -168,6 +171,11 @@ export function parseWatchArgs(argv: readonly string[]): WatchCommandOptions {
 
     if (raw === "--json") {
       json = true;
+      continue;
+    }
+
+    if (raw === "--quiet" || raw === "-q") {
+      quiet = true;
       continue;
     }
 
@@ -225,6 +233,7 @@ export function parseWatchArgs(argv: readonly string[]): WatchCommandOptions {
     sessionIDs,
     mode,
     json,
+    ...(quiet ? { quiet: true } : {}),
     ...(dataDir !== undefined ? { dataDir } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
     ...(permissionMode !== undefined ? { permissionMode } : {}),
@@ -571,7 +580,9 @@ async function executeWatch(
         bgHandoffGraceMs: deps.bgHandoffGraceMs ?? DEFAULT_WATCH_HANDOFF_GRACE_MS,
       },
       onMilestone: async (milestone) => {
-        writeErr(formatMilestoneLine(milestone, getSecrets()));
+        if (options.quiet !== true) {
+          writeErr(formatMilestoneLine(milestone, getSecrets()));
+        }
         const status = liveStatusForPhase(milestone.phase);
         const terminal = status !== "running";
         await upsertLive({

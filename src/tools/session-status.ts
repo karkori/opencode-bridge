@@ -5,9 +5,8 @@ import {
   type ToolDeps,
   activeBackgroundJobSchema,
   compactDiffSummarySchema,
+  defineBridgeTool,
   sessionIdSchema,
-  toToolError,
-  toToolSuccess,
   tokenUsageSchema,
 } from "./helpers.js";
 
@@ -74,96 +73,80 @@ const outputSchema = z.object({
 });
 
 export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): void {
-  server.registerTool(
-    "opencode_session_status",
-    {
-      title: "Get OpenCode Session Status",
-      description:
-        "Inspect the status, live background subagent activity, latest clean messages, pending permissions, and compact file diff for an explicit OpenCode session (ses_...). Supports optional wait_ms to wait silently until completion (returns immediately when done).",
-      inputSchema,
-      outputSchema,
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
+  defineBridgeTool(server, deps, {
+    name: "opencode_session_status",
+    title: "Get OpenCode Session Status",
+    description:
+      "Inspect the status, live background subagent activity, latest clean messages, pending permissions, and compact file diff for an explicit OpenCode session (ses_...). Supports optional wait_ms to wait silently until completion (returns immediately when done).",
+    inputSchema,
+    outputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
-    async (args, ctx) => {
-      try {
-        const progressToken = ctx.mcpReq._meta?.progressToken;
-        const result = await deps.backend.getSessionStatus(
-          {
-            session_id: args.session_id,
-            ...(args.messages_limit !== undefined ? { messages_limit: args.messages_limit } : {}),
-            ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
-            ...(args.wait_ms !== undefined ? { wait_ms: args.wait_ms } : {}),
-          },
-          {
-            signal: ctx.mcpReq.signal,
-            ...(progressToken !== undefined
-              ? {
-                  onProgress: async (progress: number, message: string) => {
-                    await ctx.mcpReq
-                      .notify({
-                        method: "notifications/progress",
-                        params: { progressToken, progress, message },
-                      })
-                      .catch(() => undefined);
-                  },
-                }
-              : {}),
-          },
+    async execute(args, _ctx, progress) {
+      const result = await deps.backend.getSessionStatus(
+        {
+          session_id: args.session_id,
+          ...(args.messages_limit !== undefined ? { messages_limit: args.messages_limit } : {}),
+          ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
+          ...(args.wait_ms !== undefined ? { wait_ms: args.wait_ms } : {}),
+        },
+        progress,
+      );
+
+      const lines: string[] = [
+        `Session: ${result.session_id} ("${result.title}")`,
+        `Status: ${result.status} | Model: ${result.model ?? "(default)"} | Agent: ${result.agent ?? "(default)"}`,
+        `Workspace: ${result.cwd} | Updated: ${result.updated_at}`,
+      ];
+
+      if (result.live_phase !== undefined || result.latest_milestone !== undefined) {
+        lines.push(
+          `Live: ${[result.live_phase, result.latest_milestone]
+            .filter((value): value is string => value !== undefined && value.length > 0)
+            .join(" — ")}`,
         );
+      }
 
-        const lines: string[] = [
-          `Session: ${result.session_id} ("${result.title}")`,
-          `Status: ${result.status} | Model: ${result.model ?? "(default)"} | Agent: ${result.agent ?? "(default)"}`,
-          `Workspace: ${result.cwd} | Updated: ${result.updated_at}`,
-        ];
+      if (result.pending_permissions.length > 0) {
+        lines.push(
+          `Pending permissions (${result.pending_permissions.length}): ${result.pending_permissions.map((p) => `${p.action}(${p.resources.join(",")})`).join("; ")}`,
+        );
+      }
 
-        if (result.live_phase !== undefined || result.latest_milestone !== undefined) {
-          lines.push(
-            `Live: ${[result.live_phase, result.latest_milestone]
-              .filter((value): value is string => value !== undefined && value.length > 0)
-              .join(" — ")}`,
-          );
+      if (result.active_background_jobs && result.active_background_jobs.length > 0) {
+        const jobLines = result.active_background_jobs.map((j) => {
+          const elapsed = j.elapsed_seconds !== undefined ? ` (${j.elapsed_seconds}s)` : "";
+          const child = j.child_session_id ? ` [${j.child_session_id}]` : "";
+          const activity = j.current_activity ? ` — current: ${j.current_activity}` : "";
+          return `- [${j.kind}] ${j.label}${elapsed}${child}${activity}`;
+        });
+        lines.push(
+          `Active background jobs (${result.active_background_jobs.length}):`,
+          ...jobLines,
+        );
+      }
+
+      if (result.recent_messages.length > 0) {
+        lines.push("", `Recent messages (${result.recent_messages.length}):`);
+        for (const m of result.recent_messages) {
+          const tools =
+            m.tools_used && m.tools_used.length > 0 ? ` [tools: ${m.tools_used.join(", ")}]` : "";
+          const errTag = m.error ? ` [error]` : "";
+          lines.push(`[${m.role}${tools}${errTag}] ${m.text}`);
         }
+      }
 
-        if (result.pending_permissions.length > 0) {
-          lines.push(
-            `Pending permissions (${result.pending_permissions.length}): ${result.pending_permissions.map((p) => `${p.action}(${p.resources.join(",")})`).join("; ")}`,
-          );
-        }
+      if (result.diff) {
+        lines.push("", renderDiffMarkdown(result.diff));
+      }
 
-        if (result.active_background_jobs && result.active_background_jobs.length > 0) {
-          const jobLines = result.active_background_jobs.map((j) => {
-            const elapsed = j.elapsed_seconds !== undefined ? ` (${j.elapsed_seconds}s)` : "";
-            const child = j.child_session_id ? ` [${j.child_session_id}]` : "";
-            const activity = j.current_activity ? ` — current: ${j.current_activity}` : "";
-            return `- [${j.kind}] ${j.label}${elapsed}${child}${activity}`;
-          });
-          lines.push(
-            `Active background jobs (${result.active_background_jobs.length}):`,
-            ...jobLines,
-          );
-        }
-
-        if (result.recent_messages.length > 0) {
-          lines.push("", `Recent messages (${result.recent_messages.length}):`);
-          for (const m of result.recent_messages) {
-            const tools =
-              m.tools_used && m.tools_used.length > 0 ? ` [tools: ${m.tools_used.join(", ")}]` : "";
-            const errTag = m.error ? ` [error]` : "";
-            lines.push(`[${m.role}${tools}${errTag}] ${m.text}`);
-          }
-        }
-
-        if (result.diff) {
-          lines.push("", renderDiffMarkdown(result.diff));
-        }
-
-        return toToolSuccess(lines.join("\n"), {
+      return {
+        text: lines.join("\n"),
+        structuredContent: {
           session_id: result.session_id,
           title: result.title,
           cwd: result.cwd,
@@ -185,10 +168,13 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
           ...(result.active_background_jobs !== undefined
             ? { active_background_jobs: result.active_background_jobs.map((j) => ({ ...j })) }
             : {}),
-          recent_messages: result.recent_messages.map((m) => ({
-            ...m,
-            ...(m.tools_used !== undefined ? { tools_used: [...m.tools_used] } : {}),
-          })),
+          recent_messages: result.recent_messages.map((m) => {
+            const { tools_used, ...rest } = m;
+            return {
+              ...rest,
+              ...(tools_used !== undefined ? { tools_used: [...tools_used] } : {}),
+            };
+          }),
           ...(result.diff !== undefined
             ? {
                 diff: {
@@ -197,10 +183,8 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
                 },
               }
             : {}),
-        });
-      } catch (error) {
-        return toToolError("opencode_session_status", error, deps);
-      }
+        },
+      };
     },
-  );
+  });
 }

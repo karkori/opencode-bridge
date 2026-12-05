@@ -7,6 +7,7 @@ import type {
 } from "@opencode/client";
 import { redactSecrets } from "../config.js";
 import { toIsoTimestamp, toolInputPreview, truncateText } from "../formatters.js";
+import { sliceSafely } from "../formatters/truncation.js";
 import { formatModelRef } from "../security.js";
 import type {
   SessionTimelineResult,
@@ -31,6 +32,22 @@ export const DEFAULT_TIMELINE_CAPS: TimelineCaps = {
   toolOutputChars: 2_000,
   shellOutputChars: 4_000,
 };
+
+/** Hard cap on serialized `items` so one page cannot produce multi-MB payloads. */
+export const DEFAULT_TIMELINE_MAX_BYTES = 180_000;
+
+/** Bounded number of consecutive all-filtered pages we transparently skip. */
+export const DEFAULT_TIMELINE_MAX_EMPTY_PAGE_ADVANCE = 5;
+
+export interface TimelineFetchParams {
+  readonly sessionID: string;
+  readonly limit: number;
+  readonly cursor?: string;
+  /** Maximum UTF-8 bytes of serialized timeline items (default: 180_000). */
+  readonly maxBytes?: number;
+  /** Consecutive empty (system/idle/model-switched-only) pages to skip (default: 5). */
+  readonly maxEmptyPageAdvance?: number;
+}
 
 function computeDurationMs(created?: number, completed?: number): number | undefined {
   if (
@@ -228,26 +245,215 @@ export function buildTimelineItems(
   return items;
 }
 
+type MessageListResponse = Awaited<ReturnType<OpenCodeClient["message"]["list"]>>;
+
+interface TimelinePage {
+  readonly response: MessageListResponse;
+  readonly items: TimelineItem[];
+}
+
+const utf8Encoder = new TextEncoder();
+
+function jsonUtf8Bytes(value: unknown): number {
+  return utf8Encoder.encode(JSON.stringify(value) ?? "").byteLength;
+}
+
+function timelineItemsByteSize(items: readonly TimelineItem[]): number {
+  let total = 0;
+  for (const item of items) {
+    total += jsonUtf8Bytes(item);
+  }
+  return total;
+}
+
+function positiveInteger(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(1, Math.floor(value));
+}
+
+function nonNegativeInteger(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
+interface StringSlot {
+  readonly parent: Record<string, unknown> | unknown[];
+  readonly key: string | number;
+  readonly length: number;
+}
+
+function collectStringSlots(value: unknown, out: StringSlot[]): void {
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index++) {
+      const entry: unknown = value[index];
+      if (typeof entry === "string") {
+        out.push({ parent: value, key: index, length: entry.length });
+      } else if (entry !== null && typeof entry === "object") {
+        collectStringSlots(entry, out);
+      }
+    }
+    return;
+  }
+  if (value === null || typeof value !== "object") return;
+  const record = value as Record<string, unknown>;
+  for (const [key, entry] of Object.entries(record)) {
+    if (typeof entry === "string") {
+      out.push({ parent: record, key, length: entry.length });
+    } else if (entry !== null && typeof entry === "object") {
+      collectStringSlots(entry, out);
+    }
+  }
+}
+
+function setStringSlot(slot: StringSlot, value: string): void {
+  if (Array.isArray(slot.parent)) {
+    slot.parent[slot.key as number] = value;
+    return;
+  }
+  slot.parent[slot.key as string] = value;
+}
+
+/**
+ * Last-resort guard for a single item larger than the whole page budget:
+ * progressively shortens its longest string field (surrogate-safe).
+ */
+function shrinkTimelineItemToBudget(item: TimelineItem, maxBytes: number): TimelineItem {
+  let candidate = item;
+  for (let attempt = 0; attempt < 24 && jsonUtf8Bytes(candidate) > maxBytes; attempt++) {
+    const clone = JSON.parse(JSON.stringify(candidate)) as unknown;
+    if (clone === null || typeof clone !== "object") break;
+
+    const slots: StringSlot[] = [];
+    collectStringSlots(clone, slots);
+    let longest = slots[0];
+    if (longest === undefined) break;
+    for (const slot of slots) {
+      if (slot.length > longest.length) longest = slot;
+    }
+    if (longest.length === 0) break;
+
+    const overflow = Math.max(1, jsonUtf8Bytes(candidate) - maxBytes);
+    const keep = Math.max(0, longest.length - overflow - 4);
+    const current = Array.isArray(longest.parent)
+      ? longest.parent[longest.key as number]
+      : longest.parent[longest.key as string];
+    const text = typeof current === "string" ? current : "";
+    setStringSlot(longest, `${sliceSafely(text, keep)}…`);
+    candidate = clone as unknown as TimelineItem;
+  }
+  return candidate;
+}
+
+async function fetchTimelinePage(
+  client: OpenCodeClient,
+  sessionID: string,
+  limit: number,
+  cursor: string | undefined,
+  secrets: readonly (string | undefined)[],
+): Promise<TimelinePage> {
+  const response = await client.message.list({
+    sessionID,
+    limit,
+    order: "desc",
+    ...(cursor !== undefined ? { cursor } : {}),
+  });
+  const items = buildTimelineItems([...response.data].reverse(), secrets);
+  return { response, items };
+}
+
+/**
+ * Fetches one page and, when its formatted items exceed the byte budget,
+ * re-fetches the *same start cursor* with a smaller limit. That keeps
+ * `cursor.next` accurate (no messages are skipped) instead of blindly cutting
+ * a page and losing the omitted tail.
+ */
+async function fetchTimelinePageWithinBudget(
+  client: OpenCodeClient,
+  sessionID: string,
+  limit: number,
+  cursor: string | undefined,
+  secrets: readonly (string | undefined)[],
+  maxBytes: number,
+): Promise<TimelinePage> {
+  const initial = await fetchTimelinePage(client, sessionID, limit, cursor, secrets);
+  if (initial.items.length === 0 || timelineItemsByteSize(initial.items) <= maxBytes) {
+    return initial;
+  }
+
+  const firstItem = initial.items[0];
+  if (initial.items.length === 1) {
+    return firstItem === undefined
+      ? initial
+      : { response: initial.response, items: [shrinkTimelineItemToBudget(firstItem, maxBytes)] };
+  }
+
+  let low = 1;
+  let high = initial.items.length - 1;
+  let best: TimelinePage | undefined;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = await fetchTimelinePage(client, sessionID, mid, cursor, secrets);
+    if (timelineItemsByteSize(candidate.items) <= maxBytes) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  if (best !== undefined) return best;
+
+  const single = await fetchTimelinePage(client, sessionID, 1, cursor, secrets);
+  const singleItem = single.items[0];
+  return singleItem === undefined
+    ? single
+    : { response: single.response, items: [shrinkTimelineItemToBudget(singleItem, maxBytes)] };
+}
+
 export async function fetchSessionTimeline(
   client: OpenCodeClient,
-  params: { readonly sessionID: string; readonly limit: number; readonly cursor?: string },
+  params: TimelineFetchParams,
   secrets: readonly (string | undefined)[] = [],
 ): Promise<SessionTimelineResult> {
-  const res = await client.message.list({
-    sessionID: params.sessionID,
-    limit: params.limit,
-    order: "desc",
-    ...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
-  });
+  const maxBytes = positiveInteger(params.maxBytes, DEFAULT_TIMELINE_MAX_BYTES);
+  const maxEmptyPageAdvance = nonNegativeInteger(
+    params.maxEmptyPageAdvance,
+    DEFAULT_TIMELINE_MAX_EMPTY_PAGE_ADVANCE,
+  );
+  let cursor = params.cursor;
+  let emptyAdvance = 0;
 
-  const chronological = [...res.data].reverse();
-  const items = buildTimelineItems(chronological, secrets);
-  const nextCursor = res.cursor?.next ?? undefined;
+  for (;;) {
+    const page = await fetchTimelinePageWithinBudget(
+      client,
+      params.sessionID,
+      params.limit,
+      cursor,
+      secrets,
+      maxBytes,
+    );
+    const nextCursor = page.response.cursor?.next ?? undefined;
 
-  return {
-    session_id: params.sessionID,
-    items,
-    ...(nextCursor !== undefined ? { next_cursor: nextCursor } : {}),
-    has_more: Boolean(nextCursor),
-  };
+    if (page.items.length > 0) {
+      return {
+        session_id: params.sessionID,
+        items: page.items,
+        ...(nextCursor !== undefined ? { next_cursor: nextCursor } : {}),
+        has_more: nextCursor !== undefined,
+      };
+    }
+
+    // The page contained only messages the timeline does not render (system,
+    // idle, model/agent/location switches). Skip up to a bounded number of
+    // pages so callers never receive an empty page in the middle of history.
+    if (nextCursor === undefined || emptyAdvance >= maxEmptyPageAdvance) {
+      return {
+        session_id: params.sessionID,
+        items: [],
+        ...(nextCursor !== undefined ? { next_cursor: nextCursor } : {}),
+        has_more: nextCursor !== undefined,
+      };
+    }
+    cursor = nextCursor;
+    emptyAdvance += 1;
+  }
 }

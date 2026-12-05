@@ -12,6 +12,102 @@
   --fs: 13px;
   --fs-lg: 15px;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /*
+   * Fallbacks for MCP App host variables. Hosts override these inline; when a
+   * host does not inject styles the panel still follows the native OS scheme.
+   */
+  --color-background-primary: #11141a;
+  --color-background-secondary: #161b22;
+  --color-background-tertiary: rgba(148, 163, 184, 0.1);
+  --color-text-primary: #e6edf3;
+  --color-text-secondary: #94a3b8;
+  --color-text-info: #38bdf8;
+  --color-text-success: #34d399;
+  --color-text-danger: #f87171;
+  --color-border-primary: rgba(148, 163, 184, 0.22);
+  --color-border-secondary: rgba(148, 163, 184, 0.55);
+  --color-border-info: rgba(56, 189, 248, 0.45);
+  --color-border-success: rgba(52, 211, 153, 0.4);
+  --color-border-danger: rgba(248, 113, 113, 0.5);
+  --color-background-info: rgba(56, 189, 248, 0.1);
+  --color-background-success: rgba(52, 211, 153, 0.1);
+  --color-background-danger: rgba(248, 113, 113, 0.1);
+  --color-ring-info: #38bdf8;
+
+  /* WCAG AA primary action (white text >= 4.5:1) and focus ring. */
+  --bridge-primary: #0369a1;
+  --bridge-primary-hover: #075985;
+  --bridge-focus-ring: #0284c7;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --color-background-primary: #ffffff;
+    --color-background-secondary: #f6f8fa;
+    --color-background-tertiary: rgba(31, 35, 40, 0.06);
+    --color-text-primary: #1f2328;
+    --color-text-secondary: #57606a;
+    --color-text-info: #0369a1;
+    --color-text-success: #1a7f37;
+    --color-text-danger: #cf222e;
+    --color-border-primary: rgba(31, 35, 40, 0.16);
+    --color-border-secondary: rgba(31, 35, 40, 0.38);
+    --color-border-info: rgba(3, 105, 161, 0.38);
+    --color-border-success: rgba(26, 127, 55, 0.4);
+    --color-border-danger: rgba(207, 34, 46, 0.4);
+    --color-background-info: rgba(3, 105, 161, 0.08);
+    --color-background-success: rgba(26, 127, 55, 0.08);
+    --color-background-danger: rgba(207, 34, 46, 0.07);
+    --color-ring-info: #0284c7;
+    --bridge-primary: #075985;
+    --bridge-primary-hover: #0c4a6e;
+  }
+}
+
+/* Explicit host theme (the MCP App SDK sets data-theme) wins over the OS hint. */
+:root[data-theme="light"] {
+  --color-background-primary: #ffffff;
+  --color-background-secondary: #f6f8fa;
+  --color-background-tertiary: rgba(31, 35, 40, 0.06);
+  --color-text-primary: #1f2328;
+  --color-text-secondary: #57606a;
+  --color-text-info: #0369a1;
+  --color-text-success: #1a7f37;
+  --color-text-danger: #cf222e;
+  --color-border-primary: rgba(31, 35, 40, 0.16);
+  --color-border-secondary: rgba(31, 35, 40, 0.38);
+  --color-border-info: rgba(3, 105, 161, 0.38);
+  --color-border-success: rgba(26, 127, 55, 0.4);
+  --color-border-danger: rgba(207, 34, 46, 0.4);
+  --color-background-info: rgba(3, 105, 161, 0.08);
+  --color-background-success: rgba(26, 127, 55, 0.08);
+  --color-background-danger: rgba(207, 34, 46, 0.07);
+  --color-ring-info: #0284c7;
+  --bridge-primary: #075985;
+  --bridge-primary-hover: #0c4a6e;
+}
+
+:root[data-theme="dark"] {
+  --color-background-primary: #11141a;
+  --color-background-secondary: #161b22;
+  --color-background-tertiary: rgba(148, 163, 184, 0.1);
+  --color-text-primary: #e6edf3;
+  --color-text-secondary: #94a3b8;
+  --color-text-info: #38bdf8;
+  --color-text-success: #34d399;
+  --color-text-danger: #f87171;
+  --color-border-primary: rgba(148, 163, 184, 0.22);
+  --color-border-secondary: rgba(148, 163, 184, 0.55);
+  --color-border-info: rgba(56, 189, 248, 0.45);
+  --color-border-success: rgba(52, 211, 153, 0.4);
+  --color-border-danger: rgba(248, 113, 113, 0.5);
+  --color-background-info: rgba(56, 189, 248, 0.1);
+  --color-background-success: rgba(52, 211, 153, 0.1);
+  --color-background-danger: rgba(248, 113, 113, 0.1);
+  --color-ring-info: #38bdf8;
+  --bridge-primary: #0369a1;
+  --bridge-primary-hover: #075985;
 }
 
 * {
@@ -59,6 +155,19 @@ textarea {
   flex-wrap: wrap;
 }
 
+.topbar-slot {
+  flex-shrink: 0;
+}
+
+.banner-slot {
+  padding: 10px 12px 0;
+  flex-shrink: 0;
+}
+
+.banner-slot:empty {
+  display: none;
+}
+
 .brand {
   display: flex;
   align-items: center;
@@ -101,7 +210,7 @@ textarea {
 }
 
 .brand-btn:focus-visible {
-  outline: 2px solid var(--color-text-info, #38bdf8);
+  outline: 2px solid var(--color-ring-info, var(--bridge-focus-ring, #0284c7));
   outline-offset: 1px;
 }
 
@@ -110,54 +219,6 @@ textarea {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
-}
-
-.default-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 8px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  border: 1px solid var(--color-border-info, rgba(56, 189, 248, 0.4));
-  background: var(--color-background-info, rgba(56, 189, 248, 0.1));
-  color: var(--color-text-info, #38bdf8);
-  cursor: pointer;
-  max-width: 280px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.default-chip:hover {
-  border-color: var(--color-ring-info, #38bdf8);
-}
-
-.tabs {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 12px 0;
-  border-bottom: 1px solid var(--color-border-primary, rgba(148, 163, 184, 0.22));
-  background: var(--color-background-primary, #11141a);
-  flex-shrink: 0;
-}
-
-.tab-btn {
-  appearance: none;
-  border: none;
-  background: transparent;
-  padding: 6px 10px 8px;
-  cursor: pointer;
-  color: var(--color-text-secondary, #94a3b8);
-  border-bottom: 2px solid transparent;
-  font-weight: 500;
-  font-size: 12.5px;
-}
-
-.tab-btn.active {
-  color: var(--color-text-primary, #e6edf3);
-  border-bottom-color: var(--color-text-info, #38bdf8);
 }
 
 .btn {
@@ -239,9 +300,22 @@ textarea {
 }
 
 .btn-primary {
-  background: var(--color-text-info, #0284c7);
+  background: var(--bridge-primary, #0369a1);
   border-color: transparent;
   color: #ffffff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--bridge-primary-hover, #075985);
+  border-color: transparent;
+}
+
+.btn:focus-visible,
+.chip:focus-visible,
+.menu-item:focus-visible,
+.chat-title-btn:focus-visible {
+  outline: 2px solid var(--color-ring-info, var(--bridge-focus-ring, #0284c7));
+  outline-offset: 2px;
 }
 
 .btn-ghost {
@@ -387,6 +461,14 @@ textarea {
   border-color: var(--color-ring-info, #38bdf8);
 }
 
+.input:focus-visible,
+.select:focus-visible,
+.textarea:focus-visible {
+  outline: 2px solid var(--color-ring-info, var(--bridge-focus-ring, #0284c7));
+  outline-offset: 1px;
+  border-color: var(--color-ring-info, var(--bridge-focus-ring, #0284c7));
+}
+
 .input-grow {
   flex: 1;
   min-width: 140px;
@@ -400,46 +482,6 @@ textarea {
   width: 100%;
   min-height: 76px;
   resize: vertical;
-}
-
-.selector-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: 8px;
-}
-
-.segmented {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-}
-
-.seg-btn {
-  appearance: none;
-  border: 1px solid var(--color-border-primary, rgba(148, 163, 184, 0.28));
-  background: var(--color-background-primary, #11141a);
-  border-radius: 7px;
-  padding: 7px 9px;
-  cursor: pointer;
-  text-align: left;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.seg-btn.active {
-  border-color: var(--color-ring-info, #38bdf8);
-  background: var(--color-background-info, rgba(56, 189, 248, 0.1));
-}
-
-.seg-title {
-  font-weight: 600;
-  font-size: 12px;
-}
-
-.seg-desc {
-  font-size: 11px;
-  color: var(--color-text-secondary, #94a3b8);
 }
 
 .card {
@@ -473,17 +515,41 @@ textarea {
 }
 
 .workspace-summary {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   cursor: pointer;
-  padding: 4px 2px 6px;
+  padding: 4px 2px 6px 18px;
   list-style: none;
+}
+
+.workspace-summary::before {
+  content: "▸";
+  position: absolute;
+  left: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 10px;
+  line-height: 1;
+  color: var(--color-text-secondary, #94a3b8);
+  transition: transform 0.12s ease;
+}
+
+.workspace-group[open] > .workspace-summary::before {
+  transform: translateY(-50%) rotate(90deg);
 }
 
 .workspace-summary::-webkit-details-marker {
   display: none;
+}
+
+.card-clickable:focus-visible,
+.session-row:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--color-ring-info, var(--bridge-focus-ring, #0284c7));
+  outline-offset: 2px;
 }
 
 .workspace-name {
@@ -552,15 +618,6 @@ textarea {
   background: var(--color-background-danger, rgba(248, 113, 113, 0.1));
 }
 
-.meta-line {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  align-items: center;
-  color: var(--color-text-secondary, #94a3b8);
-  font-size: 11.5px;
-}
-
 .banner {
   padding: 8px 10px;
   border-radius: 6px;
@@ -569,22 +626,10 @@ textarea {
   background: var(--color-background-secondary, #161b22);
 }
 
-.banner-info {
-  border-color: var(--color-border-info, rgba(56, 189, 248, 0.45));
-  color: var(--color-text-info, #38bdf8);
-  background: var(--color-background-info, rgba(56, 189, 248, 0.1));
-}
-
 .banner-error {
   border-color: var(--color-border-danger, rgba(248, 113, 113, 0.5));
   color: var(--color-text-danger, #f87171);
   background: var(--color-background-danger, rgba(248, 113, 113, 0.1));
-}
-
-.msg-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
 }
 
 .msg-item {
@@ -659,12 +704,6 @@ textarea {
   flex-wrap: wrap;
 }
 
-.form-grid {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
 .field-label {
   display: flex;
   flex-direction: column;
@@ -728,7 +767,7 @@ textarea {
   background: var(--color-background-tertiary, rgba(148, 163, 184, 0.14));
 }
 
-.menu-item.danger {
+.menu-item-danger {
   color: var(--color-text-danger, #f87171);
 }
 
@@ -1484,4 +1523,16 @@ textarea {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 11.5px;
+}
+
+/* Respect the host/OS motion preference (WCAG 2.3.3). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

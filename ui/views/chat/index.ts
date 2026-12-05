@@ -3,7 +3,7 @@ import { buildViewHeader } from "../../components/view-header";
 import { el } from "../../dom";
 import { goHome } from "../../router";
 import { state } from "../../state";
-import type { SessionStatusData } from "../../types";
+import type { SessionStatusData, TimelineItem } from "../../types";
 import { buildChatComposer, clearComposerCaches, patchComposerDynamic } from "./composer";
 import { buildChatHeader, chatHeaderSignature } from "./header";
 import { buildLiveRow, buildTimelineContainer, clearTimelineOpenSteps } from "./timeline";
@@ -11,6 +11,8 @@ import { buildLiveRow, buildTimelineContainer, clearTimelineOpenSteps } from "./
 let mountedSessionId: string | null = null;
 let lastHeaderSig = "";
 let lastItemCount = 0;
+let lastFirstItemId: string | null = null;
+let lastLastItemId: string | null = null;
 
 let chatRoot: HTMLElement | null = null;
 let headerSlot: HTMLElement | null = null;
@@ -22,8 +24,35 @@ function resetMounted(): void {
   mountedSessionId = null;
   lastHeaderSig = "";
   lastItemCount = 0;
+  lastFirstItemId = null;
+  lastLastItemId = null;
   clearTimelineOpenSteps();
   clearComposerCaches();
+}
+
+export type TimelineGrowth = "none" | "append" | "prepend";
+
+/**
+ * Distinguish "Load earlier messages" prepends from genuinely new messages at
+ * the tail, so loading history never raises the "New messages" badge.
+ */
+export function detectTimelineGrowth(
+  previousCount: number,
+  previousFirstId: string | null,
+  previousLastId: string | null,
+  items: readonly TimelineItem[],
+): TimelineGrowth {
+  const nextCount = items.length;
+  if (nextCount <= previousCount) return "none";
+  if (previousCount === 0) return "append";
+
+  const nextFirstId = items[0]?.id ?? null;
+  const previousTailStillPresent =
+    previousLastId !== null && items.some((item) => item.id === previousLastId);
+  if (previousFirstId !== null && nextFirstId !== previousFirstId && previousTailStillPresent) {
+    return "prepend";
+  }
+  return "append";
 }
 
 function getScrollParent(): HTMLElement | null {
@@ -70,17 +99,31 @@ export function patchSessionDetail(): boolean {
 
   const sc = getScrollParent();
   const nearBottom = isNearBottom(sc);
+  const previousScrollTop = sc?.scrollTop ?? 0;
+  const previousScrollHeight = sc?.scrollHeight ?? 0;
   const prevCount = lastItemCount;
+  const prevFirstId = lastFirstItemId;
+  const prevLastId = lastLastItemId;
 
   fillDynamic(detail);
 
-  const nextCount =
-    state.timeline?.session_id === detail.session_id ? state.timeline.items.length : 0;
+  const items = state.timeline?.session_id === detail.session_id ? state.timeline.items : [];
+  const nextCount = items.length;
+  const growth = detectTimelineGrowth(prevCount, prevFirstId, prevLastId, items);
   lastItemCount = nextCount;
+  lastFirstItemId = items[0]?.id ?? null;
+  lastLastItemId = items[items.length - 1]?.id ?? null;
 
-  if (nearBottom) {
+  if (growth === "prepend") {
+    // Loading history must not yank the reader to the bottom nor claim that
+    // new messages arrived. Keep the previously visible message in place.
+    if (sc) {
+      const grownBy = Math.max(0, sc.scrollHeight - previousScrollHeight);
+      sc.scrollTop = previousScrollTop + grownBy;
+    }
+  } else if (nearBottom) {
     scrollToBottom(sc);
-  } else if (nextCount > prevCount && jumpBtn) {
+  } else if (growth === "append" && jumpBtn) {
     jumpBtn.hidden = false;
   }
 
@@ -141,8 +184,10 @@ export function renderSessionDetail(container: HTMLElement): void {
 
   const composer = buildChatComposer(detail);
   fillDynamic(detail);
-  lastItemCount =
-    state.timeline?.session_id === detail.session_id ? state.timeline.items.length : 0;
+  const initialItems = state.timeline?.session_id === detail.session_id ? state.timeline.items : [];
+  lastItemCount = initialItems.length;
+  lastFirstItemId = initialItems[0]?.id ?? null;
+  lastLastItemId = initialItems[initialItems.length - 1]?.id ?? null;
 
   chatRoot.append(headerSlot, timelineSlot, liveSlot, jumpBtn, composer);
   container.append(chatRoot);

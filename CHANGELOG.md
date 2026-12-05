@@ -2,6 +2,21 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Fase 9 — `DiscoveryManager` (`src/opencode/discovery-manager.ts`):** endpoint discovery and client lifetime are centralized with single-flight rediscovery (N concurrent callers that hit a restarted daemon share one `discoverOpenCodeEndpoint` call), generation-tagged clients and active-operation refcounts so a stale operation can never invalidate a client installed by a newer discovery, plus clean `knownSecrets` bookkeeping.
+- **Structured connection classification:** `isConnectionError` now walks nested `cause` chains (up to depth 4) matching `error.code` / `cause.code` against `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `EPIPE`, `EAI_AGAIN`, `ENOTFOUND` and the `UND_ERR_*` transport codes, falling back to conservative message checks only when no code exists.
+- **Per-session prompt serialization (`src/opencode/session-queue.ts`):** `SessionOperationQueue` serializes same-`session_id` prompts strictly FIFO (no clobbered `switchModel`/`switchAgent` pre-flight or crossed waiters) while different sessions stay fully parallel; drained keys are removed automatically.
+- **`watch --quiet` / `-q`:** suppresses per-step `[watch]` milestone lines on `stderr` while still updating `live-status.json` and printing the final redacted summary on `stdout`. Default milestone output is unchanged.
+
+### Changed
+
+- **Backend decomposition:** `formatters.ts` is now a thin barrel over `truncation.ts`, `diff-formatter.ts` and `session-presenter.ts`; the 11 MCP tools share `defineBridgeTool` (`src/tools/helpers.ts`) with `destructiveHint: true` correctly set on `abort` and `manage-session`.
+- **Catalog and I/O efficiency:** `listModelsCatalog` uses a short TTL cache keyed by client/cwd/filters and the model allow/block policy (invalidated on rediscovery/reconnect), `jobs.ts` loads child activities with bounded parallelism while consuming `experimental.job.updated`, `handoff.ts` runs under an `AbortSignal` timeout, and `timeline.ts` enforces a byte budget and skips empty pages.
+- **UI accessibility and performance (WCAG AA):** keyboard-navigable session cards, focus traps with restoration for popover/sheet/overflow menus, `aria-live` timeline/toasts, visible focus rings and reduced-motion support; O(n) memoized Markdown rendering, smart polling with `document.hidden` pause + exponential backoff, and selective topbar/banner/timeline patching that distinguishes historical prepends from new appends.
+
 ## [0.5.1] — 2026-12-05
 
 ### Added

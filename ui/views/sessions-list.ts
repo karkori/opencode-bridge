@@ -137,6 +137,9 @@ function openRowDeleteSheet(s: SessionSummary): void {
 
 export function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElement {
   const row = el("div", "card card-clickable session-row");
+  row.setAttribute("role", "button");
+  row.tabIndex = 0;
+  row.setAttribute("aria-label", `Open session ${s.title}`);
   row.title = [
     s.session_id,
     s.agent,
@@ -144,7 +147,17 @@ export function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElem
   ]
     .filter(Boolean)
     .join(" · ");
-  row.addEventListener("click", () => openChatRoute(s.session_id));
+
+  const openCard = (): void => openChatRoute(s.session_id);
+  row.addEventListener("click", openCard);
+  row.addEventListener("keydown", (ev) => {
+    // Inner controls (overflow menu, links) own their own keyboard activation.
+    if (ev.target !== row) return;
+    if (ev.key === "Enter" || ev.key === " " || ev.key === "Spacebar") {
+      ev.preventDefault();
+      openCard();
+    }
+  });
 
   const top = el("div", "session-row-top");
   const left = el("div", "session-row-left");

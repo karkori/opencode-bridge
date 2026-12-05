@@ -1,4 +1,10 @@
-import { el } from "../dom";
+import {
+  captureActiveElement,
+  el,
+  focusFirstElement,
+  restoreFocusTo,
+  trapFocusWithin,
+} from "../dom";
 import { getOverlayRoot, registerOverlayCloser } from "./overlay";
 
 export interface SheetOptions {
@@ -7,15 +13,26 @@ export interface SheetOptions {
   readonly actions?: readonly HTMLElement[];
 }
 
+let sheetCounter = 0;
+
 export function openSheet(options: SheetOptions): () => void {
   const root = getOverlayRoot();
+  const previousFocus = captureActiveElement();
   const backdrop = el("div", "sheet-backdrop");
   const sheet = el("div", "sheet");
   sheet.setAttribute("role", "dialog");
   sheet.setAttribute("aria-modal", "true");
+  sheet.setAttribute("tabindex", "-1");
+
+  sheetCounter += 1;
+  const titleId = `sheet-title-${sheetCounter}`;
+  sheet.setAttribute("aria-labelledby", titleId);
 
   const header = el("div", "sheet-header");
-  header.append(el("div", "sheet-title", options.title));
+  const title = el("div", "sheet-title", options.title);
+  title.id = titleId;
+  header.append(title);
+
   const closeBtn = el("button", "btn btn-sm btn-ghost btn-icon", "✕");
   closeBtn.type = "button";
   closeBtn.setAttribute("aria-label", "Close");
@@ -34,6 +51,7 @@ export function openSheet(options: SheetOptions): () => void {
 
   backdrop.append(sheet);
   root.append(backdrop);
+  focusFirstElement(sheet);
 
   let closed = false;
   let unregister = () => {};
@@ -44,13 +62,17 @@ export function openSheet(options: SheetOptions): () => void {
     unregister();
     document.removeEventListener("keydown", onKeyDown, true);
     backdrop.remove();
+    restoreFocusTo(previousFocus);
   };
 
   const onKeyDown = (ev: KeyboardEvent): void => {
     if (ev.key === "Escape") {
+      ev.preventDefault();
       ev.stopPropagation();
       close();
+      return;
     }
+    trapFocusWithin(ev, sheet);
   };
 
   closeBtn.addEventListener("click", close);

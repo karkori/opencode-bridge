@@ -417,6 +417,10 @@ export function buildTimelineContainer(detail: SessionStatusData, container: HTM
     listEl = el("div", "timeline-items");
     container.append(listEl);
   }
+  listEl.setAttribute("role", "log");
+  listEl.setAttribute("aria-live", "polite");
+  listEl.setAttribute("aria-relevant", "additions text");
+  listEl.setAttribute("aria-label", "Conversation timeline");
 
   const blocks = groupTimelineBlocks(items);
   const pendingPrompts = getOptimisticPrompts(detail.session_id).filter(

@@ -4,9 +4,8 @@ import { formatHandoffMarkdown } from "../opencode/handoff.js";
 import {
   type ToolDeps,
   compactDiffSummarySchema,
+  defineBridgeTool,
   sessionIdSchema,
-  toToolError,
-  toToolSuccess,
 } from "./helpers.js";
 
 const inputSchema = z.object({
@@ -37,36 +36,35 @@ const outputSchema = z.object({
  * via OpenCode's `session.generate` endpoint and inject it into Antigravity.
  */
 export function registerSummarizeSessionTool(server: McpServer, deps: ToolDeps): void {
-  server.registerTool(
-    "opencode_summarize_session",
-    {
-      title: "Summarize OpenCode Session for Handoff",
-      description:
-        "Generate a custom, non-mutating AI handoff summary of an OpenCode session using OpenCode's own model without running /compact or modifying session history.",
-      inputSchema,
-      outputSchema,
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      _meta: {
-        ui: {
-          visibility: ["app"],
-        },
+  defineBridgeTool(server, deps, {
+    name: "opencode_summarize_session",
+    title: "Summarize OpenCode Session for Handoff",
+    description:
+      "Generate a custom, non-mutating AI handoff summary of an OpenCode session using OpenCode's own model without running /compact or modifying session history.",
+    inputSchema,
+    outputSchema,
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"],
       },
     },
-    async (args) => {
-      try {
-        const result = await deps.backend.summarizeSession({
-          session_id: args.session_id,
-          ...(args.focus !== undefined && args.focus.trim().length > 0
-            ? { focus: args.focus.trim() }
-            : {}),
-        });
+    async execute(args) {
+      const result = await deps.backend.summarizeSession({
+        session_id: args.session_id,
+        ...(args.focus !== undefined && args.focus.trim().length > 0
+          ? { focus: args.focus.trim() }
+          : {}),
+      });
 
-        return toToolSuccess(formatHandoffMarkdown(result), {
+      return {
+        text: formatHandoffMarkdown(result),
+        structuredContent: {
           session_id: result.session_id,
           title: result.title,
           cwd: result.cwd,
@@ -82,10 +80,8 @@ export function registerSummarizeSessionTool(server: McpServer, deps: ToolDeps):
                 },
               }
             : {}),
-        });
-      } catch (error) {
-        return toToolError("opencode_summarize_session", error, deps);
-      }
+        },
+      };
     },
-  );
+  });
 }
