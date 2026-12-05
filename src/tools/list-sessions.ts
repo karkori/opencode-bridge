@@ -35,6 +35,8 @@ const outputSchema = z.object({
       archived: z.boolean().optional(),
       live_phase: z.string().optional(),
       latest_milestone: z.string().optional(),
+      unread: z.boolean().optional(),
+      viewed_at: z.string().optional(),
       updated_at: z.string(),
       created_at: z.string(),
     }),

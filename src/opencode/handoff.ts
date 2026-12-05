@@ -1,18 +1,25 @@
-import type { OpenCodeClient } from "@opencode/client";
+import type { OpenCodeClient, SessionMessageInfo } from "@opencode/client";
 import { type BridgeConfig, redactSecrets } from "../config.js";
 import {
+  type CompactMessage,
   formatCompactDiff,
   formatCompactMessages,
   renderDiffMarkdown,
   truncateText,
 } from "../formatters.js";
 import type { Logger } from "../logger.js";
-import { assertValidSessionId, formatModelRef } from "../security.js";
+import { assertValidSessionId, formatModelRef, parseModelSpec } from "../security.js";
 import type { SummarizeSessionParams, SummarizeSessionResult } from "./types.js";
 import { formatSafeError } from "./waiter.js";
 
 /** Stays comfortably below the 60s MCP App iframe call timeout. */
 export const DEFAULT_HANDOFF_TIMEOUT_MS = 50_000;
+
+/** Newest messages considered for the fast `generate.text` handoff path. */
+const HANDOFF_CONTEXT_MAX_MESSAGES = 80;
+const HANDOFF_CONTEXT_MESSAGE_CHARS = 1_500;
+const HANDOFF_CONTEXT_MAX_CHARS = 48_000;
+const HANDOFF_PROMPT_MAX_CHARS = 64_000;
 
 export interface GenerateSessionSummaryOptions {
   /** Caller cancellation (e.g. client disconnect or a newer handoff request). */
@@ -22,6 +29,12 @@ export interface GenerateSessionSummaryOptions {
    * negative value) to disable the timeout and rely only on `signal`.
    */
   readonly timeoutMs?: number;
+  /**
+   * Optional explicit `provider/model[#variant]` for the fast
+   * `experimental.generate.text` handoff path. Invalid specs throw before any
+   * network call.
+   */
+  readonly model?: string;
 }
 
 export function buildHandoffPrompt(focus?: string): string {
@@ -118,9 +131,105 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw abortError(signal);
 }
 
+type HandoffRequestOptions = { readonly signal: AbortSignal } | undefined;
+type ParsedHandoffModel = ReturnType<typeof parseModelSpec>;
+
+function buildTranscriptPrompt(handoffPrompt: string, compact: readonly CompactMessage[]): string {
+  const lines = compact.map((message) => {
+    const tools =
+      message.tools_used !== undefined && message.tools_used.length > 0
+        ? ` [tools: ${message.tools_used.join(", ")}]`
+        : "";
+    return `- [${message.role}${tools}] ${message.text}`;
+  });
+
+  return truncateText(
+    [
+      handoffPrompt,
+      "",
+      "--- SESSION TRANSCRIPT (oldest → newest) ---",
+      lines.length > 0 ? lines.join("\n") : "(no messages)",
+    ].join("\n"),
+    HANDOFF_PROMPT_MAX_CHARS,
+  ).text;
+}
+
+function readMessageCreatedAt(message: SessionMessageInfo): number {
+  const time = (message as { readonly time?: { readonly created?: unknown } }).time;
+  const created = time?.created;
+  return typeof created === "number" && Number.isFinite(created) ? created : 0;
+}
+
 /**
- * Produces a custom, non-mutating handoff brief of an OpenCode session for
- * Antigravity orchestration using OpenCode's out-of-band `session.generate` API.
+ * Reads a bounded, read-only transcript via `session.context`, falling back to
+ * `message.list`. Never writes to the session (Invariant #6).
+ */
+async function loadTranscriptMessages(
+  client: OpenCodeClient,
+  sessionID: string,
+  requestOptions: HandoffRequestOptions,
+): Promise<readonly SessionMessageInfo[]> {
+  const contextMessages = await client.session
+    .context({ sessionID }, requestOptions)
+    .catch(() => undefined);
+  if (contextMessages !== undefined && contextMessages.length > 0) {
+    return [...contextMessages]
+      .sort((a, b) => readMessageCreatedAt(a) - readMessageCreatedAt(b))
+      .slice(-HANDOFF_CONTEXT_MAX_MESSAGES);
+  }
+
+  const response = await client.message
+    .list({ sessionID, limit: HANDOFF_CONTEXT_MAX_MESSAGES, order: "desc" }, requestOptions)
+    .catch(() => undefined);
+  return response === undefined ? [] : [...response.data].reverse();
+}
+
+/**
+ * Fast, economical handoff through `experimental.generate.text` (standalone
+ * completion, no session mutation, explicit model + abort signal). Returns
+ * `undefined` when the endpoint is missing or fails so the caller can fall
+ * back to `session.generate`.
+ */
+async function tryGenerateTextHandoff(
+  client: OpenCodeClient,
+  sessionID: string,
+  prompt: string,
+  model: ParsedHandoffModel | undefined,
+  deps: {
+    readonly logger: Logger;
+    readonly getSecrets: () => readonly (string | undefined)[];
+  },
+  requestOptions: HandoffRequestOptions,
+  signal: AbortSignal | undefined,
+): Promise<string | undefined> {
+  const generateApi = client.experimental?.generate;
+  if (typeof generateApi?.text !== "function") return undefined;
+
+  try {
+    const generated = await generateApi.text(
+      { prompt, ...(model !== undefined ? { model } : {}) },
+      requestOptions,
+    );
+    const text = typeof generated?.text === "string" ? generated.text.trim() : "";
+    return text.length > 0 ? text : undefined;
+  } catch (error) {
+    throwIfAborted(signal);
+    deps.logger.debug("experimental.generate.text handoff failed; trying session.generate", {
+      session_id: sessionID,
+      error: formatSafeError(error, deps.getSecrets()),
+    });
+    return undefined;
+  }
+}
+
+/**
+ * Produces a custom, non-mutating handoff brief of an OpenCode session.
+ *
+ * Preferred path (Handoff 2.0): bounded `session.context` transcript +
+ * `experimental.generate.text` (explicit model, `AbortSignal` budget). Falls
+ * back to OpenCode's out-of-band `session.generate`, then to a deterministic
+ * compact transcript summary. No path ever enqueues a message into the session
+ * (Invariant #6).
  */
 export async function generateSessionSummary(
   client: OpenCodeClient,
@@ -148,46 +257,103 @@ export async function generateSessionSummary(
   const diffSummary = formatCompactDiff(diffRaw, deps.config.maxDiffChars, secrets);
   const modelStr = formatModelRef(sessionInfo.model);
 
+  const requestedModelSpec = (options.model ?? params.model)?.trim();
+  const requestedModel =
+    requestedModelSpec !== undefined && requestedModelSpec.length > 0
+      ? parseModelSpec(requestedModelSpec)
+      : undefined;
+
   let summaryText = "";
   let generatedByModel = false;
+  let transcriptMessages: readonly SessionMessageInfo[] | undefined;
 
-  try {
-    throwIfAborted(signal);
-    const generated = await client.session.generate(
-      {
-        sessionID,
-        prompt: handoffPrompt,
-      },
-      requestOptions,
-    );
-    if (generated.text.trim().length > 0) {
-      summaryText = truncateText(
-        redactSecrets(generated.text.trim(), secrets),
-        deps.config.maxMessageChars,
-      ).text;
-      generatedByModel = true;
+  // Handoff 2.0 fast path: a bounded read-only transcript + standalone
+  // `experimental.generate.text` completion (explicit model + abort budget).
+  // This never enqueues anything into the session (Invariant #6).
+  const generateTextApi = client.experimental?.generate;
+  if (typeof generateTextApi?.text === "function") {
+    try {
+      throwIfAborted(signal);
+      const messages = await loadTranscriptMessages(client, sessionID, requestOptions);
+      throwIfAborted(signal);
+      if (messages.length > 0) {
+        transcriptMessages = messages;
+        const compact = formatCompactMessages(
+          messages,
+          HANDOFF_CONTEXT_MESSAGE_CHARS,
+          HANDOFF_CONTEXT_MAX_MESSAGES,
+          { secrets, maxTotalChars: HANDOFF_CONTEXT_MAX_CHARS },
+        );
+        const fastText = await tryGenerateTextHandoff(
+          client,
+          sessionID,
+          buildTranscriptPrompt(handoffPrompt, compact),
+          requestedModel,
+          deps,
+          requestOptions,
+          signal,
+        );
+        if (fastText !== undefined) {
+          summaryText = truncateText(
+            redactSecrets(fastText, secrets),
+            deps.config.maxMessageChars,
+          ).text;
+          generatedByModel = true;
+        }
+      }
+    } catch (error) {
+      throwIfAborted(signal);
+      deps.logger.debug("Fast handoff path unavailable; falling back to session.generate", {
+        session_id: sessionID,
+        error: formatSafeError(error, secrets),
+      });
     }
-  } catch (error) {
-    // A timeout/abort must stop the handoff cleanly instead of falling back to
-    // another SDK call (and burning tokens) past the caller's budget.
-    throwIfAborted(signal);
-    deps.logger.warn("session.generate failed; falling back to compact message excerpt", {
-      session_id: sessionID,
-      error: formatSafeError(error, secrets),
-    });
+  }
+
+  if (!generatedByModel) {
+    try {
+      throwIfAborted(signal);
+      const generated = await client.session.generate(
+        {
+          sessionID,
+          prompt: handoffPrompt,
+        },
+        requestOptions,
+      );
+      if (generated.text.trim().length > 0) {
+        summaryText = truncateText(
+          redactSecrets(generated.text.trim(), secrets),
+          deps.config.maxMessageChars,
+        ).text;
+        generatedByModel = true;
+      }
+    } catch (error) {
+      // A timeout/abort must stop the handoff cleanly instead of falling back to
+      // another SDK call (and burning tokens) past the caller's budget.
+      throwIfAborted(signal);
+      deps.logger.warn("session.generate failed; falling back to compact message excerpt", {
+        session_id: sessionID,
+        error: formatSafeError(error, secrets),
+      });
+    }
   }
 
   if (!generatedByModel) {
     throwIfAborted(signal);
-    const messagesRes = await client.message.list(
-      {
-        sessionID,
-        limit: 20,
-        order: "desc",
-      },
-      requestOptions,
-    );
-    const chronological = [...messagesRes.data].reverse();
+    const fallbackMessages =
+      transcriptMessages ??
+      (
+        await client.message.list(
+          {
+            sessionID,
+            limit: 20,
+            order: "desc",
+          },
+          requestOptions,
+        )
+      ).data;
+    const chronological =
+      transcriptMessages !== undefined ? [...transcriptMessages] : [...fallbackMessages].reverse();
     const compact = formatCompactMessages(chronological, 1_500, 12, { secrets });
     const fallbackLines = compact.map((m) => {
       const tools =

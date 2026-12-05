@@ -1,9 +1,16 @@
 import { handleAbortSession, handleReplyPermission, handleSendPrompt } from "../../api";
+import { runSessionSlashCommand } from "../../api/sessions";
 import { buildAgentChip, buildModelChip } from "../../components/model-picker";
 import { openPopover } from "../../components/popover";
 import { BUILTIN_PROMPT_PRESETS } from "../../components/prompt-presets";
+import {
+  attachComposerAutocomplete,
+  parseSlashCommand,
+  type ComposerAutocompleteHandle,
+} from "../../components/slash-autocomplete";
 import { buildSubagentInspector } from "../../components/subagent-inspector";
 import { el, renderDiffPatch } from "../../dom";
+import { registerRouteCleanup } from "../../router";
 import {
   getOpenDiffFiles,
   getPromptDraft,
@@ -16,17 +23,37 @@ import {
 } from "../../state";
 import type { SessionStatusData } from "../../types";
 
+type DeliveryMode = "steer" | "queue";
+
 let permsSlot: HTMLElement | null = null;
 let jobsSlot: HTMLElement | null = null;
 let changesSlot: HTMLElement | null = null;
 let actionsSlot: HTMLElement | null = null;
+
+let activeAutocomplete: ComposerAutocompleteHandle | null = null;
+let activeComposerTextarea: HTMLTextAreaElement | null = null;
+let activeComposerSessionId: string | null = null;
+let unregisterAutocompleteCleanup: (() => void) | null = null;
+let deliveryMode: DeliveryMode = "queue";
 
 let lastPermsSignature = "";
 let lastJobsSignature = "";
 let lastChangesSignature = "";
 let lastActionsSignature = "";
 
+/** Tears down the live autocomplete listeners before a rebuild or route change. */
+function disposeComposerAutocomplete(): void {
+  unregisterAutocompleteCleanup?.();
+  unregisterAutocompleteCleanup = null;
+  activeAutocomplete?.destroy();
+  activeAutocomplete = null;
+  activeComposerTextarea = null;
+  activeComposerSessionId = null;
+}
+
 export function clearComposerCaches(): void {
+  disposeComposerAutocomplete();
+  deliveryMode = "queue";
   permsSlot = null;
   jobsSlot = null;
   changesSlot = null;
@@ -98,6 +125,7 @@ function actionsSignature(detail: SessionStatusData): string {
   return [
     detail.session_id,
     detail.status,
+    detail.status === "running" ? deliveryMode : "",
     isSendingPrompt(detail.session_id) ? "1" : "0",
     isAbortInFlight(detail.session_id) ? "1" : "0",
   ].join("|");
@@ -211,18 +239,91 @@ function autoGrowTextarea(ta: HTMLTextAreaElement): void {
   ta.style.height = `${Math.min(maxPx, Math.max(44, ta.scrollHeight))}px`;
 }
 
+/**
+ * Single submit path for both the Send button and Enter: `/command` lines that
+ * match a discovered workspace command run through `run_command`, everything
+ * else (including unknown commands) is sent as a regular prompt.
+ */
+function submitActiveComposer(): void {
+  const sessionId = activeComposerSessionId;
+  const textarea = activeComposerTextarea;
+  if (!sessionId || !textarea || !textarea.isConnected) return;
+  if (isSendingPrompt(sessionId)) return;
+
+  const draft = getPromptDraft(sessionId);
+  const parsed = parseSlashCommand(draft);
+  if (parsed && activeAutocomplete?.hasCommand(parsed.name)) {
+    setPromptDraft(sessionId, "");
+    textarea.value = "";
+    autoGrowTextarea(textarea);
+    void runSessionSlashCommand(sessionId, parsed.name, parsed.args);
+    return;
+  }
+
+  const detail = state.sessionDetail;
+  const running = detail?.session_id === sessionId && detail.status === "running";
+  void handleSendPrompt(running ? deliveryMode : undefined);
+}
+
+function buildDeliveryToggle(detail: SessionStatusData, disabled: boolean): HTMLElement {
+  const group = el("div", "delivery-toggle");
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "Message delivery while the session is running");
+  const modes: ReadonlyArray<{ mode: DeliveryMode; label: string; title: string }> = [
+    {
+      mode: "steer",
+      label: "Steer",
+      title: "Interrupt and redirect the running turn with this message",
+    },
+    {
+      mode: "queue",
+      label: "Queue",
+      title: "Send this message after the current turn finishes",
+    },
+  ];
+  for (const entry of modes) {
+    const active = deliveryMode === entry.mode;
+    const btn = el(
+      "button",
+      active ? "delivery-toggle-btn is-active" : "delivery-toggle-btn",
+      entry.label,
+    );
+    btn.type = "button";
+    btn.title = entry.title;
+    btn.disabled = disabled;
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+    btn.addEventListener("click", () => {
+      if (deliveryMode === entry.mode) return;
+      deliveryMode = entry.mode;
+      lastActionsSignature = actionsSignature(detail);
+      renderComposerActions(detail);
+    });
+    group.append(btn);
+  }
+  return group;
+}
+
 function renderComposerActions(detail: SessionStatusData): void {
   if (!actionsSlot) return;
   const isRunning = detail.status === "running";
   const sending = isSendingPrompt(detail.session_id);
+  const modeLabel = deliveryMode === "steer" ? "Steer" : "Queue";
   const sendBtn = el(
     "button",
     "btn btn-sm btn-primary",
-    sending ? "Sending…" : isRunning ? "Queue" : "Send",
+    sending ? "Sending…" : isRunning ? modeLabel : "Send",
   );
   sendBtn.type = "button";
   sendBtn.disabled = sending;
-  sendBtn.addEventListener("click", () => void handleSendPrompt());
+  let sendTitle = "Send message";
+  if (isRunning) {
+    sendTitle =
+      deliveryMode === "steer"
+        ? "Send now and steer the running turn"
+        : "Queue this message after the current turn";
+  }
+  sendBtn.title = sendTitle;
+  sendBtn.addEventListener("click", () => submitActiveComposer());
 
   const nodes: HTMLElement[] = [];
   if (isRunning) {
@@ -231,7 +332,7 @@ function renderComposerActions(detail: SessionStatusData): void {
     stopBtn.type = "button";
     stopBtn.disabled = aborting;
     stopBtn.addEventListener("click", () => void handleAbortSession(detail.session_id));
-    nodes.push(stopBtn);
+    nodes.push(buildDeliveryToggle(detail, aborting), stopBtn);
   }
   nodes.push(sendBtn);
   actionsSlot.replaceChildren(...nodes);
@@ -262,6 +363,9 @@ export function patchComposerDynamic(detail: SessionStatusData): void {
     else changesSlot?.replaceChildren();
   }
 
+  if (detail.status !== "running" && deliveryMode !== "queue") {
+    deliveryMode = "queue";
+  }
   const actionsSig = actionsSignature(detail);
   if (actionsSig !== lastActionsSignature) {
     lastActionsSignature = actionsSig;
@@ -270,6 +374,7 @@ export function patchComposerDynamic(detail: SessionStatusData): void {
 }
 
 export function buildChatComposer(detail: SessionStatusData): HTMLElement {
+  disposeComposerAutocomplete();
   lastPermsSignature = "";
   lastJobsSignature = "";
   lastChangesSignature = "";
@@ -284,28 +389,29 @@ export function buildChatComposer(detail: SessionStatusData): HTMLElement {
   const box = el("div", "composer-box");
   const textarea = el("textarea", "textarea composer-textarea");
   textarea.rows = 2;
-  textarea.placeholder = "Message OpenCode… (Enter to send, Shift+Enter for newline)";
+  textarea.placeholder = "Message OpenCode… (/ commands, @ files, Enter to send)";
   textarea.value = getPromptDraft(detail.session_id);
+  activeComposerSessionId = detail.session_id;
+  activeComposerTextarea = textarea;
+
+  // Attach before the composer keydown listener so Enter routed through the
+  // autocomplete listbox never submits the draft mid-selection.
+  activeAutocomplete = attachComposerAutocomplete(textarea, {
+    getCwd: () => detail.cwd,
+  });
+  unregisterAutocompleteCleanup = registerRouteCleanup(disposeComposerAutocomplete);
 
   textarea.addEventListener("input", () => {
-    const prev = getPromptDraft(detail.session_id);
     setPromptDraft(detail.session_id, textarea.value);
     autoGrowTextarea(textarea);
-    if (prev.length === 0 && textarea.value === "/") {
-      openPresetsPopover(presetsBtn, textarea, detail.session_id);
-    }
   });
 
   textarea.addEventListener("keydown", (ev) => {
-    if (
-      ev.key === "Enter" &&
-      !ev.shiftKey &&
-      !ev.isComposing &&
-      !isSendingPrompt(detail.session_id)
-    ) {
-      ev.preventDefault();
-      void handleSendPrompt();
-    }
+    if (ev.defaultPrevented) return;
+    if (ev.key !== "Enter" || ev.shiftKey || ev.isComposing) return;
+    if (isSendingPrompt(detail.session_id)) return;
+    ev.preventDefault();
+    submitActiveComposer();
   });
 
   const chipsRow = el("div", "composer-chips");

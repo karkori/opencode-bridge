@@ -1,4 +1,6 @@
-import type { OpenCodeClient, SessionMessageAssistant } from "@opencode/client";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import type { OpenCodeClient, SessionMessageAssistant, SessionPromptInput } from "@opencode/client";
 import { type BridgeConfig, type PermissionMode, redactSecrets } from "../config.js";
 import {
   deriveSessionState,
@@ -24,8 +26,132 @@ export interface WaiterDeps {
   readonly getSecrets: () => readonly (string | undefined)[];
   readonly pollIntervalMs: number;
   readonly bgHandoffGraceMs: number;
+  /** Extra settle wait used by the cost guardrail cascade abort. Defaults to 0. */
+  readonly abortSettleMs?: number | undefined;
   /** Optional Tier-1 milestone stream (zero LLM cost). */
   readonly onMilestone?: ((milestone: MilestoneSnapshot) => void | Promise<void>) | undefined;
+}
+
+/** Structured prompt attachments forwarded verbatim to `session.prompt`. */
+export interface PromptAttachments {
+  /** Local paths or `file:`/`http(s):` URIs (bounded, deduplicated). */
+  readonly files?: readonly string[];
+  readonly skills?: readonly string[];
+  readonly agents?: readonly string[];
+}
+
+export interface EnqueuePromptOptions {
+  readonly sessionID: string;
+  readonly promptText: string;
+  readonly timeoutMs: number;
+  readonly includeDiff: boolean;
+  readonly effectiveMode: PermissionMode;
+  readonly hooks: PromptProgressHooks;
+  /** Optional cost guardrail forwarded to the supervisor (USD). */
+  readonly maxCostUsd?: number;
+  /** Optional client-supplied inbox/message id for idempotent prompts. */
+  readonly promptId?: string;
+  /** Optional delivery mode; omitted keeps the daemon default. */
+  readonly delivery?: "steer" | "queue";
+  /** Optional structured attachments; omitted keeps the legacy text-only prompt. */
+  readonly attachments?: PromptAttachments;
+}
+
+const MAX_PROMPT_FILES = 20;
+const MAX_PROMPT_SKILLS = 20;
+const MAX_PROMPT_AGENTS = 10;
+const URI_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:/i;
+
+type PromptFileInput = NonNullable<SessionPromptInput["files"]>[number];
+type PromptSkillInput = NonNullable<SessionPromptInput["skills"]>[number];
+type PromptAgentInput = NonNullable<SessionPromptInput["agents"]>[number];
+
+interface PromptAttachmentFields {
+  readonly files?: readonly PromptFileInput[];
+  readonly skills?: readonly PromptSkillInput[];
+  readonly agents?: readonly PromptAgentInput[];
+}
+
+function isUriLike(value: string): boolean {
+  return URI_SCHEME_PATTERN.test(value);
+}
+
+/**
+ * Converts caller-friendly attachment strings into the exact 2.x prompt shape.
+ * Local paths become `file://` URIs; anything already carrying a scheme is
+ * preserved. Every list is bounded and deduplicated.
+ */
+function buildPromptAttachmentFields(
+  attachments: PromptAttachments | undefined,
+): PromptAttachmentFields {
+  if (attachments === undefined) return {};
+
+  const files: PromptFileInput[] = [];
+  const seenFiles = new Set<string>();
+  for (const raw of attachments.files ?? []) {
+    const value = raw.trim();
+    if (value.length === 0) continue;
+    let uri: string;
+    if (isUriLike(value)) {
+      uri = value;
+    } else {
+      try {
+        uri = pathToFileURL(path.resolve(value)).href;
+      } catch {
+        continue;
+      }
+    }
+    if (seenFiles.has(uri)) continue;
+    seenFiles.add(uri);
+    const name = isUriLike(value) ? undefined : path.basename(value);
+    files.push({
+      uri,
+      source: { type: "uri", uri },
+      ...(name !== undefined && name.length > 0 ? { name } : {}),
+    });
+    if (files.length >= MAX_PROMPT_FILES) break;
+  }
+
+  const skills: PromptSkillInput[] = [];
+  const seenSkills = new Set<string>();
+  for (const raw of attachments.skills ?? []) {
+    const id = raw.trim();
+    if (id.length === 0 || seenSkills.has(id)) continue;
+    seenSkills.add(id);
+    skills.push({ id });
+    if (skills.length >= MAX_PROMPT_SKILLS) break;
+  }
+
+  const agents: PromptAgentInput[] = [];
+  const seenAgents = new Set<string>();
+  for (const raw of attachments.agents ?? []) {
+    const name = raw.trim();
+    if (name.length === 0 || seenAgents.has(name)) continue;
+    seenAgents.add(name);
+    agents.push({ name });
+    if (agents.length >= MAX_PROMPT_AGENTS) break;
+  }
+
+  return {
+    ...(files.length > 0 ? { files } : {}),
+    ...(skills.length > 0 ? { skills } : {}),
+    ...(agents.length > 0 ? { agents } : {}),
+  };
+}
+
+/**
+ * Builds the exact `SessionPromptInput` for both blocking and `wait: false`
+ * prompts so idempotency ids, delivery and attachments never diverge.
+ */
+export function buildSessionPromptInput(options: EnqueuePromptOptions): SessionPromptInput {
+  const promptID = options.promptId?.trim();
+  return {
+    sessionID: options.sessionID,
+    text: options.promptText,
+    ...(promptID !== undefined && promptID.length > 0 ? { id: promptID } : {}),
+    ...(options.delivery !== undefined ? { delivery: options.delivery } : {}),
+    ...buildPromptAttachmentFields(options.attachments),
+  };
 }
 
 async function countQueuedInboxItems(client: OpenCodeClient, sessionID: string): Promise<number> {
@@ -38,17 +164,11 @@ async function countQueuedInboxItems(client: OpenCodeClient, sessionID: string):
 
 export async function enqueueAndWaitForPrompt(
   client: OpenCodeClient,
-  options: {
-    readonly sessionID: string;
-    readonly promptText: string;
-    readonly timeoutMs: number;
-    readonly includeDiff: boolean;
-    readonly effectiveMode: PermissionMode;
-    readonly hooks: PromptProgressHooks;
-  },
+  options: EnqueuePromptOptions,
   deps: WaiterDeps,
 ): Promise<PromptSessionResult> {
-  const { sessionID, promptText, timeoutMs, includeDiff, effectiveMode, hooks } = options;
+  const { sessionID, timeoutMs, includeDiff, effectiveMode, hooks, maxCostUsd } = options;
+  const promptInput = buildSessionPromptInput(options);
 
   let promptSent = false;
   const loop = await superviseSession({
@@ -58,9 +178,10 @@ export async function enqueueAndWaitForPrompt(
     effectiveMode,
     hooks,
     deps,
+    ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
     ...(deps.onMilestone !== undefined ? { onMilestone: deps.onMilestone } : {}),
     onEnqueued: async () => {
-      const inboxItem = await client.session.prompt({ sessionID, text: promptText });
+      const inboxItem = await client.session.prompt(promptInput);
       promptSent = true;
       return { promptEnqueuedAt: inboxItem.time.created };
     },
@@ -173,6 +294,7 @@ export async function enqueueAndWaitForPrompt(
     ...(executionError !== undefined ? { error: executionError } : {}),
     ...(loop.deniedPermissions.length > 0 ? { denied_permissions: loop.deniedPermissions } : {}),
     ...(diffSummary !== undefined ? { diff: diffSummary } : {}),
+    ...(loop.costLimitExceeded ? { cost_limit_exceeded: true } : {}),
   };
 }
 

@@ -19,7 +19,13 @@ import {
   isAbortInFlight,
   isPermissionReplyInFlight,
 } from "../state";
-import type { CompactDiffSummary, SessionStatusData, SessionsData } from "../types";
+import type {
+  CompactDiffSummary,
+  SessionStatusData,
+  SessionsData,
+  WorkspaceCommandItem,
+  WorkspaceSkillItem,
+} from "../types";
 import {
   app,
   beginListRequestGeneration,
@@ -177,7 +183,9 @@ export async function openSessionDetail(sessionId: string): Promise<void> {
   }
 }
 
-export async function handleSendPrompt(): Promise<void> {
+export type PromptDelivery = "steer" | "queue";
+
+export async function handleSendPrompt(delivery?: PromptDelivery): Promise<void> {
   const targetSessionId = state.selectedSessionId;
   if (!targetSessionId) return;
   const promptText = getPromptDraft(targetSessionId).trim();
@@ -202,6 +210,7 @@ export async function handleSendPrompt(): Promise<void> {
     };
     if (chosenModel) args["model"] = chosenModel;
     if (state.promptSel.agent) args["agent"] = state.promptSel.agent;
+    if (delivery) args["delivery"] = delivery;
 
     const res = await app.callServerTool({ name: "opencode_prompt", arguments: args });
     const err = extractError(res);
@@ -274,6 +283,92 @@ export async function handleForkSession(
     state.error = error instanceof Error ? error.message : String(error);
   } finally {
     state.loading = false;
+    requestRender();
+  }
+}
+
+/**
+ * F7 "Retry with model": forks the session at its current head, switches the
+ * panel to the forked session and enqueues the same prompt with a model
+ * override — never mutating the original session's transcript.
+ */
+export async function handleRetryWithModel(
+  sessionId: string,
+  promptText: string,
+  model: string,
+): Promise<void> {
+  const text = promptText.trim();
+  const chosenModel = model.trim();
+  if (!text || !chosenModel) return;
+  state.error = null;
+  state.notice = `Forking ${sessionId} to retry with ${chosenModel}…`;
+  requestRender();
+
+  let forkedId: string | null = null;
+  try {
+    const forkRes = await app.callServerTool({
+      name: "opencode_fork_session",
+      arguments: { session_id: sessionId },
+    });
+    const forkErr = extractError(forkRes);
+    if (forkErr) {
+      state.error = forkErr;
+      state.notice = null;
+      return;
+    }
+    const forkPayload = forkRes.structuredContent as Record<string, unknown> | undefined;
+    forkedId = typeof forkPayload?.["session_id"] === "string" ? forkPayload["session_id"] : null;
+    if (!forkedId) {
+      state.error = "Fork succeeded but no session_id was returned.";
+      state.notice = null;
+      return;
+    }
+
+    await refreshSessions(true);
+    const stillRelevant =
+      state.route === "list" || (state.route === "chat" && state.selectedSessionId === sessionId);
+    if (stillRelevant) {
+      await openSessionDetail(forkedId);
+    }
+
+    const previousAssistantCount =
+      state.timeline?.session_id === forkedId
+        ? state.timeline.items.filter((m) => m.kind === "assistant").length
+        : 0;
+    const optimistic = addOptimisticPrompt(forkedId, text, "sending");
+    setSendingPrompt(forkedId, true);
+    state.notice = `Retrying with ${chosenModel}…`;
+    requestRender();
+
+    const promptRes = await app.callServerTool({
+      name: "opencode_prompt",
+      arguments: {
+        session_id: forkedId,
+        prompt: text,
+        model: chosenModel,
+        wait: false,
+      },
+    });
+    const promptErr = extractError(promptRes);
+    if (promptErr) {
+      removeOptimisticPrompt(forkedId, optimistic.clientId);
+      state.error = promptErr;
+      state.notice = null;
+      return;
+    }
+
+    state.notice = `Retrying in forked session ${forkedId} with ${chosenModel}.`;
+    if (isViewingSession(forkedId)) {
+      await openSessionDetail(forkedId);
+      if (isViewingSession(forkedId)) {
+        startSessionPolling(forkedId, { previousAssistantCount });
+      }
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+    state.notice = null;
+  } finally {
+    if (forkedId) setSendingPrompt(forkedId, false);
     requestRender();
   }
 }
@@ -736,5 +831,201 @@ export async function handleCreateSession(sendInitialPrompt: boolean): Promise<v
   } finally {
     state.loading = false;
     requestRender();
+  }
+}
+
+/* ------------------------------------------------------------------------- *
+ * App-only `opencode_manage_session` helpers (F5 slash commands + @mentions).
+ * These actions are UI-facing: they intentionally swallow discovery errors so
+ * autocomplete never hijacks the panel banner mid-typing.
+ * ------------------------------------------------------------------------- */
+
+export interface WorkspaceSuggestion {
+  name: string;
+  description?: string;
+}
+
+const SUGGESTION_LIST_KEYS: Record<string, readonly string[]> = {
+  commands: ["commands", "items", "results"],
+  skills: ["skills", "items", "results"],
+};
+
+function trimmedString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function toWorkspaceSuggestion(value: unknown): WorkspaceSuggestion | null {
+  const direct = trimmedString(value);
+  if (direct) return { name: direct };
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const name = trimmedString(record["name"]) ?? trimmedString(record["id"]);
+  if (!name) return null;
+  const description = trimmedString(record["description"]);
+  return description ? { name, description } : { name };
+}
+
+function extractSuggestionList(payload: unknown, key: string): WorkspaceSuggestion[] {
+  const keys = SUGGESTION_LIST_KEYS[key] ?? [key, "items"];
+  let raw: unknown = payload;
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const record = payload as Record<string, unknown>;
+    const match = keys.map((candidate) => record[candidate]).find((value) => Array.isArray(value));
+    raw = match ?? [];
+  }
+  if (!Array.isArray(raw)) return [];
+  const out: WorkspaceSuggestion[] = [];
+  for (const entry of raw) {
+    const suggestion = toWorkspaceSuggestion(entry);
+    if (suggestion) out.push(suggestion);
+  }
+  return out;
+}
+
+function extractFileList(payload: unknown): string[] {
+  let raw: unknown = payload;
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    const record = payload as Record<string, unknown>;
+    for (const key of ["files", "matches", "items", "results"]) {
+      const candidate = record[key];
+      if (Array.isArray(candidate)) {
+        raw = candidate;
+        break;
+      }
+    }
+    if (raw === payload) raw = [];
+  }
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const entry of raw) {
+    const direct = trimmedString(entry);
+    if (direct) {
+      out.push(direct);
+      continue;
+    }
+    if (entry && typeof entry === "object") {
+      const record = entry as Record<string, unknown>;
+      const path = trimmedString(record["path"]) ?? trimmedString(record["file"]);
+      if (path) out.push(path);
+    }
+  }
+  return out;
+}
+
+/** Lists workspace slash commands (`opencode_manage_session.list_commands`). */
+export async function fetchWorkspaceCommands(cwd: string): Promise<WorkspaceCommandItem[]> {
+  const root = cwd.trim();
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: { action: "list_commands", ...(root ? { cwd: root } : {}) },
+    });
+    if (extractError(res)) return [];
+    return extractSuggestionList(res.structuredContent, "commands");
+  } catch {
+    return [];
+  }
+}
+
+/** Lists workspace skills (`opencode_manage_session.list_skills`). */
+export async function fetchWorkspaceSkills(cwd: string): Promise<WorkspaceSkillItem[]> {
+  const root = cwd.trim();
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: { action: "list_skills", ...(root ? { cwd: root } : {}) },
+    });
+    if (extractError(res)) return [];
+    return extractSuggestionList(res.structuredContent, "skills");
+  } catch {
+    return [];
+  }
+}
+
+/** Finds workspace files for `@file` mentions (`opencode_manage_session.find_files`). */
+export async function findWorkspaceFiles(cwd: string, query: string): Promise<string[]> {
+  const root = cwd.trim();
+  if (!root) return [];
+  const term = query.trim();
+  try {
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: { action: "find_files", cwd: root, ...(term ? { query: term } : {}) },
+    });
+    if (extractError(res)) return [];
+    return extractFileList(res.structuredContent);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Executes an OpenCode slash command inside the session
+ * (`opencode_manage_session.run_command`). The command name is normalized
+ * without its leading slash; free-form arguments are forwarded as `arguments`.
+ */
+export async function runSessionSlashCommand(
+  sessionId: string,
+  command: string,
+  args?: string,
+): Promise<void> {
+  const name = command.trim().replace(/^\/+/, "");
+  if (!sessionId || !name) return;
+  const trimmedArgs = args?.trim() ?? "";
+  const label = trimmedArgs ? `/${name} ${trimmedArgs}` : `/${name}`;
+  state.error = null;
+  state.notice = `Running ${label}…`;
+  requestRender();
+  try {
+    const previousAssistantCount =
+      state.timeline?.session_id === sessionId
+        ? state.timeline.items.filter((m) => m.kind === "assistant").length
+        : state.sessionDetail?.session_id === sessionId
+          ? state.sessionDetail.recent_messages.filter((m) => m.role === "assistant").length
+          : 0;
+    const res = await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: {
+        action: "run_command",
+        session_id: sessionId,
+        command: name,
+        ...(trimmedArgs ? { arguments: trimmedArgs } : {}),
+      },
+    });
+    const err = extractError(res);
+    if (err) {
+      state.error = err;
+      state.notice = null;
+      return;
+    }
+    state.notice = `Ran ${label}.`;
+    if (isViewingSession(sessionId)) {
+      await openSessionDetail(sessionId);
+      if (isViewingSession(sessionId)) {
+        startSessionPolling(sessionId, { previousAssistantCount });
+      }
+    } else {
+      await refreshSessions(true);
+    }
+  } catch (error) {
+    state.error = error instanceof Error ? error.message : String(error);
+    state.notice = null;
+  } finally {
+    requestRender();
+  }
+}
+
+/** Best-effort `mark_viewed` so unread badges clear without surfacing errors. */
+export async function markSessionViewed(sessionId: string): Promise<void> {
+  if (!sessionId) return;
+  try {
+    await app.callServerTool({
+      name: "opencode_manage_session",
+      arguments: { action: "mark_viewed", session_id: sessionId },
+    });
+  } catch {
+    // Best effort: severity is stale metadata, not a user-facing failure.
   }
 }

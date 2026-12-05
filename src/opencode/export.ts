@@ -1,9 +1,14 @@
 import { mkdir, realpath, writeFile } from "node:fs/promises";
 import path from "node:path";
-import type { OpenCodeClient, SessionInfo, SessionMessageInfo } from "@opencode/client";
+import type {
+  ExperimentalSessionImportInput,
+  OpenCodeClient,
+  SessionInfo,
+  SessionMessageInfo,
+} from "@opencode/client";
 import { redactSecrets } from "../config.js";
 import { formatCompactMessages } from "../formatters.js";
-import { assertValidSessionId, formatModelRef } from "../security.js";
+import { assertValidSessionId, formatModelRef, resolveAndValidateCwd } from "../security.js";
 import type { ExportSessionResult } from "./types.js";
 
 const EXPORT_MAX_MESSAGE_CHARS = 32_000;
@@ -292,5 +297,178 @@ export async function exportSessionMarkdown(
     message_count: compact.length,
     markdown,
     ...(savedPath !== undefined ? { saved_path: savedPath } : {}),
+  };
+}
+
+/** Hard cap for imported transfer payloads (serialized character count). */
+export const IMPORT_MAX_TRANSFER_CHARS = 32 * 1024 * 1024;
+/** Depth guard for defensive deep redaction of caller-supplied JSON. */
+const IMPORT_MAX_REDACTION_DEPTH = 64;
+
+/** Minimal structural shape accepted by `experimental.session.import`. */
+export interface SessionTransferPayload {
+  readonly info: ExperimentalSessionImportInput["info"];
+  readonly messages: ExperimentalSessionImportInput["messages"];
+}
+
+export interface ImportSessionTransferInput {
+  readonly data: SessionTransferPayload;
+  /** Optional target workspace directory for the imported session. */
+  readonly cwd?: string;
+}
+
+export interface ImportedSessionTransfer {
+  readonly session_id: string;
+  readonly parent_session_id?: string;
+  readonly title: string;
+  readonly cwd: string;
+  readonly message_count: number;
+  /** True when at least one imported string was rewritten by secret redaction. */
+  readonly redacted: boolean;
+}
+
+interface RedactionResult {
+  readonly value: unknown;
+  readonly redacted: boolean;
+}
+
+function asErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Redacts every string leaf in a transfer payload without touching its shape.
+ * Depth-bounded so a hostile payload cannot exhaust the stack.
+ */
+function redactTransferValue(
+  value: unknown,
+  secrets: readonly (string | undefined)[],
+  depth = 0,
+): RedactionResult {
+  if (typeof value === "string") {
+    const redacted = redactSecrets(value, secrets);
+    return { value: redacted, redacted: redacted !== value };
+  }
+  if (depth >= IMPORT_MAX_REDACTION_DEPTH) {
+    return { value, redacted: false };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const result = redactTransferValue(item, secrets, depth + 1);
+      if (result.redacted) changed = true;
+      return result.value;
+    });
+    return { value: next, redacted: changed };
+  }
+  if (value !== null && typeof value === "object") {
+    let changed = false;
+    const next: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      const result = redactTransferValue(item, secrets, depth + 1);
+      if (result.redacted) changed = true;
+      next[key] = result.value;
+    }
+    return { value: next, redacted: changed };
+  }
+  return { value, redacted: false };
+}
+
+function measureTransferChars(
+  data: SessionTransferPayload,
+  secrets: readonly (string | undefined)[],
+): number {
+  try {
+    return JSON.stringify(data).length;
+  } catch (error) {
+    throw new Error(
+      redactSecrets(
+        `Session transfer payload is not JSON-serializable: ${asErrorMessage(error)}`,
+        secrets,
+      ),
+    );
+  }
+}
+
+async function runSessionImport(
+  client: OpenCodeClient,
+  input: ExperimentalSessionImportInput,
+): Promise<SessionInfo> {
+  const experimentalImport = client.experimental?.session?.import;
+  if (typeof experimentalImport === "function") {
+    return client.experimental.session.import(input);
+  }
+  // `session.import` is deprecated but still the only path on older daemons.
+  return client.session.import(input);
+}
+
+/**
+ * Imports a session transfer payload (`{ info, messages }`, e.g. the output of
+ * `exportSessionMarkdown`'s experimental export) through `session.import`.
+ *
+ * Safety:
+ * - Rejects payloads above `IMPORT_MAX_TRANSFER_CHARS`.
+ * - Deep-redacts every string leaf before the daemon sees it.
+ * - Optionally validates + pins the destination workspace via `cwd`.
+ */
+export async function importSessionTransfer(
+  client: OpenCodeClient,
+  input: ImportSessionTransferInput,
+  secrets: readonly (string | undefined)[] = [],
+): Promise<ImportedSessionTransfer> {
+  const data = input.data;
+  if (data === null || typeof data !== "object") {
+    throw new Error("Session transfer payload must be an object with `info` and `messages`.");
+  }
+  const info = data.info;
+  if (info === null || typeof info !== "object" || typeof info.id !== "string") {
+    throw new Error("Session transfer payload is missing a valid `info.id`.");
+  }
+  if (!Array.isArray(data.messages)) {
+    throw new Error("Session transfer payload is missing a `messages` array.");
+  }
+
+  const size = measureTransferChars(data, secrets);
+  if (size > IMPORT_MAX_TRANSFER_CHARS) {
+    throw new Error(
+      `Session transfer payload is too large (${size} chars > ${IMPORT_MAX_TRANSFER_CHARS} chars).`,
+    );
+  }
+
+  const targetCwd = input.cwd?.trim();
+  const location =
+    targetCwd !== undefined && targetCwd.length > 0
+      ? { directory: await resolveAndValidateCwd(targetCwd) }
+      : undefined;
+
+  const redacted = redactTransferValue({ info, messages: data.messages }, secrets);
+  const payload = redacted.value as SessionTransferPayload;
+  const importInput: ExperimentalSessionImportInput = {
+    ...(location !== undefined ? { location } : {}),
+    info: payload.info,
+    messages: payload.messages,
+  };
+
+  let imported: SessionInfo;
+  try {
+    imported = await runSessionImport(client, importInput);
+  } catch (error) {
+    throw new Error(
+      redactSecrets(
+        `Failed to import OpenCode session transfer: ${asErrorMessage(error)}`,
+        secrets,
+      ),
+    );
+  }
+
+  return {
+    session_id: imported.id,
+    ...(typeof imported.parentID === "string" && imported.parentID.length > 0
+      ? { parent_session_id: imported.parentID }
+      : {}),
+    title: redactSecrets(imported.title?.trim() || "(untitled)", secrets),
+    cwd: redactSecrets(imported.location.directory, secrets),
+    message_count: Array.isArray(importInput.messages) ? importInput.messages.length : 0,
+    redacted: redacted.redacted,
   };
 }

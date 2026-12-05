@@ -1,4 +1,9 @@
-import type { JobInfo, OpenCodeClient, SessionMessageAssistant } from "@opencode/client";
+import type {
+  JobInfo,
+  OpenCodeClient,
+  SessionInfo,
+  SessionMessageAssistant,
+} from "@opencode/client";
 import { redactSecrets } from "../config.js";
 import {
   type ActiveBackgroundJob,
@@ -193,19 +198,245 @@ export async function listActiveBackgroundJobs(
   });
 }
 
+export interface CascadeAbortResult extends AbortSessionResult {
+  /** Queued inbox items cancelled across the aborted session tree. */
+  readonly cancelled_inbox_items?: number;
+  /** Pending interactive forms cancelled across the aborted session tree. */
+  readonly cancelled_forms?: number;
+}
+
+export interface DescendantPermissionRequest {
+  /** Session that owns the pending request (child or grandchild). */
+  readonly session_id: string;
+  readonly id: string;
+  readonly action: string;
+  readonly resources: readonly string[];
+}
+
+const MAX_CASCADE_TREE_DEPTH = 3;
+const MAX_CASCADE_TREE_SESSIONS = 60;
+const MAX_CHILD_SESSIONS_PER_LEVEL = 20;
+const MAX_CANCELLED_ITEMS_PER_SESSION = 50;
+
+interface SessionTreeEntry {
+  readonly sessionID: string;
+  readonly depth: number;
+  readonly info?: SessionInfo;
+}
+
+interface SessionListApiLike {
+  readonly list?: (input: {
+    readonly parentID: string;
+    readonly limit: number;
+    readonly archived: boolean;
+  }) => Promise<{ readonly data?: unknown }>;
+}
+
+async function listChildSessions(
+  client: OpenCodeClient,
+  parentID: string,
+): Promise<readonly SessionInfo[]> {
+  const listApi = (client.session as unknown as SessionListApiLike).list;
+  if (typeof listApi !== "function") return [];
+  const response = await listApi
+    .call(client.session, {
+      parentID,
+      limit: MAX_CHILD_SESSIONS_PER_LEVEL,
+      archived: false,
+    })
+    .catch(() => undefined);
+  const data = response?.data;
+  if (!Array.isArray(data)) return [];
+  return data.filter((entry): entry is SessionInfo => entry !== null && typeof entry === "object");
+}
+
+/**
+ * Breadth-first walk of a session tree (root + descendants) bounded by depth,
+ * per-level page size and a global session cap. Transient `session.list`
+ * failures degrade to the subtree discovered so far.
+ */
+async function collectSessionTree(
+  client: OpenCodeClient,
+  rootSessionID: string,
+  maxDepth: number,
+): Promise<SessionTreeEntry[]> {
+  const entries: SessionTreeEntry[] = [{ sessionID: rootSessionID, depth: 0 }];
+  const seen = new Set<string>([rootSessionID]);
+  const depthLimit = Math.max(0, Math.floor(maxDepth));
+  let frontier: readonly string[] = [rootSessionID];
+
+  for (let depth = 1; depth <= depthLimit; depth += 1) {
+    if (frontier.length === 0 || entries.length >= MAX_CASCADE_TREE_SESSIONS) break;
+
+    const childLists = await Promise.all(
+      frontier.map((parentID) => listChildSessions(client, parentID)),
+    );
+
+    const nextFrontier: string[] = [];
+    for (const children of childLists) {
+      for (const child of children) {
+        if (entries.length >= MAX_CASCADE_TREE_SESSIONS) break;
+        const childID = typeof child.id === "string" ? child.id : "";
+        if (childID.length === 0 || seen.has(childID)) continue;
+        seen.add(childID);
+        entries.push({ sessionID: childID, depth, info: child });
+        nextFrontier.push(childID);
+      }
+    }
+    frontier = nextFrontier;
+  }
+
+  return entries;
+}
+
+interface SessionInboxApiLike {
+  readonly list?: (input: {
+    readonly sessionID: string;
+  }) => Promise<readonly { readonly id?: unknown }[]>;
+  readonly cancel?: (input: {
+    readonly sessionID: string;
+    readonly inboxID: string;
+  }) => Promise<unknown>;
+  readonly remove?: (input: {
+    readonly sessionID: string;
+    readonly inboxID: string;
+  }) => Promise<unknown>;
+}
+
+interface SessionFormApiLike {
+  readonly list?: (input: {
+    readonly sessionID: string;
+  }) => Promise<readonly { readonly id?: unknown }[]>;
+  readonly cancel?: (input: {
+    readonly sessionID: string;
+    readonly formID: string;
+    readonly message?: string;
+  }) => Promise<unknown>;
+}
+
+async function cancelQueuedInboxItems(client: OpenCodeClient, sessionID: string): Promise<number> {
+  const inboxApi = (client.session as unknown as { readonly inbox?: SessionInboxApiLike }).inbox;
+  if (typeof inboxApi?.list !== "function") return 0;
+
+  const listInbox = inboxApi.list.bind(inboxApi);
+  const cancelInbox =
+    typeof inboxApi.cancel === "function"
+      ? inboxApi.cancel.bind(inboxApi)
+      : typeof inboxApi.remove === "function"
+        ? inboxApi.remove.bind(inboxApi)
+        : undefined;
+  if (cancelInbox === undefined) return 0;
+
+  const items = await listInbox({ sessionID }).catch(() => []);
+  let cancelled = 0;
+
+  for (const item of items.slice(0, MAX_CANCELLED_ITEMS_PER_SESSION)) {
+    const inboxID = typeof item.id === "string" ? item.id.trim() : "";
+    if (inboxID.length === 0) continue;
+    const ok = await cancelInbox({ sessionID, inboxID })
+      .then(() => true)
+      .catch(() => false);
+    if (ok) cancelled += 1;
+  }
+
+  return cancelled;
+}
+
+async function cancelPendingSessionForms(
+  client: OpenCodeClient,
+  sessionID: string,
+): Promise<number> {
+  const formApi = (client.session as unknown as { readonly form?: SessionFormApiLike }).form;
+  if (typeof formApi?.list !== "function" || typeof formApi.cancel !== "function") {
+    return 0;
+  }
+  const listForms = formApi.list.bind(formApi);
+  const cancelForm = formApi.cancel.bind(formApi);
+  const forms = await listForms({ sessionID }).catch(() => []);
+  let cancelled = 0;
+
+  for (const form of forms.slice(0, MAX_CANCELLED_ITEMS_PER_SESSION)) {
+    const formID = typeof form.id === "string" ? form.id.trim() : "";
+    if (formID.length === 0) continue;
+    const ok = await cancelForm({ sessionID, formID, message: "Cancelled by opencode_abort." })
+      .then(() => true)
+      .catch(() => false);
+    if (ok) cancelled += 1;
+  }
+
+  return cancelled;
+}
+
+/**
+ * Walks child + grandchild (up to `maxDepth`) subagent sessions of
+ * `rootSessionID` and returns every pending permission request with the
+ * session that owns it.
+ *
+ * The root session itself is intentionally excluded: callers already track its
+ * own pending requests. Results are deduplicated by request id and redacted.
+ */
+export async function collectDescendantPermissions(
+  client: OpenCodeClient,
+  rootSessionID: string,
+  secrets: readonly (string | undefined)[] = [],
+  maxDepth = 3,
+): Promise<readonly DescendantPermissionRequest[]> {
+  const tree = await collectSessionTree(client, rootSessionID, maxDepth);
+  const descendants = tree.filter((entry) => entry.depth > 0);
+  if (descendants.length === 0) return [];
+
+  const permissionApi = client.permission as unknown as
+    | {
+        readonly list?: (input: { readonly sessionID: string }) => Promise<
+          readonly {
+            readonly id: string;
+            readonly action: string;
+            readonly resources: readonly string[];
+          }[]
+        >;
+      }
+    | undefined;
+  if (typeof permissionApi?.list !== "function") return [];
+  const listPending = permissionApi.list.bind(client.permission);
+
+  const results: DescendantPermissionRequest[] = [];
+  const seen = new Set<string>();
+
+  await mapWithConcurrency(descendants, DEFAULT_CHILD_ACTIVITY_CONCURRENCY, async (entry) => {
+    const pending = await listPending({ sessionID: entry.sessionID }).catch(() => []);
+    for (const request of pending) {
+      const requestID = typeof request.id === "string" ? request.id.trim() : "";
+      if (requestID.length === 0 || seen.has(requestID)) continue;
+      seen.add(requestID);
+      const action = typeof request.action === "string" ? request.action : "unknown";
+      const resources = Array.isArray(request.resources)
+        ? request.resources.filter((value): value is string => typeof value === "string")
+        : [];
+      results.push({
+        session_id: entry.sessionID,
+        id: requestID,
+        action: redactSecrets(action, secrets),
+        resources: resources.map((resource) => redactSecrets(resource, secrets)),
+      });
+    }
+  });
+
+  return results.sort(
+    (a, b) => a.session_id.localeCompare(b.session_id) || a.id.localeCompare(b.id),
+  );
+}
+
 export async function cascadeAbortSession(
   client: OpenCodeClient,
   sessionID: string,
   abortSettleMs: number,
-): Promise<AbortSessionResult> {
-  const [runningJobs, childrenRes, activeMap] = await Promise.all([
+): Promise<CascadeAbortResult> {
+  const [runningJobs, activeMap, sessionTree] = await Promise.all([
     client.experimental?.job
       ?.list({ sessionID, status: "running", descendants: true })
       .catch(() => [] as JobInfo[]) ?? Promise.resolve([] as JobInfo[]),
-    client.session
-      .list({ parentID: sessionID, limit: 20, archived: false })
-      .catch(() => ({ data: [] })),
     client.session.active().catch(() => ({})),
+    collectSessionTree(client, sessionID, MAX_CASCADE_TREE_DEPTH),
   ]);
 
   const childSessionIds = new Set<string>();
@@ -219,12 +450,34 @@ export async function cascadeAbortSession(
     }
   }
 
-  for (const child of childrenRes.data) {
+  const directChildren = sessionTree.flatMap((entry) =>
+    entry.depth === 1 && entry.info !== undefined ? [entry.info] : [],
+  );
+  for (const child of directChildren) {
     const childActive = Object.prototype.hasOwnProperty.call(activeMap, child.id);
     if (deriveSessionState(child, childActive) === "running") {
       childSessionIds.add(child.id);
     }
   }
+
+  // Cancel queued work (inbox items + interactive forms) across the whole
+  // subtree BEFORE interrupting, so nothing queued can immediately re-wake a
+  // session that is about to be interrupted.
+  const cleanupSessionIds = new Set<string>([sessionID, ...childSessionIds]);
+  for (const entry of sessionTree) cleanupSessionIds.add(entry.sessionID);
+
+  let cancelledInboxItems = 0;
+  let cancelledForms = 0;
+  await Promise.all(
+    [...cleanupSessionIds].map(async (targetSessionID) => {
+      const [inbox, forms] = await Promise.all([
+        cancelQueuedInboxItems(client, targetSessionID),
+        cancelPendingSessionForms(client, targetSessionID),
+      ]);
+      cancelledInboxItems += inbox;
+      cancelledForms += forms;
+    }),
+  );
 
   let cancelledJobsCount = 0;
   const interruptedChildren: string[] = [];
@@ -280,5 +533,7 @@ export async function cascadeAbortSession(
     interrupted,
     ...(cancelledJobsCount > 0 ? { cancelled_jobs: cancelledJobsCount } : {}),
     ...(interruptedChildren.length > 0 ? { interrupted_children: interruptedChildren } : {}),
+    ...(cancelledInboxItems > 0 ? { cancelled_inbox_items: cancelledInboxItems } : {}),
+    ...(cancelledForms > 0 ? { cancelled_forms: cancelledForms } : {}),
   };
 }

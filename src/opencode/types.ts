@@ -1,6 +1,14 @@
 import type { OpenCodeClient } from "@opencode/client";
 import type { PermissionMode } from "../config.js";
 import type { LiveStatusStore } from "../live-status.js";
+import type { ImportedSessionTransfer, SessionTransferPayload } from "./export.js";
+import type {
+  SessionCommandRunResult,
+  WorkspaceCommand,
+  WorkspaceFileMatch,
+  WorkspaceSkill,
+} from "./workspace-extras.js";
+import type { CreateWorktreeResult, WorktreeSummary } from "./worktrees.js";
 import type {
   ActiveBackgroundJob,
   CompactDiffSummary,
@@ -95,12 +103,25 @@ export interface ListSessionsResult {
   readonly server_version?: string;
 }
 
+/** Optional Git worktree requested for a brand-new session. */
+export interface WorktreeRequest {
+  readonly name?: string;
+  readonly branch?: string;
+  /** Best-effort command launched inside the fresh worktree (`npm run dev`). */
+  readonly start_command?: string;
+}
+
 export interface CreateSessionParams {
   readonly cwd: string;
   readonly title?: string;
   readonly model?: string;
   readonly agent?: string;
   readonly permission_mode?: "safe" | "readonly";
+  /**
+   * When truthy, create a Git worktree first and bind the session to it.
+   * `true` uses daemon defaults; an object forwards `name`/`branch`.
+   */
+  readonly worktree?: boolean | WorktreeRequest;
 }
 
 export interface CreateSessionResult {
@@ -110,6 +131,16 @@ export interface CreateSessionResult {
   readonly model?: string;
   readonly agent?: string;
   readonly permission_mode: PermissionMode;
+  /** Directory of the worktree the session was created in, when requested. */
+  readonly worktree_directory?: string;
+}
+
+/** Structured prompt attachments forwarded to `session.prompt`. */
+export interface PromptSessionAttachments {
+  /** Local paths or `file:`/`http(s):` URIs. */
+  readonly files?: readonly string[];
+  readonly skills?: readonly string[];
+  readonly agents?: readonly string[];
 }
 
 export interface PromptSessionParams {
@@ -120,6 +151,13 @@ export interface PromptSessionParams {
   readonly wait?: boolean;
   readonly timeout_ms?: number;
   readonly include_diff?: boolean;
+  /** Optional client-supplied idempotency id forwarded as `SessionPromptInput.id`. */
+  readonly request_id?: string;
+  /** `steer` redirects a running turn; `queue` waits for it to finish. */
+  readonly delivery?: "steer" | "queue";
+  readonly attachments?: PromptSessionAttachments;
+  /** Optional USD ceiling; the supervisor warns at 80% and aborts at 100%. */
+  readonly max_cost_usd?: number;
 }
 
 export interface PromptProgressHooks {
@@ -143,6 +181,8 @@ export interface PromptSessionResult {
   readonly active_background_jobs?: readonly ActiveBackgroundJob[];
   readonly diff?: CompactDiffSummary;
   readonly note?: string;
+  /** Set when `max_cost_usd` was reached and the session tree was aborted. */
+  readonly cost_limit_exceeded?: boolean;
 }
 
 export interface SessionStatusParams {
@@ -150,6 +190,30 @@ export interface SessionStatusParams {
   readonly messages_limit?: number;
   readonly include_diff?: boolean;
   readonly wait_ms?: number;
+}
+
+/** Compact agent TODO entry surfaced by `opencode_session_status`. */
+export interface SessionTodoSummary {
+  readonly id?: string;
+  readonly content: string;
+  readonly status: string;
+  readonly priority?: string;
+}
+
+/** Compact workspace VCS summary surfaced by `opencode_session_status`. */
+export interface SessionVcsSummary {
+  readonly branch?: string;
+  readonly dirty?: boolean;
+  readonly ahead?: number;
+  readonly behind?: number;
+}
+
+/** Pending permission owned by a child/grandchild subagent session. */
+export interface DescendantPermissionSummary {
+  readonly id: string;
+  readonly session_id: string;
+  readonly action: string;
+  readonly resources: readonly string[];
 }
 
 export interface SessionStatusResult {
@@ -171,6 +235,16 @@ export interface SessionStatusResult {
     readonly resources: readonly string[];
   }[];
   readonly active_background_jobs?: readonly ActiveBackgroundJob[];
+  /** Queued prompts not yet processed by the daemon (Fase 10). */
+  readonly queued_inbox_count?: number;
+  /** Interactive forms awaiting user input (Fase 10). */
+  readonly pending_forms_count?: number;
+  /** Pending permissions owned by child/grandchild subagent sessions. */
+  readonly descendant_permissions?: readonly DescendantPermissionSummary[];
+  /** Agent TODO list when the daemon exposes one. */
+  readonly todos?: readonly SessionTodoSummary[];
+  /** Workspace VCS snapshot (branch/dirty/ahead/behind). */
+  readonly vcs?: SessionVcsSummary;
   readonly recent_messages: readonly CompactMessage[];
   readonly diff?: CompactDiffSummary;
 }
@@ -198,11 +272,17 @@ export interface AbortSessionResult {
   readonly interrupted: boolean;
   readonly cancelled_jobs?: number;
   readonly interrupted_children?: readonly string[];
+  /** Queued inbox items cancelled across the aborted session tree. */
+  readonly cancelled_inbox_items?: number;
+  /** Pending interactive forms cancelled across the aborted session tree. */
+  readonly cancelled_forms?: number;
 }
 
 export interface SummarizeSessionParams {
   readonly session_id: string;
   readonly focus?: string;
+  /** Optional explicit `provider/model[#variant]` for the fast handoff path. */
+  readonly model?: string;
 }
 
 export interface SummarizeSessionResult {
@@ -391,6 +471,42 @@ export interface BridgeBackend {
     readonly save_to_file?: boolean;
   }): Promise<ExportSessionResult>;
   getSessionTimeline(params: SessionTimelineParams): Promise<SessionTimelineResult>;
+  // App-only capabilities consumed by `opencode_manage_session` / the UI panel.
+  listWorktrees(params: { readonly cwd: string }): Promise<readonly WorktreeSummary[]>;
+  createWorktree(params: {
+    readonly cwd: string;
+    readonly name?: string;
+    readonly branch?: string;
+    readonly start_command?: string;
+  }): Promise<CreateWorktreeResult>;
+  removeWorktree(params: {
+    readonly cwd: string;
+    readonly directory: string;
+    readonly force?: boolean;
+  }): Promise<{ readonly directory: string; readonly removed: true }>;
+  moveSession(params: {
+    readonly session_id: string;
+    readonly directory: string;
+  }): Promise<{ readonly session_id: string; readonly directory: string }>;
+  importSession(params: {
+    readonly data: SessionTransferPayload;
+    readonly cwd?: string;
+  }): Promise<ImportedSessionTransfer>;
+  listWorkspaceCommands(params: { readonly cwd: string }): Promise<readonly WorkspaceCommand[]>;
+  listWorkspaceSkills(params: { readonly cwd: string }): Promise<readonly WorkspaceSkill[]>;
+  findWorkspaceFiles(params: {
+    readonly cwd: string;
+    readonly query: string;
+    readonly limit?: number;
+  }): Promise<readonly WorkspaceFileMatch[]>;
+  runSessionCommand(params: {
+    readonly session_id: string;
+    readonly command: string;
+    readonly arguments?: string | readonly string[];
+  }): Promise<SessionCommandRunResult>;
+  markSessionViewed(params: {
+    readonly session_id: string;
+  }): Promise<{ readonly session_id: string; readonly viewed: boolean }>;
   getBridgeDefaults(): Promise<BridgeDefaults>;
   updateBridgeDefaults(patch: UpdateBridgeDefaultsInput): Promise<BridgeDefaults>;
   getActiveSecrets(): readonly (string | undefined)[];

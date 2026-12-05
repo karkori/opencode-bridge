@@ -39,6 +39,41 @@ const inputSchema = z.object({
     .boolean()
     .optional()
     .describe("Include compact diff summary of modified files on completion (default: true)."),
+  request_id: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe(
+      "Optional idempotency id forwarded as SessionPromptInput.id so retries never duplicate a prompt.",
+    ),
+  delivery: z
+    .enum(["steer", "queue"])
+    .optional()
+    .describe(
+      "Delivery mode while the session is running: 'steer' redirects the active turn, 'queue' waits for it to finish.",
+    ),
+  attachments: z
+    .object({
+      files: z
+        .array(z.string().min(1))
+        .max(20)
+        .optional()
+        .describe("Local paths or file:/http(s): URIs to attach."),
+      skills: z.array(z.string().min(1)).max(20).optional().describe("Skill ids to attach."),
+      agents: z.array(z.string().min(1)).max(10).optional().describe("Agent names to attach."),
+    })
+    .optional()
+    .describe("Structured prompt attachments (files, skills, agents)."),
+  max_cost_usd: z
+    .number()
+    .positive()
+    .max(1_000)
+    .optional()
+    .describe(
+      "Optional USD ceiling for this turn: warns at 80% and auto-aborts the session tree at 100%.",
+    ),
 });
 
 const outputSchema = z.object({
@@ -62,6 +97,7 @@ const outputSchema = z.object({
   active_background_jobs: z.array(activeBackgroundJobSchema).optional(),
   diff: compactDiffSummarySchema.optional(),
   note: z.string().optional(),
+  cost_limit_exceeded: z.boolean().optional(),
 });
 
 export function registerPromptTool(server: McpServer, deps: ToolDeps): void {
@@ -79,6 +115,14 @@ export function registerPromptTool(server: McpServer, deps: ToolDeps): void {
       openWorldHint: true,
     },
     async execute(args, _ctx, progress) {
+      const attachments =
+        args.attachments === undefined
+          ? undefined
+          : {
+              ...(args.attachments.files !== undefined ? { files: args.attachments.files } : {}),
+              ...(args.attachments.skills !== undefined ? { skills: args.attachments.skills } : {}),
+              ...(args.attachments.agents !== undefined ? { agents: args.attachments.agents } : {}),
+            };
       const result = await deps.backend.promptSession(
         {
           session_id: args.session_id,
@@ -88,6 +132,10 @@ export function registerPromptTool(server: McpServer, deps: ToolDeps): void {
           ...(args.wait !== undefined ? { wait: args.wait } : {}),
           ...(args.timeout_ms !== undefined ? { timeout_ms: args.timeout_ms } : {}),
           ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
+          ...(args.request_id !== undefined ? { request_id: args.request_id } : {}),
+          ...(args.delivery !== undefined ? { delivery: args.delivery } : {}),
+          ...(attachments !== undefined ? { attachments } : {}),
+          ...(args.max_cost_usd !== undefined ? { max_cost_usd: args.max_cost_usd } : {}),
         },
         progress,
       );
@@ -116,6 +164,12 @@ export function registerPromptTool(server: McpServer, deps: ToolDeps): void {
             const activity = j.current_activity ? ` — current: ${j.current_activity}` : "";
             return `- [${j.kind}] ${j.label}${elapsed}${child}${activity}`;
           }),
+        );
+      }
+      if (result.cost_limit_exceeded) {
+        lines.push(
+          "",
+          "Cost limit exceeded: the session tree was auto-aborted by the max_cost_usd guardrail.",
         );
       }
       if (result.note) {
@@ -167,6 +221,9 @@ export function registerPromptTool(server: McpServer, deps: ToolDeps): void {
               }
             : {}),
           ...(result.note !== undefined ? { note: result.note } : {}),
+          ...(result.cost_limit_exceeded !== undefined
+            ? { cost_limit_exceeded: result.cost_limit_exceeded }
+            : {}),
         },
       };
     },

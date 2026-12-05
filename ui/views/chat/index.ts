@@ -1,9 +1,9 @@
-import { openSessionDetail } from "../../api";
+import { handleRetryWithModel, markSessionViewed, openSessionDetail } from "../../api";
 import { buildViewHeader } from "../../components/view-header";
 import { el } from "../../dom";
-import { goHome } from "../../router";
+import { goHome, registerRouteCleanup } from "../../router";
 import { state } from "../../state";
-import type { SessionStatusData, TimelineItem } from "../../types";
+import type { RetryTurnEventDetail, SessionStatusData, TimelineItem } from "../../types";
 import { buildChatComposer, clearComposerCaches, patchComposerDynamic } from "./composer";
 import { buildChatHeader, chatHeaderSignature } from "./header";
 import { buildLiveRow, buildTimelineContainer, clearTimelineOpenSteps } from "./timeline";
@@ -20,6 +20,14 @@ let timelineSlot: HTMLElement | null = null;
 let liveSlot: HTMLElement | null = null;
 let jumpBtn: HTMLButtonElement | null = null;
 
+let detachRetryListener: (() => void) | null = null;
+
+/** Removes the F7 retry listener from the previous chat root (no leaks). */
+function disposeChatListeners(): void {
+  detachRetryListener?.();
+  detachRetryListener = null;
+}
+
 function resetMounted(): void {
   mountedSessionId = null;
   lastHeaderSig = "";
@@ -28,6 +36,30 @@ function resetMounted(): void {
   lastLastItemId = null;
   clearTimelineOpenSteps();
   clearComposerCaches();
+}
+
+/**
+ * F7 — the timeline dispatches `opencode:retry-turn` (it is intentionally not
+ * aware of the fork+prompt orchestration). This view owns the handler and
+ * cleans it up both on rebuild and on route exit.
+ */
+function attachRetryListener(root: HTMLElement): void {
+  const onRetryTurn = (event: Event): void => {
+    const detail = (event as CustomEvent<RetryTurnEventDetail>).detail;
+    if (!detail || typeof detail.sessionId !== "string") return;
+    if (typeof detail.promptText !== "string" || typeof detail.model !== "string") return;
+    if (detail.promptText.trim().length === 0 || detail.model.trim().length === 0) return;
+    void handleRetryWithModel(detail.sessionId, detail.promptText, detail.model);
+  };
+
+  root.addEventListener("opencode:retry-turn", onRetryTurn);
+  const unregisterRouteCleanup = registerRouteCleanup(() => {
+    root.removeEventListener("opencode:retry-turn", onRetryTurn);
+  });
+  detachRetryListener = () => {
+    root.removeEventListener("opencode:retry-turn", onRetryTurn);
+    unregisterRouteCleanup();
+  };
 }
 
 export type TimelineGrowth = "none" | "append" | "prepend";
@@ -171,7 +203,12 @@ export function renderSessionDetail(container: HTMLElement): void {
     mountedSessionId = detail.session_id;
   }
 
+  disposeChatListeners();
+  // Best-effort read receipt: clears the F2 unread badge without blocking render.
+  void markSessionViewed(detail.session_id);
+
   chatRoot = el("div", "chat");
+  attachRetryListener(chatRoot);
   headerSlot = el("div");
   timelineSlot = el("div", "chat-timeline");
   liveSlot = el("div");

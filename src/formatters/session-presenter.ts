@@ -55,7 +55,23 @@ export interface CompactTokenUsage {
   readonly total: number;
 }
 
-export interface CompactSessionSummary {
+/** Largest epoch millisecond value a JS `Date` can represent (mirrors `truncation.ts`). */
+const MAX_VALID_EPOCH_MS = 8.64e15;
+
+/**
+ * F2 — attention metadata derived from `SessionInfo.time.viewed`.
+ *
+ * Both fields are strictly optional so older daemons (or sessions the user has
+ * never opened) produce byte-identical summaries to previous releases.
+ */
+export interface SessionAttention {
+  /** ISO timestamp of the last time the user viewed the session. */
+  readonly viewed_at?: string;
+  /** `true` only when the session settled with newer activity than `viewed_at`. */
+  readonly unread?: boolean;
+}
+
+export interface CompactSessionSummary extends SessionAttention {
   readonly session_id: string;
   readonly title: string;
   readonly status: SessionRunState;
@@ -99,6 +115,36 @@ export function deriveSessionState(
   return "idle";
 }
 
+function validEpochMs(value: number | undefined): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  if (Math.abs(value) > MAX_VALID_EPOCH_MS) return undefined;
+  return Number.isNaN(new Date(value).getTime()) ? undefined : value;
+}
+
+/**
+ * F2 — computes the attention badge from `SessionInfo.time.viewed`.
+ *
+ * `viewed_at` is emitted only for a real timestamp, and `unread` only when the
+ * session has newer activity than the last view *and* is not still running
+ * (a running session is "in progress", not "unread"). Everything else is
+ * omitted rather than sent as `false`, keeping existing payloads unchanged.
+ */
+export function deriveSessionAttention(
+  session: SessionInfo,
+  status: SessionRunState,
+): SessionAttention {
+  const viewed = validEpochMs(session.time.viewed);
+  if (viewed === undefined) return {};
+
+  const updated = validEpochMs(session.time.updated);
+  const unread = status !== "running" && updated !== undefined && updated > viewed;
+
+  return {
+    viewed_at: toIsoTimestamp(viewed),
+    ...(unread ? { unread: true } : {}),
+  };
+}
+
 export function formatSessionSummary(
   session: SessionInfo,
   isActive: boolean,
@@ -111,16 +157,18 @@ export function formatSessionSummary(
       ? session.cost
       : undefined;
   const archived = session.time.archived !== undefined ? true : undefined;
+  const status = deriveSessionState(session, isActive, hasActiveBackgroundJobs);
   return {
     session_id: session.id,
     title: session.title?.trim() || "(untitled)",
-    status: deriveSessionState(session, isActive, hasActiveBackgroundJobs),
+    status,
     cwd: session.location.directory,
     ...(model !== undefined ? { model } : {}),
     ...(session.agent !== undefined ? { agent: session.agent } : {}),
     ...(costUsd !== undefined ? { cost_usd: costUsd } : {}),
     ...(tokens !== undefined ? { tokens } : {}),
     ...(archived !== undefined ? { archived } : {}),
+    ...deriveSessionAttention(session, status),
     updated_at: toIsoTimestamp(session.time.updated),
     created_at: toIsoTimestamp(session.time.created),
   };

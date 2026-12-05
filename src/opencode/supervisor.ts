@@ -13,7 +13,7 @@ import {
 } from "../formatters.js";
 import type { Logger } from "../logger.js";
 import { evaluateRuntimePermission } from "../security.js";
-import { delay, listActiveBackgroundJobs } from "./jobs.js";
+import { cascadeAbortSession, delay, listActiveBackgroundJobs } from "./jobs.js";
 import { type MilestoneEvent, type MilestoneSnapshot, MilestoneTracker } from "./milestones.js";
 import type { PromptExecutionStatus, PromptProgressHooks } from "./types.js";
 
@@ -50,6 +50,8 @@ export interface SupervisorDeps {
   readonly getSecrets: () => readonly (string | undefined)[];
   readonly pollIntervalMs: number;
   readonly bgHandoffGraceMs: number;
+  /** Extra settle wait before re-checking a session tree after a cascade abort. Defaults to 0. */
+  readonly abortSettleMs?: number | undefined;
 }
 
 export interface SupervisorReconnectOptions {
@@ -84,6 +86,8 @@ export interface SupervisedSessionOutcome {
   readonly cancelled: boolean;
   readonly outcome: PromptExecutionStatus;
   readonly executionError?: string;
+  /** Set when the run was settled by the `maxCostUsd` guardrail. */
+  readonly costLimitExceeded?: boolean;
   readonly promptEnqueuedAt: number;
   readonly deniedPermissions: readonly DeniedPermissionRecord[];
   readonly latestActiveJobs: readonly ActiveBackgroundJob[];
@@ -120,6 +124,11 @@ export interface SuperviseSessionOptions {
     ((result: SupervisedSessionOutcome) => void | Promise<void>) | undefined;
   readonly reconnect?: SupervisorReconnectOptions | undefined;
   readonly milestoneCooldownMs?: number | undefined;
+  /**
+   * Optional cost guardrail. At >=80% the supervisor logs + emits one progress
+   * warning; at >=100% it cascades an abort and settles the run as interrupted.
+   */
+  readonly maxCostUsd?: number | undefined;
   readonly initialState?: SupervisorInitialState | undefined;
 }
 
@@ -186,6 +195,7 @@ interface InternalRunOptions {
   readonly callbacks: CommonCallbacks;
   readonly reconnect?: SupervisorReconnectOptions | undefined;
   readonly milestoneCooldownMs?: number | undefined;
+  readonly maxCostUsd?: number | undefined;
   readonly onEnqueued?: OnEnqueuedHook | undefined;
 }
 
@@ -211,6 +221,7 @@ interface SupervisorRunState {
   readonly controller: AbortController;
   readonly hooks: PromptProgressHooks;
   readonly cancelledFormIds: Set<string>;
+  readonly maxCostUsd: number | undefined;
   readonly resolvePermission: PermissionResolver;
   readonly checkDone: () => void;
   readonly markStreamConnected: () => void;
@@ -232,6 +243,14 @@ function readString(record: Record<string, unknown> | undefined, key: string): s
 function readStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is string => typeof item === "string");
+}
+
+function readFiniteNumber(
+  record: Record<string, unknown> | undefined,
+  key: string,
+): number | undefined {
+  const value = record?.[key];
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
 function safeError(error: unknown, secrets: readonly (string | undefined)[]): string {
@@ -498,6 +517,7 @@ interface SessionWatchOptions {
   readonly effectiveMode: PermissionMode;
   readonly requireTurnAssistant: boolean;
   readonly tracker: MilestoneTracker;
+  readonly maxCostUsd?: number | undefined;
   readonly initialState?: SupervisorInitialState | undefined;
 }
 
@@ -520,6 +540,11 @@ class SessionWatch {
   lastMilestone: MilestoneSnapshot | undefined;
   latestActiveJobs: ActiveBackgroundJob[];
 
+  readonly maxCostUsd: number | undefined;
+  costUsd: number | undefined;
+  budgetWarningEmitted = false;
+  costLimitExceeded = false;
+
   private readonly client: OpenCodeClient;
   private readonly deps: SupervisorDeps;
   private readonly onStateChange:
@@ -538,6 +563,12 @@ class SessionWatch {
     this.effectiveMode = options.effectiveMode;
     this.requireTurnAssistant = options.requireTurnAssistant;
     this.tracker = options.tracker;
+    this.maxCostUsd =
+      options.maxCostUsd !== undefined &&
+      Number.isFinite(options.maxCostUsd) &&
+      options.maxCostUsd > 0
+        ? options.maxCostUsd
+        : undefined;
 
     const initialJobs = options.initialState?.activeJobs ?? [];
     this.latestActiveJobs = [...initialJobs];
@@ -620,6 +651,17 @@ class SessionWatch {
 
   getChildSessionIds(): string[] {
     return [...this.knownChildSessionIds];
+  }
+
+  /**
+   * Records the latest monotonic session cost reported by SSE or polling.
+   * Lower/stale values are ignored so a reconnect cannot rewind the guardrail.
+   */
+  recordCost(costUsd: number): void {
+    if (!Number.isFinite(costUsd) || costUsd < 0) return;
+    if (this.costUsd === undefined || costUsd > this.costUsd) {
+      this.costUsd = costUsd;
+    }
   }
 
   async recordJobs(jobs: readonly ActiveBackgroundJob[]): Promise<void> {
@@ -720,6 +762,7 @@ class SessionWatch {
       ...(this.executionError !== undefined
         ? { executionError: redactSecrets(this.executionError, this.deps.getSecrets()) }
         : {}),
+      ...(this.costLimitExceeded ? { costLimitExceeded: true } : {}),
       promptEnqueuedAt: this.promptEnqueuedAt,
       deniedPermissions: [...this.deniedPermissions],
       latestActiveJobs: [...this.latestActiveJobs],
@@ -784,6 +827,10 @@ async function settleWatch(
 async function settleCompleted(state: SupervisorRunState, watch: SessionWatch): Promise<void> {
   if (watch.settled) return;
 
+  // Never report success when the optional budget guardrail has already been
+  // exceeded but the settle event beat the next polling tick.
+  if (await enforceCostBudget(state, watch)) return;
+
   const activeJobs = await listActiveBackgroundJobs(
     state.client,
     watch.sessionID,
@@ -819,6 +866,73 @@ async function settleCompleted(state: SupervisorRunState, watch: SessionWatch): 
   await settleWatch(state, watch, "completed");
 }
 
+const BUDGET_WARNING_RATIO = 0.8;
+
+function budgetExceededMessage(costUsd: number, maxCostUsd: number): string {
+  return `Session auto-aborted: cost reached $${costUsd.toFixed(4)} (max_cost_usd=$${maxCostUsd.toFixed(2)})`;
+}
+
+/**
+ * Applies the optional `maxCostUsd` guardrail for one watch.
+ *
+ * - >=80%: logs once and emits one progress warning (`budgetWarningEmitted`).
+ * - >=100%: cascades an abort (inbox/forms/jobs/descendants) and settles the
+ *   watch as `interrupted` with a redacted, explicit execution error.
+ *
+ * Returns `true` when the watch is settled (or already over budget), so callers
+ * must stop processing further events for this watch.
+ */
+async function enforceCostBudget(state: SupervisorRunState, watch: SessionWatch): Promise<boolean> {
+  const maxCostUsd = watch.maxCostUsd;
+  const costUsd = watch.costUsd;
+  if (watch.settled || maxCostUsd === undefined || costUsd === undefined) return false;
+
+  if (costUsd >= maxCostUsd) {
+    if (watch.costLimitExceeded) return true;
+    watch.costLimitExceeded = true;
+    const message = budgetExceededMessage(costUsd, maxCostUsd);
+    state.deps.logger.warn("OpenCode session cost limit reached; aborting session tree", {
+      session_id: watch.sessionID,
+      cost_usd: Number(costUsd.toFixed(6)),
+      max_cost_usd: maxCostUsd,
+    });
+    try {
+      await cascadeAbortSession(state.client, watch.sessionID, state.deps.abortSettleMs ?? 0);
+    } catch (error) {
+      state.deps.logger.warn("Failed to cascade-abort OpenCode session after cost limit", {
+        session_id: watch.sessionID,
+        error: safeError(error, state.deps.getSecrets()),
+      });
+    }
+    await settleWatch(state, watch, "interrupted", message);
+    return true;
+  }
+
+  if (costUsd >= maxCostUsd * BUDGET_WARNING_RATIO && !watch.budgetWarningEmitted) {
+    watch.budgetWarningEmitted = true;
+    const percent = Math.min(100, Math.max(0, Math.round((costUsd / maxCostUsd) * 100)));
+    const message = `Cost budget warning: $${costUsd.toFixed(4)} of $${maxCostUsd.toFixed(2)} (${percent}%) spent…`;
+    state.deps.logger.warn("OpenCode session approaching cost limit", {
+      session_id: watch.sessionID,
+      cost_usd: Number(costUsd.toFixed(6)),
+      max_cost_usd: maxCostUsd,
+      percent,
+    });
+    if (state.hooks.onProgress !== undefined) {
+      try {
+        await state.hooks.onProgress(percent, message);
+      } catch (error) {
+        state.deps.logger.warn("onProgress callback failed while reporting budget warning", {
+          session_id: watch.sessionID,
+          error: safeError(error, state.deps.getSecrets()),
+        });
+      }
+    }
+  }
+
+  return false;
+}
+
 async function dispatchEventToWatch(
   state: SupervisorRunState,
   watch: SessionWatch,
@@ -847,6 +961,11 @@ async function dispatchEventToWatch(
   }
 
   if (type === "session.usage.updated") {
+    const costUsd = readFiniteNumber(data, "cost") ?? readFiniteNumber(data, "costUsd");
+    if (costUsd !== undefined) {
+      watch.recordCost(Math.max(0, costUsd));
+      if (await enforceCostBudget(state, watch)) return;
+    }
     await emitMilestone(state, watch, event, invokeMilestoneCallback);
     return;
   }
@@ -1095,6 +1214,16 @@ async function pollWatch(
     }),
   );
 
+  if (watch.maxCostUsd !== undefined) {
+    const usageSnapshot = await state.client.session
+      .get({ sessionID: watch.sessionID })
+      .catch(() => undefined);
+    if (usageSnapshot !== undefined) {
+      watch.recordCost(usageSnapshot.cost);
+      if (await enforceCostBudget(state, watch)) return;
+    }
+  }
+
   const isStillActive = Object.prototype.hasOwnProperty.call(activeMap, watch.sessionID);
   const activeJobs = await listActiveBackgroundJobs(
     state.client,
@@ -1130,6 +1259,9 @@ async function pollWatch(
     state.client.session.get({ sessionID: watch.sessionID }),
     state.client.message.list({ sessionID: watch.sessionID, limit: 10, order: "desc" }),
   ]);
+
+  watch.recordCost(sessionSnapshot.cost);
+  if (await enforceCostBudget(state, watch)) return;
 
   if (deriveSessionState(sessionSnapshot, false, false) === "running") {
     watch.resumeWatching();
@@ -1239,6 +1371,7 @@ async function runSupervisor(options: InternalRunOptions): Promise<SuperviseSess
         effectiveMode: spec.effectiveMode,
         requireTurnAssistant: spec.requireTurnAssistant,
         tracker,
+        maxCostUsd: options.maxCostUsd,
         initialState: spec.initialState,
       },
     );
@@ -1290,6 +1423,7 @@ async function runSupervisor(options: InternalRunOptions): Promise<SuperviseSess
     controller,
     hooks: options.hooks,
     cancelledFormIds,
+    maxCostUsd: options.maxCostUsd,
     resolvePermission,
     checkDone,
     markStreamConnected: () => {
@@ -1400,6 +1534,7 @@ export async function superviseSession(
     },
     reconnect: options.reconnect,
     milestoneCooldownMs: options.milestoneCooldownMs,
+    maxCostUsd: options.maxCostUsd,
     onEnqueued: options.onEnqueued,
   });
 

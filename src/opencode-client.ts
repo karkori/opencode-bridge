@@ -18,9 +18,18 @@ import type {
 } from "./live-status.js";
 import type { Logger } from "./logger.js";
 import { DiscoveryManager, isConnectionError } from "./opencode/discovery-manager.js";
-import { exportSessionMarkdown } from "./opencode/export.js";
+import {
+  type ImportedSessionTransfer,
+  type SessionTransferPayload,
+  exportSessionMarkdown,
+  importSessionTransfer,
+} from "./opencode/export.js";
 import { generateSessionSummary } from "./opencode/handoff.js";
-import { cascadeAbortSession, listActiveBackgroundJobs } from "./opencode/jobs.js";
+import {
+  cascadeAbortSession,
+  collectDescendantPermissions,
+  listActiveBackgroundJobs,
+} from "./opencode/jobs.js";
 import { ModelCatalogCache, listModelsCatalog } from "./opencode/models.js";
 import type { MilestoneSnapshot } from "./opencode/milestones.js";
 import { SessionOperationQueue } from "./opencode/session-queue.js";
@@ -31,6 +40,7 @@ import type {
   BridgeBackend,
   CreateSessionParams,
   CreateSessionResult,
+  DescendantPermissionSummary,
   ExportSessionResult,
   ForkSessionParams,
   ForkSessionResult,
@@ -53,10 +63,33 @@ import type {
 } from "./opencode/types.js";
 import {
   type WaiterDeps,
+  buildSessionPromptInput,
   enqueueAndWaitForPrompt,
   formatSafeError,
   waitUntilSessionSettles,
 } from "./opencode/waiter.js";
+import {
+  type SessionCommandRunResult,
+  type WorkspaceCommand,
+  type WorkspaceFileMatch,
+  type WorkspaceSkill,
+  findWorkspaceFiles as findWorkspaceFilesInCwd,
+  getSessionTodos,
+  listPendingInboxAndForms,
+  listWorkspaceCommands as listCommandsInCwd,
+  listWorkspaceSkills as listSkillsInCwd,
+  markSessionViewed as markViewedInDaemon,
+  runSessionCommand as runCommandInSession,
+} from "./opencode/workspace-extras.js";
+import {
+  type CreateWorktreeResult,
+  type WorktreeSummary,
+  createWorktree as createWorktreeForCwd,
+  getVcsSnapshot,
+  listWorktrees as listWorktreesForCwd,
+  moveSessionToDirectory,
+  removeWorktree as removeWorktreeForCwd,
+} from "./opencode/worktrees.js";
 import type { BridgeDefaults, PreferencesStore, UpdateBridgeDefaultsInput } from "./preferences.js";
 import {
   type ParsedModelRef,
@@ -362,7 +395,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
   }
 
   async createSession(params: CreateSessionParams): Promise<CreateSessionResult> {
-    const cwd = await resolveAndValidateCwd(params.cwd, {
+    const baseCwd = await resolveAndValidateCwd(params.cwd, {
       allowedRoots: this.config.allowedRoots,
     });
     const title = params.title?.trim();
@@ -408,9 +441,33 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
     return this.withClient(
       async (client) => {
+        // Worktree isolation is created before the session so no prompt ever
+        // runs in the shared checkout when the caller asked for isolation.
+        let targetCwd = baseCwd;
+        let worktreeDirectory: string | undefined;
+        if (params.worktree !== undefined && params.worktree !== false) {
+          const request = typeof params.worktree === "object" ? params.worktree : {};
+          const worktree = await createWorktreeForCwd(
+            client,
+            {
+              cwd: baseCwd,
+              ...(request.name !== undefined ? { name: request.name } : {}),
+              ...(request.branch !== undefined ? { branch: request.branch } : {}),
+              ...(request.start_command !== undefined
+                ? { startCommand: request.start_command }
+                : {}),
+            },
+            this.getActiveSecrets(),
+          );
+          targetCwd = await resolveAndValidateCwd(worktree.directory, {
+            allowedRoots: this.config.allowedRoots,
+          });
+          worktreeDirectory = targetCwd;
+        }
+
         const created = await client.session.create({
           ...(explicitTitle !== undefined ? { title: explicitTitle } : {}),
-          location: { directory: cwd },
+          location: { directory: targetCwd },
           permissions,
           ...(parsedModel !== undefined ? { model: parsedModel } : {}),
           ...(effectiveAgent !== undefined ? { agent: effectiveAgent } : {}),
@@ -421,6 +478,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
           session_id: created.id,
           cwd: created.location.directory,
           permission_mode: effectiveMode,
+          ...(worktreeDirectory !== undefined ? { worktree_directory: worktreeDirectory } : {}),
         });
 
         const modelStr = formatModelRef(created.model);
@@ -431,6 +489,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
           ...(modelStr !== undefined ? { model: modelStr } : {}),
           ...(created.agent !== undefined ? { agent: created.agent } : {}),
           permission_mode: effectiveMode,
+          ...(worktreeDirectory !== undefined ? { worktree_directory: worktreeDirectory } : {}),
         };
       },
       { retryOnConnectionError: false },
@@ -480,8 +539,30 @@ export class OpenCodeBridgeService implements BridgeBackend {
       this.sessionModes.set(sessionID, effectiveMode);
       this.liveTitles.set(sessionID, existing.title?.trim() || "(untitled)");
 
+      const requestID = params.request_id?.trim();
+      const maxCostUsd =
+        params.max_cost_usd !== undefined &&
+        Number.isFinite(params.max_cost_usd) &&
+        params.max_cost_usd > 0
+          ? params.max_cost_usd
+          : undefined;
+      const enqueueOptions = {
+        sessionID,
+        promptText,
+        timeoutMs,
+        includeDiff,
+        effectiveMode,
+        hooks,
+        ...(requestID !== undefined && requestID.length > 0 ? { promptId: requestID } : {}),
+        ...(params.delivery !== undefined ? { delivery: params.delivery } : {}),
+        ...(params.attachments !== undefined ? { attachments: params.attachments } : {}),
+        ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
+      };
+
       if (!wait) {
-        await client.session.prompt({ sessionID, text: promptText });
+        // Same input builder as the blocking path: idempotency id, delivery and
+        // structured attachments must never diverge between modes.
+        await client.session.prompt(buildSessionPromptInput(enqueueOptions));
         await this.upsertLiveEntry({
           session_id: sessionID,
           title: this.liveTitles.get(sessionID) ?? "(untitled)",
@@ -492,10 +573,14 @@ export class OpenCodeBridgeService implements BridgeBackend {
         });
         const modelStr = formatModelRef(parsedModel ?? existing.model);
         const watchHint = this.buildWatchCommandHint(sessionID);
+        const costHint =
+          maxCostUsd !== undefined
+            ? " max_cost_usd is only enforced while waiting; call opencode_session_status with wait_ms to arm it."
+            : "";
         const note =
           watchHint.length > 0
-            ? `Prompt enqueued asynchronously (wait=false).${watchHint} (or call opencode_session_status / opencode_abort).`
-            : "Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.";
+            ? `Prompt enqueued asynchronously (wait=false).${watchHint} (or call opencode_session_status / opencode_abort).${costHint}`
+            : `Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.${costHint}`;
         return {
           session_id: sessionID,
           status: "running",
@@ -505,11 +590,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
         };
       }
 
-      return enqueueAndWaitForPrompt(
-        client,
-        { sessionID, promptText, timeoutMs, includeDiff, effectiveMode, hooks },
-        this.getWaiterDeps(),
-      );
+      return enqueueAndWaitForPrompt(client, enqueueOptions, this.getWaiterDeps());
     });
   }
 
@@ -572,6 +653,15 @@ export class OpenCodeBridgeService implements BridgeBackend {
         activeMap,
         true,
       );
+      // Fase 10 extras: every helper degrades to an empty result when the
+      // daemon (or a test double) does not expose the optional endpoint, so
+      // older daemons keep returning a byte-identical snapshot.
+      const [pendingInboxAndForms, descendantPermissions, todos, vcs] = await Promise.all([
+        listPendingInboxAndForms(client, sessionID, this.getActiveSecrets()),
+        collectDescendantPermissions(client, sessionID, this.getActiveSecrets()),
+        getSessionTodos(client, sessionID, this.getActiveSecrets()),
+        getVcsSnapshot(client, sessionInfo.location.directory, this.getActiveSecrets()),
+      ]);
       const isActive = Object.prototype.hasOwnProperty.call(activeMap, sessionID);
       const chronological = [...messagesRes.data].reverse();
       const recentMessages = formatCompactMessages(
@@ -630,6 +720,26 @@ export class OpenCodeBridgeService implements BridgeBackend {
         ...(activeBackgroundJobs.length > 0
           ? { active_background_jobs: activeBackgroundJobs }
           : {}),
+        ...(pendingInboxAndForms.inboxCount > 0
+          ? { queued_inbox_count: pendingInboxAndForms.inboxCount }
+          : {}),
+        ...(pendingInboxAndForms.formsCount > 0
+          ? { pending_forms_count: pendingInboxAndForms.formsCount }
+          : {}),
+        ...(descendantPermissions.length > 0
+          ? {
+              descendant_permissions: descendantPermissions.map(
+                (permission): DescendantPermissionSummary => ({
+                  id: permission.id,
+                  session_id: permission.session_id,
+                  action: permission.action,
+                  resources: [...permission.resources],
+                }),
+              ),
+            }
+          : {}),
+        ...(todos.length > 0 ? { todos } : {}),
+        ...(vcs !== undefined ? { vcs } : {}),
         recent_messages: recentMessages,
         ...(diffSummary !== undefined ? { diff: diffSummary } : {}),
       };
@@ -674,13 +784,26 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
   async summarizeSession(params: SummarizeSessionParams): Promise<SummarizeSessionResult> {
     assertValidSessionId(params.session_id);
+    const requestedModel =
+      params.model !== undefined && params.model.trim().length > 0
+        ? params.model.trim()
+        : undefined;
+    if (requestedModel !== undefined) {
+      const parsed = parseModelSpec(requestedModel);
+      assertModelAllowed(formatModelRef(parsed) ?? requestedModel, this.config);
+    }
     return this.withClient(
       (client) =>
-        generateSessionSummary(client, params, {
-          config: this.config,
-          logger: this.logger,
-          getSecrets: () => this.getActiveSecrets(),
-        }),
+        generateSessionSummary(
+          client,
+          params,
+          {
+            config: this.config,
+            logger: this.logger,
+            getSecrets: () => this.getActiveSecrets(),
+          },
+          requestedModel !== undefined ? { model: requestedModel } : {},
+        ),
       { retryOnConnectionError: false },
     );
   }
@@ -859,5 +982,159 @@ export class OpenCodeBridgeService implements BridgeBackend {
         this.getActiveSecrets(),
       ),
     );
+  }
+
+  async listWorktrees(params: { readonly cwd: string }): Promise<readonly WorktreeSummary[]> {
+    const cwd = await resolveAndValidateCwd(params.cwd, {
+      allowedRoots: this.config.allowedRoots,
+    });
+    return this.withClient((client) => listWorktreesForCwd(client, cwd, this.getActiveSecrets()));
+  }
+
+  async createWorktree(params: {
+    readonly cwd: string;
+    readonly name?: string;
+    readonly branch?: string;
+    readonly start_command?: string;
+  }): Promise<CreateWorktreeResult> {
+    const cwd = await resolveAndValidateCwd(params.cwd, {
+      allowedRoots: this.config.allowedRoots,
+    });
+    return this.withClient(
+      (client) =>
+        createWorktreeForCwd(
+          client,
+          {
+            cwd,
+            ...(params.name !== undefined ? { name: params.name } : {}),
+            ...(params.branch !== undefined ? { branch: params.branch } : {}),
+            ...(params.start_command !== undefined ? { startCommand: params.start_command } : {}),
+          },
+          this.getActiveSecrets(),
+        ),
+      { retryOnConnectionError: false },
+    );
+  }
+
+  async removeWorktree(params: {
+    readonly cwd: string;
+    readonly directory: string;
+    readonly force?: boolean;
+  }): Promise<{ readonly directory: string; readonly removed: true }> {
+    const cwd = await resolveAndValidateCwd(params.cwd, {
+      allowedRoots: this.config.allowedRoots,
+    });
+    return this.withClient(
+      (client) =>
+        removeWorktreeForCwd(
+          client,
+          {
+            cwd,
+            directory: params.directory,
+            ...(params.force !== undefined ? { force: params.force } : {}),
+          },
+          this.getActiveSecrets(),
+        ),
+      { retryOnConnectionError: false },
+    );
+  }
+
+  async moveSession(params: {
+    readonly session_id: string;
+    readonly directory: string;
+  }): Promise<{ readonly session_id: string; readonly directory: string }> {
+    const sessionID = assertValidSessionId(params.session_id);
+    const directory = await resolveAndValidateCwd(params.directory, {
+      allowedRoots: this.config.allowedRoots,
+    });
+    return this.withClient(
+      (client) => moveSessionToDirectory(client, { sessionID, directory }, this.getActiveSecrets()),
+      { retryOnConnectionError: false },
+    );
+  }
+
+  async importSession(params: {
+    readonly data: SessionTransferPayload;
+    readonly cwd?: string;
+  }): Promise<ImportedSessionTransfer> {
+    const cwd =
+      params.cwd !== undefined && params.cwd.trim().length > 0
+        ? await resolveAndValidateCwd(params.cwd, { allowedRoots: this.config.allowedRoots })
+        : undefined;
+    return this.withClient(
+      (client) =>
+        importSessionTransfer(
+          client,
+          { data: params.data, ...(cwd !== undefined ? { cwd } : {}) },
+          this.getActiveSecrets(),
+        ),
+      { retryOnConnectionError: false },
+    );
+  }
+
+  async listWorkspaceCommands(params: {
+    readonly cwd: string;
+  }): Promise<readonly WorkspaceCommand[]> {
+    const cwd = await resolveAndValidateCwd(params.cwd, {
+      allowedRoots: this.config.allowedRoots,
+    });
+    return this.withClient((client) => listCommandsInCwd(client, cwd, this.getActiveSecrets()));
+  }
+
+  async listWorkspaceSkills(params: { readonly cwd: string }): Promise<readonly WorkspaceSkill[]> {
+    const cwd = await resolveAndValidateCwd(params.cwd, {
+      allowedRoots: this.config.allowedRoots,
+    });
+    return this.withClient((client) => listSkillsInCwd(client, cwd, this.getActiveSecrets()));
+  }
+
+  async findWorkspaceFiles(params: {
+    readonly cwd: string;
+    readonly query: string;
+    readonly limit?: number;
+  }): Promise<readonly WorkspaceFileMatch[]> {
+    const cwd = await resolveAndValidateCwd(params.cwd, {
+      allowedRoots: this.config.allowedRoots,
+    });
+    return this.withClient((client) =>
+      findWorkspaceFilesInCwd(
+        client,
+        {
+          cwd,
+          query: params.query,
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        },
+        this.getActiveSecrets(),
+      ),
+    );
+  }
+
+  async runSessionCommand(params: {
+    readonly session_id: string;
+    readonly command: string;
+    readonly arguments?: string | readonly string[];
+  }): Promise<SessionCommandRunResult> {
+    const sessionID = assertValidSessionId(params.session_id);
+    return this.withClient(
+      (client) =>
+        runCommandInSession(
+          client,
+          {
+            sessionID,
+            command: params.command,
+            ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
+          },
+          this.getActiveSecrets(),
+        ),
+      { retryOnConnectionError: false },
+    );
+  }
+
+  async markSessionViewed(params: {
+    readonly session_id: string;
+  }): Promise<{ readonly session_id: string; readonly viewed: boolean }> {
+    const sessionID = assertValidSessionId(params.session_id);
+    const viewed = await this.withClient((client) => markViewedInDaemon(client, sessionID));
+    return { session_id: sessionID, viewed };
   }
 }

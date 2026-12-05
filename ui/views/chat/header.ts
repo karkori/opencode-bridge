@@ -8,6 +8,7 @@ import {
   handleSetSessionArchived,
 } from "../../api";
 import { buildOverflowButton } from "../../components/overflow-menu";
+import { openPopover } from "../../components/popover";
 import { openSheet } from "../../components/sheet";
 import { showToast } from "../../components/toast";
 import {
@@ -119,6 +120,18 @@ export function chatHeaderSignature(detail: SessionStatusData): string {
     detail.archived ?? false,
     detail.live_phase ?? "",
     detail.latest_milestone ?? "",
+    // Phase 10 (F3): TODO + VCS changes must repaint the header chips.
+    (detail.todos ?? []).map((t) => `${t.status}:${t.content}`).join("|"),
+    detail.vcs
+      ? [
+          detail.vcs.branch ?? "",
+          detail.vcs.dirty === true ? "dirty" : "clean",
+          detail.vcs.ahead ?? 0,
+          detail.vcs.behind ?? 0,
+        ].join(":")
+      : "",
+    detail.queued_inbox_count ?? 0,
+    detail.pending_forms_count ?? 0,
     state.renamingSessionId === detail.session_id,
     state.handoffFocusOpen,
     state.importingContext,
@@ -148,6 +161,95 @@ function buildLiveMilestoneBar(detail: SessionStatusData): HTMLElement | null {
 function nonBlank(value: string | undefined): string {
   if (value === undefined) return "";
   return value.trim().length > 0 ? value : "";
+}
+
+const TODO_DONE_STATUSES = new Set(["completed", "complete", "done"]);
+const TODO_ACTIVE_STATUSES = new Set(["in_progress", "in-progress", "running", "active"]);
+
+function normalizeTodoStatus(status: string): string {
+  return status.trim().toLowerCase();
+}
+
+function todoStatusMarker(status: string): string {
+  const normalized = normalizeTodoStatus(status);
+  if (TODO_DONE_STATUSES.has(normalized)) return "✓";
+  if (TODO_ACTIVE_STATUSES.has(normalized)) return "◐";
+  return "○";
+}
+
+function todoStatusLabel(status: string): string {
+  const normalized = normalizeTodoStatus(status);
+  if (TODO_DONE_STATUSES.has(normalized)) return "completed";
+  if (TODO_ACTIVE_STATUSES.has(normalized)) return "in progress";
+  return "pending";
+}
+
+/** Phase 10 (F3): compact branch chip; dirty state is text (`*`), never color-only. */
+function buildVcsChip(detail: SessionStatusData): HTMLElement | null {
+  const branch = nonBlank(detail.vcs?.branch);
+  if (!branch) return null;
+
+  const dirty = detail.vcs?.dirty === true;
+  const ahead = detail.vcs?.ahead ?? 0;
+  const behind = detail.vcs?.behind ?? 0;
+
+  const chip = el("span", "vcs-chip");
+  chip.append(el("span", "vcs-chip-branch", branch));
+  if (dirty) {
+    const marker = el("span", "vcs-chip-dirty", "*");
+    marker.setAttribute("aria-hidden", "true");
+    chip.append(marker);
+  }
+
+  const labelParts = [`Branch ${branch}`];
+  if (dirty) labelParts.push("uncommitted changes");
+  if (ahead > 0) labelParts.push(`${ahead} ahead`);
+  if (behind > 0) labelParts.push(`${behind} behind`);
+  chip.title = labelParts.join(" · ");
+  chip.setAttribute("aria-label", labelParts.join(", "));
+  return chip;
+}
+
+/** Phase 10 (F3): `TODOs done/total` chip that opens a lightweight TODO list popover. */
+function buildTodoChip(detail: SessionStatusData): HTMLElement | null {
+  const todos = detail.todos ?? [];
+  if (todos.length === 0) return null;
+
+  const done = todos.filter((t) => TODO_DONE_STATUSES.has(normalizeTodoStatus(t.status))).length;
+  const chip = el("button", "todo-chip", `TODOs ${done}/${todos.length}`);
+  chip.type = "button";
+  chip.setAttribute("aria-haspopup", "dialog");
+  chip.setAttribute("aria-expanded", "false");
+  chip.setAttribute("aria-label", `Agent TODOs: ${done} of ${todos.length} completed`);
+  chip.title = "Agent TODOs";
+
+  chip.addEventListener("click", () => {
+    const body = el("div", "picker");
+    body.append(el("div", "picker-group", `Agent TODOs (${done}/${todos.length})`));
+    const list = el("div", "todo-list");
+    list.setAttribute("role", "list");
+    for (const todo of todos) {
+      const markerText = todoStatusMarker(todo.status);
+      const statusLabel = todoStatusLabel(todo.status);
+      const row = el("div", "todo-row");
+      row.setAttribute("role", "listitem");
+      row.setAttribute("aria-label", `${statusLabel}: ${todo.content}`);
+      const marker = el("span", "todo-marker", markerText);
+      marker.setAttribute("aria-hidden", "true");
+      const text = el("div", "todo-body");
+      text.append(el("span", "todo-text", todo.content));
+      const hintParts = [statusLabel];
+      const priority = nonBlank(todo.priority);
+      if (priority) hintParts.push(priority);
+      text.append(el("span", "todo-hint muted", hintParts.join(" · ")));
+      row.append(marker, text);
+      list.append(row);
+    }
+    body.append(list);
+    openPopover(chip, body, { placement: "down", ariaLabel: "Agent TODOs" });
+  });
+
+  return chip;
 }
 
 export function buildChatHeader(detail: SessionStatusData, onBack: () => void): HTMLElement {
@@ -310,8 +412,14 @@ export function buildChatHeader(detail: SessionStatusData, onBack: () => void): 
   if (detail.cost_usd !== undefined && detail.cost_usd > 0) {
     metaParts.push(formatCostUsd(detail.cost_usd));
   }
-  const metaRow = el("div", "chat-header-meta muted", metaParts.join(" · "));
+  const metaRow = el("div", "chat-header-meta muted");
   metaRow.title = `${detail.session_id} · ${detail.cwd}`;
+  metaRow.append(el("span", "chat-header-meta-text", metaParts.join(" · ")));
+
+  const vcsChip = buildVcsChip(detail);
+  if (vcsChip) metaRow.append(vcsChip);
+  const todoChip = buildTodoChip(detail);
+  if (todoChip) metaRow.append(todoChip);
 
   header.append(row1);
   const liveBar = buildLiveMilestoneBar(detail);

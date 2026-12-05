@@ -2,8 +2,9 @@ export interface CompactTokenUsage {
   input: number;
   output: number;
   reasoning: number;
-  cache_read: number;
-  cache_write: number;
+  // Cache accounting is not always reported by every daemon/model path.
+  cache_read?: number;
+  cache_write?: number;
   total: number;
 }
 
@@ -19,6 +20,10 @@ export interface SessionSummary {
   archived?: boolean;
   live_phase?: string;
   latest_milestone?: string;
+  /** Phase 10 (F2): true when the session has updates the user has not viewed yet. */
+  unread?: boolean;
+  /** Phase 10 (F2): ISO timestamp of the last time the user viewed this session. */
+  viewed_at?: string;
   updated_at: string;
   created_at: string;
 }
@@ -62,6 +67,33 @@ export interface ActiveBackgroundJob {
   current_activity?: string;
 }
 
+/** Phase 10 (F3): a single agent TODO item shown in the chat header. */
+export interface SessionTodoItem {
+  id?: string;
+  content: string;
+  status: string;
+  priority?: string;
+}
+
+/** Phase 10 (F3): compact version-control summary for the active workspace. */
+export interface SessionVcsInfo {
+  branch?: string;
+  dirty?: boolean;
+  ahead?: number;
+  behind?: number;
+}
+
+/**
+ * Phase 10 (F7): detail payload of the `opencode:retry-turn` CustomEvent emitted
+ * by the timeline so chat/index.ts can re-dispatch the prompt on another model
+ * without a cross-track import.
+ */
+export interface RetryTurnEventDetail {
+  sessionId: string;
+  promptText: string;
+  model: string;
+}
+
 export interface SessionStatusData {
   session_id: string;
   title: string;
@@ -74,6 +106,14 @@ export interface SessionStatusData {
   archived?: boolean;
   live_phase?: string;
   latest_milestone?: string;
+  /** Phase 10 (F3): agent TODO list (OpenCode todo tool state). */
+  todos?: SessionTodoItem[];
+  /** Phase 10 (F3): workspace VCS summary. */
+  vcs?: SessionVcsInfo;
+  /** Phase 10 (F2): queued prompts not yet processed by the daemon. */
+  queued_inbox_count?: number;
+  /** Phase 10 (F2): forms awaiting user input. */
+  pending_forms_count?: number;
   updated_at: string;
   pending_permissions: Array<{ id: string; action: string; resources: string[] }>;
   active_background_jobs?: ActiveBackgroundJob[];
@@ -186,12 +226,11 @@ export interface TimelineReasoning {
   duration_ms?: number;
 }
 
-export interface TimelineTokens {
-  input: number;
-  output: number;
-  reasoning: number;
-  total: number;
-}
+/**
+ * @deprecated Legacy per-message token shape, kept for backwards compatibility.
+ * Use {@link CompactTokenUsage} for new code.
+ */
+export type TimelineTokens = CompactTokenUsage;
 
 export type TimelineItem =
   | {
@@ -212,7 +251,7 @@ export type TimelineItem =
       finish?: string;
       error?: string;
       cost_usd?: number;
-      tokens?: TimelineTokens;
+      tokens?: CompactTokenUsage;
       reasoning: TimelineReasoning[];
       tools: TimelineTool[];
       text: string;
@@ -257,6 +296,18 @@ export interface ExportedTranscript {
   title: string;
   message_count: number;
   markdown: string;
+}
+
+/** Phase 10: a workspace command exposed by the daemon (`command.list`). */
+export interface WorkspaceCommandItem {
+  name: string;
+  description?: string;
+}
+
+/** Phase 10: a workspace skill exposed by the daemon (`skill.list`). */
+export interface WorkspaceSkillItem {
+  name: string;
+  description?: string;
 }
 
 export interface UiState {

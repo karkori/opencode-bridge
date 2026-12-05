@@ -11,7 +11,9 @@ description: >-
 
 Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-bridge` MCP server) to delegate work to the user's local OpenCode 2.x daemon while preserving explicit multi-turn session context.
 
-> **SKILL v3.1 — non-blocking, event-driven workflow.** Long or parallel runs no longer need to block the conversation. Enqueue with `wait: false`, copy the exact `watch` command from the returned `note` (including `--data-dir`), start it as an Antigravity background task, end your turn, and let the watcher wake this conversation with the final summary.
+> **SKILL v3.2 — non-blocking, event-driven, parallel workflow.** Long or parallel runs no longer need to block the conversation. Enqueue with `wait: false`, copy the exact `watch` command from the returned `note` (including `--data-dir`), start it as an Antigravity background task, end your turn, and let the watcher wake this conversation with the final summary.
+>
+> **New in v3.2:** `watch --quiet` for compact-only output, parallel fan-out and `/opencode compare`, steering vs. queueing (`delivery: "steer" | "queue"`) with idempotent `request_id` retries, structured attachments (`files`, `skills`, `agents`), `max_cost_usd` cost guardrails, and per-track Git worktree isolation.
 
 ## Core Rules
 
@@ -29,7 +31,7 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
    - Start a new task with `opencode_create_session` (omit `title` to let OpenCode auto-generate one, or pass a concise title in the user's language) and save the returned `session_id` (`ses_...`).
    - For direct follow-up turns on the **same task**, **reuse that exact `session_id`** in `opencode_prompt` — e.g., fixing a lint/test failure in that same change, answering a clarification, or iterating on the same module. Never create a brand-new session for every follow-up turn unless the user asks for a fresh session.
    - **One coherent task = one session.** Start a **fresh** session (`opencode_create_session`) whenever you switch to a distinct or unrelated task (e.g., CI fixes, a separate bugfix, a docs update, a new feature), or after a heavy multi-file implementation session has already finished its main goal.
-   - Never pile unrelated tasks into a single long-lived session: bloated context windows degrade quality, raise latency/cost, and eventually hit context limits. For parallel independent tracks, always create separate sessions (one per track).
+   - Never pile unrelated tasks into a single long-lived session: bloated context windows degrade quality, raise latency/cost, and eventually hit context limits. For parallel independent tracks, always create separate sessions (one per track). If those parallel tracks also **edit the same repository**, pass `worktree` on `opencode_create_session` so each session gets an isolated Git worktree (see _Parallel Orchestration_).
    - To resume an existing conversation, call `opencode_list_sessions` with `cwd` first to confirm the exact `session_id`.
    - To test an alternative approach without polluting the current session, call `opencode_fork_session` and continue on the forked `session_id`.
 5. **Choose the right permission profile:**
@@ -42,12 +44,13 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
      1. Enqueue one or more sessions with `opencode_prompt({ session_id, prompt, wait: false })`. Each call returns immediately; one `session_id` per call, and multiple sessions can run in parallel. **The returned `note` already contains the exact ready-to-run `watch` command, including the correct `--data-dir`** — copy it verbatim.
      2. Immediately start the bridge's bundled CLI watcher as an Antigravity background task:
         - Use `run_command` with `WaitMsBeforeAsync: 500` and `IsDaemon: false` so control returns to the chat in ~0.5 s.
-        - Command: `node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...> [--all | --any] --data-dir="<PLUGIN_DATA>"`
+        - Command: `node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...> [--all | --any] [--quiet] --data-dir="<PLUGIN_DATA>"`
         - Locate `"<PLUGIN_ROOT>/dist/server.mjs"`:
           - Installed plugin (default): `~/.gemini/config/plugins/opencode-bridge/dist/server.mjs`
           - Developing inside this repository: `./dist/plugin/dist/server.mjs` (run `npm.cmd run build` first on Windows / `npm run build` elsewhere)
         - **ALWAYS pass `--data-dir="<PLUGIN_DATA>"`** exactly as returned in the `opencode_prompt({ wait: false })` note (the same path used by `mcp_config.json`; installed default: `~/.gemini/antigravity/plugin_data/opencode-bridge`). Without it, `watch` falls back to `%LOCALAPPDATA%\opencode-bridge` (Windows) or `~/.local/state/opencode-bridge` (Linux), so `live-status.json` diverges and a stale `"running"` entry can survive up to 30 minutes even after the watcher finishes. The command works identically on Windows, macOS, and Linux; quote the paths.
         - With multiple sessions, `--all` wakes when every session settles; `--any` wakes on the first terminal event.
+        - Add `--quiet` (alias `-q`) to suppress the verbose step milestones on `stderr` when you only want the compact final summary on `stdout`.
      3. End your turn immediately after starting the watcher, so the user is 100% free to keep chatting while OpenCode works. If the user sends a message while sessions are running, the lightweight `PreInvocation` hook passively injects live progress from `live-status.json` — no polling needed.
      4. When the watcher finishes, Antigravity wakes this conversation automatically with the final redacted summary; then report per Rule 8.
    - **Why the watcher is superior for long runs:** 0 polling, 0 tokens burned while waiting, no 600 s MCP call cap, 1-line redacted Tier-1 milestones streamed into the **Background Tasks** log, headless permissions resolved automatically, and an automatic wake-up of the main conversation with the final redacted summary the instant OpenCode finishes.
@@ -62,7 +65,7 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
    - `session_id` (`ses_...`)
    - Model and agent used
    - Key result/answer from OpenCode
-   - Modified files summary (if any) and any denied headless permissions (if any)
+   - Modified files summary (if any), `cost_usd` / tokens when `opencode_session_status` or the timeline reports them, and any denied headless permissions (if any)
 
 ## Execution Modes at a Glance
 
@@ -70,6 +73,9 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
 | ---------------------------------------------------- | -------------------------- | ------------------------------------------------------------------------------ |
 | Question, review, small edit, expected under ~1 min  | Blocking (default)         | `opencode_prompt({ session_id, prompt })`                                      |
 | Build/test suite, deep task, or several sessions     | Non-blocking (recommended) | `opencode_prompt({ session_id, prompt, wait: false })` + `watch` in background |
+| Independent tracks, or comparing models/approaches   | Parallel fan-out           | One session per track + `wait: false` + `watch <ses…> --all --quiet`           |
+| Mid-run correction to an active turn                 | Steering                   | `opencode_prompt({ session_id, prompt, delivery: "steer" })`                   |
+| Hard spend ceiling for the run                       | Cost guardrail             | add `max_cost_usd` to `opencode_prompt`                                        |
 | Shell / background tasks unavailable in this session | Silent wait (fallback)     | `opencode_session_status({ session_id, wait_ms: 240000 })`                     |
 
 ## Non-Blocking Mode — Step by Step
@@ -87,11 +93,14 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
    (`WaitMsBeforeAsync: 500`, `IsDaemon: false`):
 
    ```text
-   node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...> [--all | --any] --data-dir="<PLUGIN_DATA>"
+   node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_id...> [--all | --any] [--quiet] --data-dir="<PLUGIN_DATA>"
    ```
 
    - `--data-dir` is **mandatory** for correct live status: it must match the
      `mcp_config.json` value (`${PLUGIN_DATA}`). Do not omit it.
+   - `--quiet` / `-q` keeps only the compact final summary on `stdout` and drops the
+     verbose step milestones on `stderr`. Use it when the Background Tasks log should
+     stay terse, or when several watchers run side by side.
    - Installed plugin root: `~/.gemini/config/plugins/opencode-bridge` → watcher at
      `~/.gemini/config/plugins/opencode-bridge/dist/server.mjs`.
    - Installed data dir (Antigravity): `~/.gemini/antigravity/plugin_data/opencode-bridge`.
@@ -108,15 +117,101 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
    `opencode_session_status({ session_id })` — once, not in a polling loop — and report per
    Rule 8.
 
+## Parallel Orchestration (v3.2)
+
+### Fan-out: one session per independent track
+
+When a request decomposes into independent units of work (per-module refactors, per-service
+fixes, several candidate approaches), never serialize them inside a single session context:
+
+1. `opencode_create_session` **once per track** (one per repository/module, or one per model).
+2. `opencode_prompt({ session_id, prompt, wait: false })` for each — every call returns a
+   `session_id` plus its own ready-to-run `watch` command.
+3. Watch them all with a **single** watcher instead of one per session:
+
+   ```text
+   node "<PLUGIN_ROOT>/dist/server.mjs" watch <ses_1> <ses_2> <ses_3> --all --quiet --data-dir="<PLUGIN_DATA>"
+   ```
+
+   `--all` waits for every session; `--any` wakes on the first terminal event (useful for
+   racing models).
+
+### `/opencode compare`
+
+Use this when the user asks to compare models, approaches, or implementations. Create one
+read-only session per candidate with the **same** `cwd` and prompt but a different `model`,
+enqueue all with `wait: false`, and watch with `--all --quiet`. When woken, report a compact
+side-by-side table (model, verdict, files touched, `cost_usd`, tokens) using
+`opencode_session_status` once per session, then recommend one option. Never merge multiple
+candidates into one session — independent contexts are what makes the comparison valid.
+
+### Steering vs. queueing
+
+`opencode_prompt` accepts `delivery`:
+
+- **`delivery: "queue"`** (default behaviour) appends the prompt to the session inbox. The
+  model picks it up after the current turn finishes. Use it for ordinary follow-ups on an
+  idle session.
+- **`delivery: "steer"`** injects the prompt into an **actively running** turn, redirecting
+  the model mid-flight (e.g. "stop editing `foo.ts`, the interface moved to `bar.ts`", or
+  "skip the migration, just fix the type error"). The running generation sees it and adjusts
+  instead of finishing the wrong plan first.
+
+Use `steer` **only** when a session is genuinely running and the correction must not wait. If
+the session is idle, `steer` and `queue` are equivalent — send a normal prompt.
+
+### Idempotent retries (`request_id`) and attachments
+
+- Pass `request_id` on `opencode_prompt` when the call may be retried (network hiccup,
+  Antigravity timeout, duplicate tool call). The daemon deduplicates on that ID, so a retry
+  with the **same** `request_id` never posts the prompt twice. Generate a fresh ID per
+  _logical_ prompt and reuse it verbatim on retries.
+- Attach structured context instead of stuffing it into the prompt text:
+  - `files`: `{ uri, name?, description? }` — pin exact files so OpenCode does not have to
+    search for them.
+  - `skills`: `{ id }` — activate a specific OpenCode skill for this turn.
+  - `agents`: `{ name }` — mention a subagent explicitly (e.g. `explore`, `review`).
+
+Keep the prompt itself short and intent-focused when attachments already carry the context.
+
+### Cost guardrails (`max_cost_usd`)
+
+Pass `max_cost_usd` to `opencode_prompt` to bound spend on a single run:
+
+- The bridge raises an **early alert** as spend approaches the ceiling, so you can warn the
+  user while the session is still doing useful work.
+- If the ceiling would be exceeded, the bridge **auto-aborts** the run preventively rather
+  than waiting for the model to finish, then reports the abort and the amount spent.
+
+Use it for expensive models, fan-out comparisons, or when the user explicitly caps budget.
+Never silently pick a cheap model instead of reporting a cost limit the user set.
+
+### Git worktree isolation
+
+When several sessions will **edit the same repository in parallel**, pass `worktree` on
+`opencode_create_session` so each session runs in its own Git worktree/branch:
+
+- The bridge creates (or reuses) an isolated worktree and starts the session there, so two
+  agents never fight over the same working tree, index, or build output.
+- The returned session `cwd` points at the worktree — report it so the user knows where the
+  changes live.
+- Results then need an explicit merge/review step; never assume the main worktree already
+  contains the change.
+- Parallel **read-only** work (reviews, `/opencode compare`, Q&A) does not need a worktree.
+
 ## Typical Workflow
 
 1. Optional discovery: `opencode_list_models({ cwd })` or `opencode_list_sessions({ cwd })`.
-2. Create or pick session: `opencode_create_session({ cwd, title?, model?, agent?, permission_mode? })` -> `ses_...`.
+2. Create or pick session: `opencode_create_session({ cwd, title?, model?, agent?, permission_mode?, worktree? })` -> `ses_...`.
+   Pass `worktree` only when this session will edit a repo that other sessions are also editing in parallel.
 3. **Pick the execution mode:**
-   - Short task: `opencode_prompt({ session_id, prompt })` and report the result in the same turn.
-   - Long or parallel task: `opencode_prompt({ session_id, prompt, wait: false })`, copy the
-     exact `watch` command from its `note` (always with `--data-dir="<PLUGIN_DATA>"`) and start it
-     as a background task, then end the turn. Report when the watcher wakes the conversation.
+   - Short task: `opencode_prompt({ session_id, prompt, max_cost_usd? })` and report the result in the same turn.
+   - Long or parallel task: `opencode_prompt({ session_id, prompt, wait: false, max_cost_usd? })`, copy the
+     exact `watch` command from its `note` (always with `--data-dir="<PLUGIN_DATA>"`, add `--quiet` for
+     terse output) and start it as a background task, then end the turn. Report when the watcher wakes the conversation.
+   - Fan-out or `/opencode compare`: repeat steps 2–3 per track/model, then a single
+     `watch <ses_1> <ses_2> … --all --quiet --data-dir="<PLUGIN_DATA>"`.
    - Shell restricted: `opencode_session_status({ session_id, wait_ms: 240000 })` and report.
 4. Follow-up turn N: `opencode_prompt({ session_id, prompt })` (same `session_id`; pass `model` or `agent` only if switching).
+   Use `delivery: "steer"` to redirect a turn that is still running, and reuse the same `request_id` when retrying a prompt.
 5. Inspect or branch: `opencode_session_status({ session_id })` / `opencode_fork_session({ session_id })` / `opencode_abort({ session_id })`.

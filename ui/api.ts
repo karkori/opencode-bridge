@@ -10,6 +10,9 @@ export {
 export { loadModels, saveBridgeDefaults } from "./api/models";
 export { loadTimeline } from "./api/timeline";
 export {
+  fetchWorkspaceCommands,
+  fetchWorkspaceSkills,
+  findWorkspaceFiles,
   handleAbortSession,
   handleCancelJob,
   handleCreateSession,
@@ -20,10 +23,13 @@ export {
   handleReconnectDaemon,
   handleRenameSession,
   handleReplyPermission,
+  handleRetryWithModel,
   handleRevertSession,
   handleSendPrompt,
   handleSetSessionArchived,
   loadMoreSessions,
+  markSessionViewed,
   openSessionDetail,
   refreshSessions,
+  runSessionSlashCommand,
 } from "./api/sessions";

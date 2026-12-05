@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import type { SessionTransferPayload } from "../opencode/export.js";
 import {
   type BridgeToolOutcome,
   type ToolDeps,
@@ -57,6 +58,72 @@ const inputSchema = z.discriminatedUnion("action", [
       .optional()
       .describe("When true, write the Markdown file to <cwd>/.opencode/exports/."),
   }),
+  z.object({
+    action: z.literal("worktree_list"),
+    cwd: z.string().min(1).describe("Workspace directory whose project worktrees to list."),
+  }),
+  z.object({
+    action: z.literal("worktree_create"),
+    cwd: z.string().min(1).describe("Workspace directory that owns the Git project."),
+    name: z.string().trim().min(1).max(64).optional().describe("Optional worktree name."),
+    branch: z.string().trim().min(1).max(200).optional().describe("Optional branch to check out."),
+    start_command: z
+      .string()
+      .min(1)
+      .max(500)
+      .optional()
+      .describe("Optional best-effort command launched inside the new worktree."),
+  }),
+  z.object({
+    action: z.literal("worktree_remove"),
+    cwd: z.string().min(1).describe("Workspace directory that owns the Git project."),
+    directory: z.string().min(1).describe("Worktree directory to remove."),
+    force: z.boolean().optional().describe("Force removal even with local changes."),
+  }),
+  z.object({
+    action: z.literal("move_session"),
+    session_id: sessionIdSchema.describe("Explicit OpenCode session ID (ses_...)."),
+    directory: z.string().min(1).describe("Target worktree/local directory."),
+  }),
+  z.object({
+    action: z.literal("import"),
+    data: z
+      .object({
+        info: z.record(z.string(), z.unknown()),
+        messages: z.array(z.unknown()).min(1),
+      })
+      .describe("Session transfer payload ({ info, messages }) to import."),
+    cwd: z.string().min(1).optional().describe("Optional target workspace directory."),
+  }),
+  z.object({
+    action: z.literal("list_commands"),
+    cwd: z.string().min(1).describe("Workspace directory whose slash commands to discover."),
+  }),
+  z.object({
+    action: z.literal("list_skills"),
+    cwd: z.string().min(1).describe("Workspace directory whose skills to discover."),
+  }),
+  z.object({
+    action: z.literal("find_files"),
+    cwd: z.string().min(1).describe("Workspace directory to search."),
+    query: z.string().optional().describe("Search query (empty returns no matches)."),
+    limit: z.number().int().min(1).max(50).optional().describe("Max matches (default: 20)."),
+  }),
+  z.object({
+    action: z.literal("run_command"),
+    session_id: sessionIdSchema.describe("Explicit OpenCode session ID (ses_...)."),
+    command: z
+      .string()
+      .trim()
+      .min(1)
+      .max(200)
+      .describe("Slash-command name (without or with the leading slash)."),
+    arguments: z.string().max(2_000).optional().describe("Optional free-form command arguments."),
+  }),
+  z.object({
+    action: z.literal("mark_viewed"),
+    session_id: sessionIdSchema.describe("Explicit OpenCode session ID (ses_...)."),
+  }),
 ]);
 
 const outputSchema = z.object({
@@ -70,6 +137,16 @@ const outputSchema = z.object({
     "revert",
     "cancel_job",
     "export",
+    "worktree_list",
+    "worktree_create",
+    "worktree_remove",
+    "move_session",
+    "import",
+    "list_commands",
+    "list_skills",
+    "find_files",
+    "run_command",
+    "mark_viewed",
   ]),
   session_id: z.string().optional(),
   request_id: z.string().optional(),
@@ -87,6 +164,44 @@ const outputSchema = z.object({
   message_count: z.number().optional(),
   markdown: z.string().optional(),
   saved_path: z.string().optional(),
+  cwd: z.string().optional(),
+  name: z.string().optional(),
+  strategy: z.string().optional(),
+  start_command: z
+    .object({
+      started: z.boolean(),
+      shell_id: z.string().optional(),
+      error: z.string().optional(),
+    })
+    .optional(),
+  worktrees: z
+    .array(
+      z.object({
+        directory: z.string(),
+        name: z.string().optional(),
+        strategy: z.string().optional(),
+        branch: z.string().optional(),
+      }),
+    )
+    .optional(),
+  directory: z.string().optional(),
+  removed: z.boolean().optional(),
+  parent_session_id: z.string().optional(),
+  redacted: z.boolean().optional(),
+  commands: z.array(z.object({ name: z.string(), description: z.string().optional() })).optional(),
+  skills: z
+    .array(
+      z.object({
+        id: z.string(),
+        name: z.string(),
+        description: z.string().optional(),
+      }),
+    )
+    .optional(),
+  files: z.array(z.object({ path: z.string(), type: z.enum(["file", "directory"]) })).optional(),
+  command: z.string().optional(),
+  queued: z.boolean().optional(),
+  viewed: z.boolean().optional(),
 });
 
 type ManageArgs = z.infer<typeof inputSchema>;
@@ -217,6 +332,158 @@ async function executeManageAction(
           message_count: res.message_count,
           markdown: res.markdown,
           ...(res.saved_path !== undefined ? { saved_path: res.saved_path } : {}),
+        },
+      };
+    }
+    case "worktree_list": {
+      const worktrees = await deps.backend.listWorktrees({ cwd: args.cwd });
+      return {
+        text:
+          worktrees.length > 0
+            ? `Worktrees (${worktrees.length}):\n${worktrees.map((w) => `- ${w.directory}`).join("\n")}`
+            : "No worktrees are registered for this project.",
+        structuredContent: {
+          action: "worktree_list" as const,
+          cwd: args.cwd,
+          worktrees: worktrees.map((w) => ({ ...w })),
+        },
+      };
+    }
+    case "worktree_create": {
+      const res = await deps.backend.createWorktree({
+        cwd: args.cwd,
+        ...(args.name !== undefined ? { name: args.name } : {}),
+        ...(args.branch !== undefined ? { branch: args.branch } : {}),
+        ...(args.start_command !== undefined ? { start_command: args.start_command } : {}),
+      });
+      const startDetail = res.start_command
+        ? res.start_command.started
+          ? " start command launched."
+          : ` start command failed: ${res.start_command.error ?? "unknown error"}.`
+        : "";
+      return {
+        text: `Created worktree ${res.directory}.${startDetail}`,
+        structuredContent: {
+          action: "worktree_create" as const,
+          directory: res.directory,
+          ...(res.name !== undefined ? { name: res.name } : {}),
+          ...(res.strategy !== undefined ? { strategy: res.strategy } : {}),
+          ...(res.start_command !== undefined ? { start_command: { ...res.start_command } } : {}),
+        },
+      };
+    }
+    case "worktree_remove": {
+      const res = await deps.backend.removeWorktree({
+        cwd: args.cwd,
+        directory: args.directory,
+        ...(args.force !== undefined ? { force: args.force } : {}),
+      });
+      return {
+        text: `Removed worktree ${res.directory}.`,
+        structuredContent: {
+          action: "worktree_remove" as const,
+          directory: res.directory,
+          removed: res.removed,
+        },
+      };
+    }
+    case "move_session": {
+      const res = await deps.backend.moveSession({
+        session_id: args.session_id,
+        directory: args.directory,
+      });
+      return {
+        text: `Moved session ${res.session_id} to ${res.directory}.`,
+        structuredContent: {
+          action: "move_session" as const,
+          session_id: res.session_id,
+          directory: res.directory,
+        },
+      };
+    }
+    case "import": {
+      const res = await deps.backend.importSession({
+        data: args.data as unknown as SessionTransferPayload,
+        ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+      });
+      return {
+        text: `Imported session ${res.session_id} ("${res.title}", ${res.message_count} message(s)) into ${res.cwd}.`,
+        structuredContent: {
+          action: "import" as const,
+          session_id: res.session_id,
+          ...(res.parent_session_id !== undefined
+            ? { parent_session_id: res.parent_session_id }
+            : {}),
+          title: res.title,
+          cwd: res.cwd,
+          message_count: res.message_count,
+          redacted: res.redacted,
+        },
+      };
+    }
+    case "list_commands": {
+      const commands = await deps.backend.listWorkspaceCommands({ cwd: args.cwd });
+      return {
+        text: `Slash commands (${commands.length}).`,
+        structuredContent: {
+          action: "list_commands" as const,
+          cwd: args.cwd,
+          commands: commands.map((command) => ({ ...command })),
+        },
+      };
+    }
+    case "list_skills": {
+      const skills = await deps.backend.listWorkspaceSkills({ cwd: args.cwd });
+      return {
+        text: `Skills (${skills.length}).`,
+        structuredContent: {
+          action: "list_skills" as const,
+          cwd: args.cwd,
+          skills: skills.map((skill) => ({ ...skill })),
+        },
+      };
+    }
+    case "find_files": {
+      const files = await deps.backend.findWorkspaceFiles({
+        cwd: args.cwd,
+        query: args.query ?? "",
+        ...(args.limit !== undefined ? { limit: args.limit } : {}),
+      });
+      return {
+        text: `File matches (${files.length}).`,
+        structuredContent: {
+          action: "find_files" as const,
+          cwd: args.cwd,
+          files: files.map((file) => ({ ...file })),
+        },
+      };
+    }
+    case "run_command": {
+      const res = await deps.backend.runSessionCommand({
+        session_id: args.session_id,
+        command: args.command,
+        ...(args.arguments !== undefined ? { arguments: args.arguments } : {}),
+      });
+      return {
+        text: `Queued /${res.command} in session ${res.session_id}.`,
+        structuredContent: {
+          action: "run_command" as const,
+          session_id: res.session_id,
+          command: res.command,
+          queued: res.queued,
+        },
+      };
+    }
+    case "mark_viewed": {
+      const res = await deps.backend.markSessionViewed({ session_id: args.session_id });
+      return {
+        text: res.viewed
+          ? `Marked session ${res.session_id} as viewed.`
+          : `The daemon does not support read receipts; session ${res.session_id} was not marked.`,
+        structuredContent: {
+          action: "mark_viewed" as const,
+          session_id: res.session_id,
+          viewed: res.viewed,
         },
       };
     }

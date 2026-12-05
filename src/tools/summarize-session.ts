@@ -17,6 +17,15 @@ const inputSchema = z.object({
     .max(500)
     .optional()
     .describe("Optional focus topic to emphasize in the handoff summary."),
+  model: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe(
+      "Optional provider/model[#variant] used for the fast out-of-band generate.text handoff.",
+    ),
 });
 
 const outputSchema = z.object({
@@ -60,6 +69,7 @@ export function registerSummarizeSessionTool(server: McpServer, deps: ToolDeps):
         ...(args.focus !== undefined && args.focus.trim().length > 0
           ? { focus: args.focus.trim() }
           : {}),
+        ...(args.model !== undefined ? { model: args.model } : {}),
       });
 
       return {

@@ -135,11 +135,23 @@ function openRowDeleteSheet(s: SessionSummary): void {
   });
 }
 
+function buildUnreadBadge(): HTMLElement {
+  const badge = el("span", "unread-badge");
+  badge.setAttribute("aria-label", "Unread updates");
+  const dot = el("span", "unread-badge-dot");
+  dot.setAttribute("aria-hidden", "true");
+  badge.append(dot, el("span", "unread-badge-text", "New"));
+  return badge;
+}
+
 export function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElement {
   const row = el("div", "card card-clickable session-row");
   row.setAttribute("role", "button");
   row.tabIndex = 0;
-  row.setAttribute("aria-label", `Open session ${s.title}`);
+  row.setAttribute(
+    "aria-label",
+    s.unread === true ? `Open session ${s.title} (unread updates)` : `Open session ${s.title}`,
+  );
   row.title = [
     s.session_id,
     s.agent,
@@ -162,6 +174,7 @@ export function renderSessionCard(s: SessionSummary, showCwd: boolean): HTMLElem
   const top = el("div", "session-row-top");
   const left = el("div", "session-row-left");
   left.append(el("span", `row-dot row-dot-${s.status}`), el("span", "session-row-title", s.title));
+  if (s.unread === true) left.append(buildUnreadBadge());
 
   const right = el("div", "session-row-right");
   right.append(el("span", "muted session-row-time", formatRelativeTime(s.updated_at)));

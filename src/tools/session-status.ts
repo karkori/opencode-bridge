@@ -55,6 +55,36 @@ const outputSchema = z.object({
     }),
   ),
   active_background_jobs: z.array(activeBackgroundJobSchema).optional(),
+  queued_inbox_count: z.number().optional(),
+  pending_forms_count: z.number().optional(),
+  descendant_permissions: z
+    .array(
+      z.object({
+        id: z.string(),
+        session_id: z.string(),
+        action: z.string(),
+        resources: z.array(z.string()),
+      }),
+    )
+    .optional(),
+  todos: z
+    .array(
+      z.object({
+        id: z.string().optional(),
+        content: z.string(),
+        status: z.string(),
+        priority: z.string().optional(),
+      }),
+    )
+    .optional(),
+  vcs: z
+    .object({
+      branch: z.string().optional(),
+      dirty: z.boolean().optional(),
+      ahead: z.number().optional(),
+      behind: z.number().optional(),
+    })
+    .optional(),
   recent_messages: z.array(
     z.object({
       id: z.string(),
@@ -130,6 +160,45 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
         );
       }
 
+      if (result.queued_inbox_count !== undefined || result.pending_forms_count !== undefined) {
+        lines.push(
+          `Queued inbox: ${result.queued_inbox_count ?? 0} | Pending forms: ${result.pending_forms_count ?? 0}`,
+        );
+      }
+
+      if (result.descendant_permissions && result.descendant_permissions.length > 0) {
+        lines.push(
+          `Descendant permissions (${result.descendant_permissions.length}): ${result.descendant_permissions
+            .map((p) => `${p.session_id}:${p.action}(${p.resources.join(",")})`)
+            .join("; ")}`,
+        );
+      }
+
+      if (result.todos && result.todos.length > 0) {
+        const done = result.todos.filter((t) => t.status.toLowerCase() === "completed").length;
+        lines.push(`TODOs (${done}/${result.todos.length}):`);
+        for (const todo of result.todos) {
+          lines.push(
+            `- [${todo.status}] ${todo.content}${todo.priority ? ` (${todo.priority})` : ""}`,
+          );
+        }
+      }
+
+      if (result.vcs?.branch !== undefined) {
+        const vcsFlags = [
+          result.vcs.dirty === true ? "dirty" : undefined,
+          result.vcs.ahead !== undefined && result.vcs.ahead > 0
+            ? `${result.vcs.ahead} ahead`
+            : undefined,
+          result.vcs.behind !== undefined && result.vcs.behind > 0
+            ? `${result.vcs.behind} behind`
+            : undefined,
+        ].filter((flag): flag is string => flag !== undefined);
+        lines.push(
+          `VCS: ${result.vcs.branch}${vcsFlags.length > 0 ? ` (${vcsFlags.join(", ")})` : ""}`,
+        );
+      }
+
       if (result.recent_messages.length > 0) {
         lines.push("", `Recent messages (${result.recent_messages.length}):`);
         for (const m of result.recent_messages) {
@@ -168,6 +237,24 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
           ...(result.active_background_jobs !== undefined
             ? { active_background_jobs: result.active_background_jobs.map((j) => ({ ...j })) }
             : {}),
+          ...(result.queued_inbox_count !== undefined
+            ? { queued_inbox_count: result.queued_inbox_count }
+            : {}),
+          ...(result.pending_forms_count !== undefined
+            ? { pending_forms_count: result.pending_forms_count }
+            : {}),
+          ...(result.descendant_permissions !== undefined
+            ? {
+                descendant_permissions: result.descendant_permissions.map((p) => ({
+                  ...p,
+                  resources: [...p.resources],
+                })),
+              }
+            : {}),
+          ...(result.todos !== undefined
+            ? { todos: result.todos.map((todo) => ({ ...todo })) }
+            : {}),
+          ...(result.vcs !== undefined ? { vcs: { ...result.vcs } } : {}),
           recent_messages: result.recent_messages.map((m) => {
             const { tools_used, ...rest } = m;
             return {

@@ -9,6 +9,7 @@ import { buildCollapsible } from "../../components/collapsible";
 import { reconcileKeyed } from "../../components/keyed-list";
 import { renderMarkdown } from "../../components/markdown";
 import { buildOverflowButton } from "../../components/overflow-menu";
+import { openPopover } from "../../components/popover";
 import {
   copyToClipboard,
   el,
@@ -24,7 +25,13 @@ import {
   setConfirmRevertMessageId,
   state,
 } from "../../state";
-import type { SessionStatusData, TimelineItem, TimelineTool } from "../../types";
+import type {
+  ModelItem,
+  RetryTurnEventDetail,
+  SessionStatusData,
+  TimelineItem,
+  TimelineTool,
+} from "../../types";
 
 const openSteps = new Set<string>();
 
@@ -99,6 +106,100 @@ function formatDurationMs(ms: number): string {
   const min = Math.floor(sec / 60);
   const rem = sec % 60;
   return rem > 0 ? `${min}m ${rem}s` : `${min}m`;
+}
+
+/** Phase 10 (F8): compact per-turn cost/token badge for the turn metadata row. */
+function buildTurnCostMeta(items: readonly AssistantItem[]): HTMLElement | null {
+  const totalCost = items.reduce((sum, it) => sum + (it.cost_usd ?? 0), 0);
+  const totalTokens = items.reduce((sum, it) => sum + (it.tokens?.total ?? 0), 0);
+  const parts: string[] = [];
+  if (totalCost > 0) parts.push(formatCostUsd(totalCost));
+  if (totalTokens > 0) parts.push(`${formatCompactTokens(totalTokens)} tok`);
+  if (parts.length === 0) return null;
+
+  const badge = el("span", "turn-cost-meta", parts.join(" · "));
+  badge.title = "Turn cost and token usage";
+  return badge;
+}
+
+/**
+ * Phase 10 (F7): dispatches the model-specific retry intent. Wave 2 listens for
+ * `opencode:retry-turn` in chat/index.ts, so the timeline never imports it.
+ */
+function dispatchRetryTurn(
+  source: HTMLElement,
+  detail: SessionStatusData,
+  promptText: string,
+  model: string,
+): void {
+  const eventDetail: RetryTurnEventDetail = {
+    sessionId: detail.session_id,
+    promptText,
+    model,
+  };
+  source.dispatchEvent(
+    new CustomEvent<RetryTurnEventDetail>("opencode:retry-turn", {
+      bubbles: true,
+      detail: eventDetail,
+    }),
+  );
+}
+
+function openRetryModelPicker(
+  anchor: HTMLElement,
+  detail: SessionStatusData,
+  promptText: string,
+): void {
+  const content = el("div", "picker");
+  content.append(el("div", "picker-group", "Retry turn with model"));
+  const list = el("div", "picker-list");
+  const models = state.modelsData?.models ?? [];
+  let closeFn: (() => void) | null = null;
+
+  if (models.length === 0) {
+    list.append(el("div", "muted", "No models available."));
+  } else {
+    const byProvider = new Map<string, ModelItem[]>();
+    for (const m of models) {
+      const group = byProvider.get(m.provider) ?? [];
+      group.push(m);
+      byProvider.set(m.provider, group);
+    }
+
+    for (const [provider, items] of byProvider.entries()) {
+      list.append(el("div", "picker-group", provider));
+      for (const m of items) {
+        const row = el("button", "menu-item picker-row");
+        row.type = "button";
+        const main = el("div", "picker-row-main");
+        main.append(el("span", undefined, m.name));
+        if (m.context_limit > 0) {
+          main.append(el("span", "muted", `ctx ${formatCompactTokens(m.context_limit)}`));
+        }
+        row.append(main, el("div", "muted mono picker-row-id", m.model));
+        row.addEventListener("click", () => {
+          closeFn?.();
+          dispatchRetryTurn(anchor, detail, promptText, m.model);
+        });
+        list.append(row);
+      }
+    }
+  }
+
+  content.append(list);
+  closeFn = openPopover(anchor, content, {
+    placement: "up",
+    ariaLabel: "Retry with another model",
+  });
+}
+
+function buildRetryButton(detail: SessionStatusData, promptText: string): HTMLButtonElement | null {
+  if (promptText.trim().length === 0) return null;
+  const btn = el("button", "btn btn-ghost btn-xs", "Retry with model…");
+  btn.type = "button";
+  btn.title = "Retry this prompt on another model";
+  btn.addEventListener("click", () => openRetryModelPicker(btn, detail, promptText));
+  return btn;
 }
 
 function buildStepsSummary(items: readonly AssistantItem[], inProgress: boolean): HTMLElement {
@@ -223,6 +324,7 @@ function buildTurnBlock(
   detail: SessionStatusData,
   block: Extract<TimelineBlock, { kind: "turn" }>,
   isLast: boolean,
+  promptText: string,
 ): HTMLElement {
   const turn = el("div", `turn${isLast ? " is-last" : ""}`);
   const first = block.items[0]!;
@@ -293,13 +395,9 @@ function buildTurnBlock(
     metaParts.push(formatDurationMs(endMs - startMs));
   }
 
-  const totalCost = block.items.reduce((sum, it) => sum + (it.cost_usd ?? 0), 0);
-  if (totalCost > 0) metaParts.push(formatCostUsd(totalCost));
-
-  const totalTokens = block.items.reduce((sum, it) => sum + (it.tokens?.total ?? 0), 0);
-  if (totalTokens > 0) metaParts.push(`${formatCompactTokens(totalTokens)} tok`);
-
   metaLeft.append(el("span", undefined, metaParts.join(" · ")));
+  const costMeta = buildTurnCostMeta(block.items);
+  if (costMeta) metaLeft.append(costMeta);
 
   const metaRight = el("div", "inline-bar");
   const fullText = texts.join("\n\n");
@@ -309,6 +407,8 @@ function buildTurnBlock(
     copyBtn.addEventListener("click", () => copyToClipboard(fullText, copyBtn, "Copy"));
     metaRight.append(copyBtn);
   }
+  const retryBtn = buildRetryButton(detail, promptText);
+  if (retryBtn) metaRight.append(retryBtn);
 
   const canRevert = Boolean(detail.diff && detail.diff.files_changed > 0);
   if (canRevert && getConfirmRevertMessageId(detail.session_id) === first.id) {
@@ -444,6 +544,19 @@ export function buildTimelineContainer(detail: SessionStatusData, container: HTM
   } else {
     const canRevert = Boolean(detail.diff && detail.diff.files_changed > 0);
     const confirmMessageId = getConfirmRevertMessageId(detail.session_id);
+
+    // Phase 10 (F7): remember the user prompt that started each assistant turn so
+    // "Retry with model…" can replay the exact text.
+    const promptTextByTurn = new Map<TimelineBlock, string>();
+    let precedingPrompt = "";
+    for (const b of blocks) {
+      if (b.kind === "user") {
+        precedingPrompt = b.item.text;
+      } else if (b.kind === "turn") {
+        promptTextByTurn.set(b, precedingPrompt);
+      }
+    }
+
     reconcileKeyed(
       listEl,
       blocks,
@@ -452,12 +565,14 @@ export function buildTimelineContainer(detail: SessionStatusData, container: HTM
         const isLast = b === blocks[blocks.length - 1];
         const confirmId =
           b.kind === "turn" && confirmMessageId === b.items[0]?.id ? confirmMessageId : "";
-        return `${JSON.stringify(b)}|${isLast ? "1" : "0"}|${canRevert ? "1" : "0"}|${confirmId}`;
+        const promptText = b.kind === "turn" ? (promptTextByTurn.get(b) ?? "") : "";
+        return `${JSON.stringify(b)}|${isLast ? "1" : "0"}|${canRevert ? "1" : "0"}|${confirmId}|${promptText}`;
       },
       (b) => {
         const isLast = b === blocks[blocks.length - 1];
         if (b.kind === "user") return buildUserBubble(detail, b.item);
-        if (b.kind === "turn") return buildTurnBlock(detail, b, isLast);
+        if (b.kind === "turn")
+          return buildTurnBlock(detail, b, isLast, promptTextByTurn.get(b) ?? "");
         if (b.kind === "shell") return buildShellRow(b.item);
         return buildCompactionRow(b.item);
       },

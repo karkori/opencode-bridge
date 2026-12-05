@@ -13,6 +13,8 @@ const outputSchema = z.object({
   interrupted: z.boolean(),
   cancelled_jobs: z.number().optional(),
   interrupted_children: z.array(z.string()).optional(),
+  cancelled_inbox_items: z.number().optional(),
+  cancelled_forms: z.number().optional(),
 });
 
 export function registerAbortTool(server: McpServer, deps: ToolDeps): void {
@@ -40,6 +42,12 @@ export function registerAbortTool(server: McpServer, deps: ToolDeps): void {
           `${result.interrupted_children.length} child session(s) interrupted (${result.interrupted_children.join(", ")})`,
         );
       }
+      if (result.cancelled_inbox_items && result.cancelled_inbox_items > 0) {
+        extras.push(`${result.cancelled_inbox_items} queued inbox item(s) cancelled`);
+      }
+      if (result.cancelled_forms && result.cancelled_forms > 0) {
+        extras.push(`${result.cancelled_forms} pending form(s) cancelled`);
+      }
       const suffix = extras.length > 0 ? ` (${extras.join("; ")})` : "";
       const text = result.interrupted
         ? `Aborted active execution in session ${result.session_id}${suffix}.`
@@ -52,6 +60,12 @@ export function registerAbortTool(server: McpServer, deps: ToolDeps): void {
           ...(result.cancelled_jobs !== undefined ? { cancelled_jobs: result.cancelled_jobs } : {}),
           ...(result.interrupted_children !== undefined
             ? { interrupted_children: [...result.interrupted_children] }
+            : {}),
+          ...(result.cancelled_inbox_items !== undefined
+            ? { cancelled_inbox_items: result.cancelled_inbox_items }
+            : {}),
+          ...(result.cancelled_forms !== undefined
+            ? { cancelled_forms: result.cancelled_forms }
             : {}),
         },
       };

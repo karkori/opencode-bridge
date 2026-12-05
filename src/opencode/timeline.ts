@@ -113,14 +113,24 @@ function mapToolPart(
   };
 }
 
+/** Clamps one token counter to a finite, non-negative integer. */
+function tokenCount(value: number | undefined): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
+  return Math.floor(value);
+}
+
+/**
+ * F8 — per-turn token usage. Returns `undefined` when the assistant message
+ * carries no usable counters, so the timeline never emits an all-zero block.
+ */
 function mapAssistantTokens(msg: SessionMessageAssistant): TimelineTokens | undefined {
   const t = msg.tokens;
   if (!t) return undefined;
-  const input = Number.isFinite(t.input) ? t.input : 0;
-  const output = Number.isFinite(t.output) ? t.output : 0;
-  const reasoning = Number.isFinite(t.reasoning) ? t.reasoning : 0;
-  const cacheRead = Number.isFinite(t.cache?.read) ? t.cache.read : 0;
-  const cacheWrite = Number.isFinite(t.cache?.write) ? t.cache.write : 0;
+  const input = tokenCount(t.input);
+  const output = tokenCount(t.output);
+  const reasoning = tokenCount(t.reasoning);
+  const cacheRead = tokenCount(t.cache?.read);
+  const cacheWrite = tokenCount(t.cache?.write);
   const total = input + output + reasoning + cacheRead + cacheWrite;
   if (total <= 0) return undefined;
   return { input, output, reasoning, total };
@@ -159,6 +169,7 @@ function mapAssistantMessage(
   const { text, truncated: textTruncated } = truncateText(joinedText, caps.assistantChars);
   const model = formatModelRef(msg.model);
   const safeError = msg.error !== undefined ? redactSecrets(msg.error.message, secrets) : undefined;
+  // F8 — per-turn cost is only surfaced when the daemon reports a real spend.
   const costUsd =
     typeof msg.cost === "number" && Number.isFinite(msg.cost) && msg.cost > 0
       ? msg.cost

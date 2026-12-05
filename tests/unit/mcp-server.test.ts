@@ -197,6 +197,34 @@ function createStubBackend(): BridgeBackend {
         ],
         has_more: false,
       }),
+    listWorktrees: () => Promise.resolve([{ directory: "/workspace/demo-wt", name: "demo-wt" }]),
+    createWorktree: (params) =>
+      Promise.resolve({
+        directory: "/workspace/demo-wt",
+        ...(params.name !== undefined ? { name: params.name } : {}),
+      }),
+    removeWorktree: (params) => Promise.resolve({ directory: params.directory, removed: true }),
+    moveSession: (params) =>
+      Promise.resolve({ session_id: params.session_id, directory: params.directory }),
+    importSession: (params) =>
+      Promise.resolve({
+        session_id: "ses_imported999",
+        title: "Imported",
+        cwd: params.cwd ?? "/workspace/demo",
+        message_count: params.data.messages.length,
+        redacted: false,
+      }),
+    listWorkspaceCommands: () => Promise.resolve([{ name: "review", description: "Review" }]),
+    listWorkspaceSkills: () =>
+      Promise.resolve([{ id: "skill-a", name: "Skill A", description: "Demo" }]),
+    findWorkspaceFiles: () => Promise.resolve([{ path: "src/app.ts", type: "file" as const }]),
+    runSessionCommand: (params) =>
+      Promise.resolve({
+        session_id: params.session_id,
+        command: params.command,
+        queued: true,
+      }),
+    markSessionViewed: (params) => Promise.resolve({ session_id: params.session_id, viewed: true }),
     getBridgeDefaults: () => Promise.resolve({}),
     updateBridgeDefaults: (patch) =>
       Promise.resolve({
