@@ -39,6 +39,13 @@
   --bridge-primary: #0369a1;
   --bridge-primary-hover: #075985;
   --bridge-focus-ring: #0284c7;
+
+  /* Consistent z-index layering scale */
+  --z-sticky: 10;
+  --z-dropdown: 30;
+  --z-drawer: 50;
+  --z-modal: 70;
+  --z-toast: 90;
 }
 
 @media (prefers-color-scheme: light) {

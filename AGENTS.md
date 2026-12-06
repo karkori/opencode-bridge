@@ -60,6 +60,7 @@ Additional commands:
 npm run typecheck        # tsc --noEmit && tsc -p tsconfig.ui.json --noEmit
 npm run lint             # eslint src scripts tests ui
 npm test                 # vitest run tests/unit tests/ui
+npm run test:coverage    # vitest run --coverage tests/unit tests/ui (enforces V8 thresholds)
 npm run test:e2e         # vitest run tests/e2e (requires running local OpenCode 2.x daemon)
 npm run build            # builds dist/plugin/ (server.mjs + panel.html + plugin assets)
 npm run validate:plugin  # agy plugin validate ./dist/plugin --strict
@@ -75,7 +76,7 @@ npm run check
 agy plugin install ./dist/plugin
 ```
 
-Then restart/refresh the `opencode-bridge_opencode-bridge` MCP server in Antigravity (via **MCP Servers** or `RefreshMcpServers`), and reopen the **OpenCode** panel tab to pick up updated `panel.html` assets.
+Then restart/refresh the `opencode-bridge_mcp` MCP server in Antigravity (via **MCP Servers** or `RefreshMcpServers`), and reopen the **OpenCode** panel tab to pick up updated `panel.html` assets.
 
 <!-- gitnexus:start -->
 

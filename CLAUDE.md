@@ -1,3 +1,15 @@
+# CLAUDE.md — `opencode-bridge`
+
+See [AGENTS.md](AGENTS.md) for the full architecture, repository layout, and the 8 non-negotiable invariants (stderr-only logging, secret redaction, portable paths, explicit `ses_...` IDs, 7 model-visible tools + 4 app-only tools, non-mutating handoff, no `innerHTML` in `ui/`, and no deprecated v1 SDKs).
+
+## Verification Gate
+
+```bash
+npm run check            # typecheck (Node + UI) + lint + format:check + build + tests + agy plugin validate --strict
+npm run test:coverage    # V8 coverage thresholds (lines/functions/statements >= 70%, branches >= 60%)
+npm run test:e2e         # live E2E suite against a running local OpenCode 2.x daemon
+```
+
 <!-- gitnexus:start -->
 
 # GitNexus — Code Intelligence

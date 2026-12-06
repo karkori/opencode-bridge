@@ -1,6 +1,6 @@
 import { dirname } from "node:path";
 import type { JobInfo, OpenCodeClient } from "@opencode/client";
-import { type BridgeConfig, type PermissionMode, redactSecrets } from "./config.js";
+import { type BridgeConfig, type PermissionMode, SecretRegistry, redactSecrets } from "./config.js";
 import {
   type CompactSessionSummary,
   deriveSessionState,
@@ -114,6 +114,8 @@ export class OpenCodeBridgeService implements BridgeBackend {
   private readonly sessionModes = new Map<string, PermissionMode>();
   private readonly liveTitles = new Map<string, string>();
   private readonly liveStatus: LiveStatusStore | undefined;
+  private readonly telemetry: OpenCodeBridgeServiceOverrides["telemetry"];
+  private readonly secretRegistry = new SecretRegistry();
   private readonly pollIntervalMs: number;
   private readonly bgHandoffGraceMs: number;
   private readonly abortSettleMs: number;
@@ -125,6 +127,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
     private readonly preferences?: PreferencesStore,
     overrides?: OpenCodeBridgeServiceOverrides,
   ) {
+    this.secretRegistry.register(config.password);
     this.discovery = new DiscoveryManager({
       config,
       logger,
@@ -135,6 +138,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
       },
     });
     this.liveStatus = overrides?.liveStatus;
+    this.telemetry = overrides?.telemetry;
     this.pollIntervalMs = overrides?.pollIntervalMs ?? POLL_INTERVAL_MS;
     this.bgHandoffGraceMs = overrides?.bgHandoffGraceMs ?? 8_000;
     this.abortSettleMs = overrides?.abortSettleMs ?? 450;
@@ -152,6 +156,16 @@ export class OpenCodeBridgeService implements BridgeBackend {
       ...(this.liveStatus !== undefined
         ? {
             onMilestone: (milestone: MilestoneSnapshot) => this.recordLiveMilestone(milestone),
+          }
+        : {}),
+      ...(this.telemetry !== undefined
+        ? {
+            onSseFallback: () => {
+              void this.telemetry?.recordSseFallback();
+            },
+            onTimeout: () => {
+              void this.telemetry?.recordTimeout();
+            },
           }
         : {}),
     };
@@ -264,7 +278,8 @@ export class OpenCodeBridgeService implements BridgeBackend {
   }
 
   getActiveSecrets(): readonly (string | undefined)[] {
-    return this.discovery.getActiveSecrets();
+    this.secretRegistry.registerMany(this.discovery.getActiveSecrets());
+    return this.secretRegistry.list();
   }
 
   close(): void {

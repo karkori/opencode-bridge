@@ -35,6 +35,10 @@ export interface WaiterDeps {
   readonly abortSettleMs?: number | undefined;
   /** Optional Tier-1 milestone stream (zero LLM cost). */
   readonly onMilestone?: ((milestone: MilestoneSnapshot) => void | Promise<void>) | undefined;
+  /** Optional telemetry hook fired when the supervisor falls back / reconnects SSE. */
+  readonly onSseFallback?: (() => void) | undefined;
+  /** Optional telemetry hook fired when a supervised wait times out. */
+  readonly onTimeout?: (() => void) | undefined;
 }
 
 /** Structured prompt attachments forwarded verbatim to `session.prompt`. */

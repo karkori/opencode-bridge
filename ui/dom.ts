@@ -217,6 +217,8 @@ export async function copyTextReliable(text: string): Promise<boolean> {
     // Fallback below for sandboxed iframes without Clipboard Permissions-Policy
   }
 
+  const previousFocus =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
   try {
     const ta = document.createElement("textarea");
     ta.value = text;
@@ -232,13 +234,20 @@ export async function copyTextReliable(text: string): Promise<boolean> {
     return ok;
   } catch {
     return false;
+  } finally {
+    if (previousFocus && previousFocus.isConnected) {
+      try {
+        previousFocus.focus({ preventScroll: true });
+      } catch {
+        // ignore focus errors in sandboxed iframes
+      }
+    }
   }
 }
 
 export function copyToClipboard(text: string, btn: HTMLButtonElement, defaultLabel: string): void {
   void copyTextReliable(text).then((ok) => {
-    if (!ok) return;
-    btn.textContent = "Copied!";
+    btn.textContent = ok ? "Copied!" : "Copy failed";
     setTimeout(() => {
       if (btn.isConnected) btn.textContent = defaultLabel;
     }, 1_400);

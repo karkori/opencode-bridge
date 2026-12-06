@@ -59,13 +59,16 @@ function main(): void {
     ...(hasExplicitDataDir ? {} : { legacyDataDir: resolveLegacyDataDir(process.env) }),
   });
   const liveStatus = new LiveStatusStore(dataDir);
-  const activeBackend = new OpenCodeBridgeService(config, logger, preferences, { liveStatus });
-  backendRef.current = activeBackend;
   // Local telemetry performs zero I/O while disabled; when enabled it records
   // sanitized tool names and aggregate counters only.
   const telemetry = new LocalTelemetryStore(dataDir, {
     enabled: config.telemetryEnabled === true,
   });
+  const activeBackend = new OpenCodeBridgeService(config, logger, preferences, {
+    liveStatus,
+    telemetry,
+  });
+  backendRef.current = activeBackend;
 
   const handle = serveStdio(
     () =>

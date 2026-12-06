@@ -576,7 +576,22 @@ export function buildTimelineContainer(
         const confirmId =
           b.kind === "turn" && confirmMessageId === b.items[0]?.id ? confirmMessageId : "";
         const promptText = b.kind === "turn" ? (promptTextByTurn.get(b) ?? "") : "";
-        return `${JSON.stringify(b)}|${isLast ? "1" : "0"}|${canRevert ? "1" : "0"}|${confirmId}|${promptText}`;
+        let blockSig: string;
+        if (b.kind === "turn") {
+          blockSig = b.items
+            .map(
+              (item) =>
+                `${item.id}:${item.in_progress ? "1" : "0"}:${item.completed_at ?? ""}:${item.text.length}:${item.error?.length ?? 0}:${item.tools.map((t) => `${t.name}:${t.status}`).join(",")}:${item.reasoning.length}:${item.finish ?? ""}`,
+            )
+            .join(";");
+        } else if (b.kind === "user") {
+          blockSig = `${b.item.id}:${b.item.text.length}:${b.item.truncated ? "1" : "0"}`;
+        } else if (b.kind === "shell") {
+          blockSig = `${b.item.id}:${b.item.status}:${b.item.exit ?? ""}:${b.item.output_preview?.length ?? 0}`;
+        } else {
+          blockSig = `${b.item.id}:${b.item.created_at}`;
+        }
+        return `${b.kind}|${blockSig}|${isLast ? "1" : "0"}|${canRevert ? "1" : "0"}|${confirmId}|${promptText.length}`;
       },
       (b) => {
         const isLast = b === blocks[blocks.length - 1];

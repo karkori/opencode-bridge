@@ -52,8 +52,13 @@ jobs:
         run: npm run build
 
       # Runs backend unit tests, UI tests and the bundled stdio smoke test on
-      # Linux, macOS and Windows. Coverage thresholds are opt-in via --coverage.
+      # Linux, macOS and Windows. Enforces V8 coverage thresholds on ubuntu-latest / Node 22.
+      - name: Unit, UI and bundled stdio smoke tests (with coverage)
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == 22
+        run: npm run test:coverage
+
       - name: Unit, UI and bundled stdio smoke tests
+        if: !(matrix.os == 'ubuntu-latest' && matrix.node-version == 22)
         run: npm test
 
       - name: Verify version sync and build artifacts
@@ -71,6 +76,7 @@ jobs:
             "dist/plugin/dist/panel.html",
             "dist/plugin/dist/server.mjs",
             "dist/plugin/dist/pre-invocation-hook.mjs",
+            "dist/plugin/dist/integrity.json",
             "dist/plugin/hooks.json",
           ];
           for (const file of artifacts) {

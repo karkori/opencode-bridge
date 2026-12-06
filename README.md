@@ -135,8 +135,19 @@ Zero configuration is required for local Windows, macOS, or Linux usage. All ove
 | `OPENCODE_MAX_DIFF_CHARS`    | `12000`                                 | Maximum characters returned in compact session diffs.                                                                                                                                              |
 | `OPENCODE_MAX_MESSAGE_CHARS` | `8000`                                  | Maximum characters per message excerpt / summary.                                                                                                                                                  |
 | `OPENCODE_LOG_LEVEL`         | `info`                                  | Diagnostic log level written strictly to `stderr` (`error` \| `warn` \| `info` \| `debug`, case-insensitive).                                                                                      |
+| `OPENCODE_REMOTE_URLS`       | _(empty)_                               | Comma-separated failover OpenCode URLs (non-loopback requires `OPENCODE_ALLOW_REMOTE=true` + `https://`).                                                                                          |
+| `OPENCODE_REMOTE_TLS_SHA256` | _(empty)_                               | Optional 64-hex SHA-256 certificate pin verified before sending credentials over `https://`.                                                                                                       |
+| `OPENCODE_TELEMETRY_ENABLED` | `false`                                 | Opt-in local aggregate telemetry counters (`telemetry.json`); zero disk I/O while `false`.                                                                                                         |
 
 **Persistent defaults location:** the Antigravity plugin passes `--data-dir=${PLUGIN_DATA}`; standalone runs without `--data-dir` use OS-native state directories — `%LOCALAPPDATA%\opencode-bridge\` on Windows, `~/Library/Application Support/opencode-bridge/` on macOS, and `$XDG_STATE_HOME/opencode-bridge/` (fallback `~/.local/state/opencode-bridge/`) on Linux. `OPENCODE_BRIDGE_DATA_DIR` (or `--data-dir`) overrides both, and the pre-v0.5 directory is read once and migrated non-destructively.
+
+### Standalone CLI & CI (`doctor`, `run`, `watch`, GitHub Action)
+
+The compiled bundle (`dist/plugin/dist/server.mjs`) also exposes three non-MCP subcommands:
+
+- **`doctor [--json]`:** read-only diagnostics for Node.js, data-dir writability, daemon discovery, OpenCode 2.x version, SSE `/api/event` stream, and bundled hooks.
+- **`run [--cwd <dir>] [--prompt <text> | --prompt-file <file>] [--worktree] [--permission-mode readonly|safe|auto] [--max-cost-usd <n>] [--json]`:** headless one-shot delegation with deterministic exit codes (`0` completed, `1` failed/aborted/timed out, `2` usage error). Also wrapped by `.github/actions/opencode-delegate/action.yml`.
+- **`watch <ses_...> [--any | --all] [--json]`:** event-driven SSE supervisor for background sessions, updating `live-status.json` for the Antigravity `PreInvocation` hook.
 
 ### Headless Permission Modes
 
@@ -159,6 +170,7 @@ npm run lint              # Type-checked ESLint across src, scripts, tests, ui
 npm run format:check      # Prettier formatting check across the repository
 npm run build             # Build self-contained dist/plugin/ (server.mjs + panel.html)
 npm test                  # Unit + in-memory MCP v2 + bundled stdio smoke + happy-dom UI tests
+npm run test:coverage     # Same with V8 coverage thresholds enforced
 npm run validate:plugin   # Official agy plugin validate ./dist/plugin --strict
 npm run check             # Run all of the above in order (build before test)
 
@@ -175,7 +187,7 @@ See [AGENTS.md](./AGENTS.md) for architecture notes, security invariants, and co
 - **`No running OpenCode 2.x background service was found`:** open OpenCode Desktop or run `opencode service start`, verify with `opencode service status`, or set `OPENCODE_AUTO_START=true`.
 - **Long-running prompts in chat:** `opencode_prompt` returns `status: "running"` without cancelling OpenCode when `timeout_ms` elapses (the maximum accepted value is `540000` ms, inside Antigravity's 600s MCP call timeout). Call `opencode_session_status` with the same `session_id` to inspect progress/output or `opencode_abort` to stop it.
 - **Model rejected by policy:** run `opencode_list_models` and check `OPENCODE_ALLOWED_MODELS` / `OPENCODE_BLOCKED_MODELS`.
-- **Changes not reflected in Antigravity UI:** run `npm run build && agy plugin install ./dist/plugin`, refresh `opencode-bridge_opencode-bridge` in **MCP Servers**, and close/reopen the **OpenCode** panel tab.
+- **Changes not reflected in Antigravity UI:** run `npm run build && agy plugin install ./dist/plugin`, refresh `opencode-bridge_mcp` in **MCP Servers**, and close/reopen the **OpenCode** panel tab.
 
 ---
 

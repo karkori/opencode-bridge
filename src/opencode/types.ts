@@ -521,4 +521,9 @@ export interface OpenCodeBridgeServiceOverrides {
   readonly modelListRetryDelayMs?: number;
   /** Optional passive `live-status.json` bridge for panel/tool progress fields. */
   readonly liveStatus?: LiveStatusStore;
+  /** Optional local opt-in telemetry store for SSE fallback & timeout counters. */
+  readonly telemetry?: {
+    recordSseFallback(): Promise<void>;
+    recordTimeout(): Promise<void>;
+  };
 }

@@ -330,6 +330,7 @@ export function openCommandPalette(items: readonly CommandPaletteItem[]): () => 
       return;
     }
     if (event.key === "Enter") {
+      if (event.isComposing) return;
       const active = rendered[activeIndex];
       if (!active) return;
       event.preventDefault();

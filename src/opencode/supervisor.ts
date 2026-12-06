@@ -52,6 +52,10 @@ export interface SupervisorDeps {
   readonly bgHandoffGraceMs: number;
   /** Extra settle wait before re-checking a session tree after a cascade abort. Defaults to 0. */
   readonly abortSettleMs?: number | undefined;
+  /** Optional telemetry hook fired when SSE stream reconnects/falls back. */
+  readonly onSseFallback?: (() => void) | undefined;
+  /** Optional telemetry hook fired when a supervised wait times out. */
+  readonly onTimeout?: (() => void) | undefined;
 }
 
 export interface SupervisorReconnectOptions {
@@ -1181,6 +1185,7 @@ async function runEventStream(state: SupervisorRunState): Promise<void> {
     }
 
     attempt += 1;
+    deps.onSseFallback?.();
     const backoffMs = computeBackoff(attempt, state.reconnect);
     deps.logger.info("Reconnecting OpenCode SSE stream", {
       attempt,
@@ -1501,6 +1506,7 @@ async function runSupervisor(options: InternalRunOptions): Promise<SuperviseSess
     timeoutMs !== undefined
       ? setTimeout(() => {
           state.timedOut = true;
+          options.deps.onTimeout?.();
           for (const watch of watches) watch.markTimedOut();
           controller.abort();
         }, timeoutMs)

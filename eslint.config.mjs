@@ -27,6 +27,23 @@ export default tseslint.config(
       ],
       "@typescript-eslint/no-floating-promises": "error",
       "no-console": ["error", { allow: ["error", "warn"] }],
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["@modelcontextprotocol/sdk", "@modelcontextprotocol/sdk/*"],
+              message:
+                "AGENTS.md invariant #8: @modelcontextprotocol/sdk (v1) is forbidden. Use @modelcontextprotocol/server (v2).",
+            },
+            {
+              group: ["@opencode-ai/sdk", "@opencode-ai/sdk/*"],
+              message:
+                "AGENTS.md invariant #8: @opencode-ai/sdk (v1) is forbidden. Use @opencode/client (2.x).",
+            },
+          ],
+        },
+      ],
     },
   },
   {
@@ -47,6 +64,23 @@ export default tseslint.config(
         { argsIgnorePattern: "^_", varsIgnorePattern: "^_" },
       ],
       "@typescript-eslint/no-floating-promises": "error",
+      "no-console": ["error", { allow: ["error", "warn"] }],
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["@modelcontextprotocol/sdk", "@modelcontextprotocol/sdk/*"],
+              message:
+                "AGENTS.md invariant #8: @modelcontextprotocol/sdk (v1) is forbidden. Use @modelcontextprotocol/ext-apps.",
+            },
+            {
+              group: ["@opencode-ai/sdk", "@opencode-ai/sdk/*"],
+              message: "AGENTS.md invariant #8: @opencode-ai/sdk (v1) is forbidden.",
+            },
+          ],
+        },
+      ],
       "no-restricted-properties": [
         "error",
         {

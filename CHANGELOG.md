@@ -2,6 +2,25 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
+## [1.1.0] — 2026-12-06
+
+### Added
+
+- **V8 Coverage Gate in CI:** installed `@vitest/coverage-v8`, added `npm run test:coverage`, and enabled threshold enforcement (`lines/functions/statements >= 70%`, `branches >= 60%`) on `ubuntu-latest` / Node 22 in `.github/workflows/ci.yml`.
+- **New unit test suites closing blind spots:** `tests/unit/workspace-extras.test.ts`, `tests/unit/worktrees.test.ts`, `tests/unit/tools-status-and-list.test.ts`, and `tests/unit/cli-doctor-run-tls.test.ts` (including ephemeral `node:tls` certificate pin verification and HTTP SSE doctor probe).
+- **Shared atomic FS helper (`src/fs-atomic.ts`):** exclusive `"wx"` / `O_NOFOLLOW` + `fstat` atomic file writer with Windows rename retries.
+
+### Changed
+
+- **Cleaner MCP tool prefix (`opencode-bridge_mcp`):** shortened the MCP server key in `plugin/mcp_config.json` from `"opencode-bridge"` to `"mcp"` (`mcp_opencode-bridge_mcp_<tool>`, 24-char prefix), eliminating the `agy plugin validate --strict` (v1.5.25) tool-name length warning (0 warnings).
+- **Telemetry & secret registry wiring:** activated `SecretRegistry` in `OpenCodeBridgeService` and connected `recordSseFallback()` and `recordTimeout()` in `SessionSupervisor`.
+- **UI perf, a11y & CSS:** replaced `JSON.stringify(b)` in `ui/views/chat/timeline.ts` with a lightweight structural signature, upgraded `ui/components/overlay.ts` to a LIFO stack (`closeTopOverlay`), guarded `Enter` against IME `isComposing` in `ui/components/command-palette.ts`, restored focus and added failure feedback in `ui/dom.ts` clipboard fallback, and added `--z-*` layering tokens in `ui/panel.css`.
+- **Tooling & docs:** added `no-restricted-imports` (Invariant #8) and `no-console` for `ui/` in `eslint.config.mjs`, enabled `forceConsistentCasingInFileNames` in `tsconfig.ui.json`, completed `.env.example`, updated `README.md` / `AGENTS.md` / `CLAUDE.md`, and repaired UTF-8 mojibake in `docs/roadmaps/005-event-driven-async-watch.md`.
+
+### Fixed
+
+- **Worktree `start_command` policy action:** fixed `src/opencode/worktrees.ts` to evaluate `start_command` under `action: "bash"` (matching `EXEC_ACTIONS` in `src/security.ts`) so non-destructive commands succeed in `auto` mode while destructive/secret-reading commands remain blocked.
+
 ## [1.0.1] — 2026-12-06
 
 ### Security

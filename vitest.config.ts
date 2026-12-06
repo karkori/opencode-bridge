@@ -9,7 +9,7 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       include: ["src/**/*.ts", "ui/**/*.ts"],
-      exclude: ["src/index.ts", "**/*.d.ts"],
+      exclude: ["src/index.ts", "src/opencode/types.ts", "ui/types.ts", "**/*.d.ts"],
       reporter: ["text", "lcov"],
       // Thresholds are only enforced when running `vitest --coverage`.
       thresholds: {

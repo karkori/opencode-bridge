@@ -273,7 +273,7 @@ export async function createWorktree(
   if (startCommand !== undefined && startCommand.length > 0) {
     // Evaluate start_command against headless shell guardrails BEFORE creating
     // the worktree so destructive or secret-reading commands are never launched.
-    const verdict = evaluateRuntimePermission({ action: "shell", resources: [startCommand] }, mode);
+    const verdict = evaluateRuntimePermission({ action: "bash", resources: [startCommand] }, mode);
     if (verdict.decision !== "once") {
       throw new Error(`worktree.start_command rejected: ${verdict.reason}`);
     }
