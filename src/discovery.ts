@@ -14,11 +14,19 @@ export interface DiscoveredEndpoint {
   readonly secret?: string;
 }
 
+/** Optional TLS verification inputs for pin checks against private/corporate CAs. */
+export interface TlsPinVerifyOptions {
+  /** Trusted PEM bundle used to build the verification chain. */
+  readonly ca?: string;
+  /** TLS handshake timeout in milliseconds. */
+  readonly timeoutMs?: number;
+}
+
 /** Injectable TLS pin verifier used by deterministic discovery tests. */
 export type TlsPinVerifier = (
   url: string,
   expectedSha256: string,
-  timeoutMs?: number,
+  options?: TlsPinVerifyOptions,
 ) => Promise<void>;
 
 export interface DiscoveryDeps {
@@ -62,6 +70,34 @@ function errorMessage(error: unknown): string {
 
 const DEFAULT_TLS_PIN_TIMEOUT_MS = 10_000;
 const SHA256_FINGERPRINT_PATTERN = /^[0-9a-f]{64}$/;
+const PEM_CERTIFICATE_BEGIN = "-----BEGIN CERTIFICATE-----";
+const TLS_PIN_CACHE_TTL_MS = 60_000;
+
+/**
+ * Reads a PEM bundle referenced by OPENCODE_REMOTE_CA_FILE and rejects files
+ * that cannot contain a certificate. The bundle itself is never logged, and
+ * read errors are passed through the shared secret redactor.
+ */
+export async function loadCaPemFile(caFilePath: string): Promise<string> {
+  const targetPath = caFilePath.trim();
+  if (targetPath.length === 0) {
+    throw new Error("OPENCODE_REMOTE_CA_FILE must point to a PEM certificate file.");
+  }
+  let pem: string;
+  try {
+    pem = await readFile(targetPath, "utf8");
+  } catch (error) {
+    throw new Error(
+      `Failed to read the OpenCode remote CA file at ${targetPath}: ${redactSecrets(errorMessage(error), [])}`,
+    );
+  }
+  if (!pem.includes(PEM_CERTIFICATE_BEGIN)) {
+    throw new Error(
+      `The OpenCode remote CA file at ${targetPath} does not contain a PEM certificate (${PEM_CERTIFICATE_BEGIN}).`,
+    );
+  }
+  return pem;
+}
 
 function normalizeSha256Fingerprint(value: string): string | undefined {
   const normalized = value.replace(/[\s:]/g, "").toLowerCase();
@@ -74,13 +110,15 @@ function formatTlsTarget(hostname: string, port: number): string {
 
 /**
  * Connects to an HTTPS endpoint and verifies the peer certificate's SHA-256
- * fingerprint (`fingerprint256`) against the configured pin. The socket is
- * always destroyed, and errors never include URL userinfo or credentials.
+ * fingerprint (`fingerprint256`) against the configured pin. When `ca` is
+ * supplied, the handshake trusts that PEM bundle (private/corporate roots and
+ * self-signed test servers). The socket is always destroyed, and errors never
+ * include URL userinfo or credentials.
  */
 export async function verifyTlsCertificatePin(
   url: string,
   expectedSha256: string,
-  timeoutMs: number = DEFAULT_TLS_PIN_TIMEOUT_MS,
+  options: TlsPinVerifyOptions = {},
 ): Promise<void> {
   let parsed: URL;
   try {
@@ -108,8 +146,8 @@ export async function verifyTlsCertificatePin(
     throw new Error("TLS certificate pin verification requires a valid port.");
   }
   const timeout =
-    Number.isFinite(timeoutMs) && timeoutMs > 0
-      ? Math.floor(timeoutMs)
+    options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
       : DEFAULT_TLS_PIN_TIMEOUT_MS;
   const target = formatTlsTarget(hostname, port);
 
@@ -122,6 +160,7 @@ export async function verifyTlsCertificatePin(
         port,
         ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
         rejectUnauthorized: true,
+        ...(options.ca !== undefined ? { ca: options.ca } : {}),
       });
       socket = activeSocket;
       const finish = (error?: Error): void => {
@@ -172,6 +211,61 @@ export async function verifyTlsCertificatePin(
   } finally {
     socket?.destroy();
   }
+}
+
+export interface PinnedTlsFetchOptions {
+  /** Expected SHA-256 certificate fingerprint. Without it requests pass through unverified. */
+  readonly expectedSha256?: string;
+  /** Trusted PEM bundle used while verifying the pin (private/corporate CA). */
+  readonly ca?: string;
+  /** Transport used after verification succeeds. Defaults to `globalThis.fetch`. */
+  readonly baseFetch?: typeof globalThis.fetch;
+  /** Injectable pin verifier for tests. Defaults to `verifyTlsCertificatePin`. */
+  readonly verifyPin?: typeof verifyTlsCertificatePin;
+}
+
+function extractFetchUrl(input: Parameters<typeof globalThis.fetch>[0]): URL | undefined {
+  try {
+    if (typeof input === "string") return new URL(input);
+    if (input instanceof URL) return input;
+    return new URL(input.url);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Wraps a fetch implementation so every https:// request verifies the
+ * configured certificate pin (optionally against a private/corporate CA)
+ * before delegating. Successful `host:port` verifications are cached for 60s
+ * so polling loops do not open a new TLS socket on every request.
+ */
+export function createPinnedTlsFetch(options: PinnedTlsFetchOptions = {}): typeof globalThis.fetch {
+  const baseFetch = options.baseFetch ?? globalThis.fetch;
+  const verifyPin = options.verifyPin ?? verifyTlsCertificatePin;
+  const expectedSha256 = options.expectedSha256;
+  const verifyOptions: TlsPinVerifyOptions = {
+    ...(options.ca !== undefined ? { ca: options.ca } : {}),
+  };
+  const verifiedTargets = new Map<string, number>();
+
+  return async (input, init) => {
+    if (expectedSha256 !== undefined) {
+      const parsed = extractFetchUrl(input);
+      if (parsed !== undefined && parsed.protocol === "https:") {
+        const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+        const port = parsed.port.length > 0 ? Number.parseInt(parsed.port, 10) : 443;
+        const target = formatTlsTarget(hostname, port);
+        const now = Date.now();
+        const expiresAt = verifiedTargets.get(target);
+        if (expiresAt === undefined || expiresAt <= now) {
+          await verifyPin(parsed.toString(), expectedSha256, verifyOptions);
+          verifiedTargets.set(target, now + TLS_PIN_CACHE_TTL_MS);
+        }
+      }
+    }
+    return baseFetch(input, init);
+  };
 }
 
 function decodeUrlComponent(value: string): string {
@@ -299,7 +393,9 @@ async function enforceTlsPin(
     return;
   }
   if (parsed.protocol !== "https:" || isLoopbackHostname(parsed.hostname)) return;
-  await verifyTlsPin(url, expected);
+  const ca =
+    config.remoteCaFile !== undefined ? await loadCaPemFile(config.remoteCaFile) : undefined;
+  await verifyTlsPin(url, expected, ca !== undefined ? { ca } : {});
 }
 
 async function readResponseTextCapped(

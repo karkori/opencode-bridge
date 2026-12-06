@@ -34,6 +34,62 @@ let lastNavSig = "";
 
 let detachRetryListener: (() => void) | null = null;
 
+const CHAT_TURN_SELECTOR = ".turn-block, .msg-user-wrap, .turn";
+const CHAT_TURN_HIGHLIGHT_CLASS = "is-jump-target";
+
+/** Collects top-level user bubbles / assistant turn blocks in DOM order. */
+function chatTurnNodes(container: HTMLElement): HTMLElement[] {
+  const matches = [...container.querySelectorAll<HTMLElement>(CHAT_TURN_SELECTOR)];
+  return matches.filter((node) => {
+    const parent = node.parentElement;
+    return parent === null || parent.closest(CHAT_TURN_SELECTOR) === null;
+  });
+}
+
+function currentChatTurnIndex(nodes: readonly HTMLElement[]): number {
+  const active = document.activeElement;
+  if (active instanceof HTMLElement) {
+    const focusedIndex = nodes.findIndex((node) => node.contains(active));
+    if (focusedIndex >= 0) return focusedIndex;
+  }
+  return nodes.findIndex((node) => node.classList.contains(CHAT_TURN_HIGHLIGHT_CLASS));
+}
+
+/**
+ * Phase 14: moves the turn cursor one rendered user/turn block up or down,
+ * scrolling it into view and highlighting it. Returns `null` when the
+ * timeline has no turn blocks. Exported for unit testing.
+ */
+export function jumpChatTurn(
+  container: HTMLElement,
+  direction: "prev" | "next",
+): HTMLElement | null {
+  const nodes = chatTurnNodes(container);
+  if (nodes.length === 0) return null;
+
+  const current = currentChatTurnIndex(nodes);
+  const nextIndex =
+    direction === "next"
+      ? current < 0
+        ? 0
+        : Math.min(current + 1, nodes.length - 1)
+      : current < 0
+        ? nodes.length - 1
+        : Math.max(current - 1, 0);
+
+  const target = nodes[nextIndex];
+  if (target === undefined) return null;
+
+  for (const node of nodes) node.classList.remove(CHAT_TURN_HIGHLIGHT_CLASS);
+  target.classList.add(CHAT_TURN_HIGHLIGHT_CLASS);
+  if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+  target.focus({ preventScroll: true });
+  if (typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({ block: "nearest" });
+  }
+  return target;
+}
+
 /** Removes the F7 retry listener from the previous chat root (no leaks). */
 function disposeChatListeners(): void {
   detachRetryListener?.();
@@ -160,7 +216,22 @@ function attachRetryListener(root: HTMLElement): void {
   };
 
   const onKeyDown = (event: KeyboardEvent): void => {
-    if (event.key !== "F9" || event.defaultPrevented) return;
+    if (event.defaultPrevented) return;
+
+    // Phase 14: Alt+ArrowUp/Down walks the rendered transcript turn by turn.
+    if (
+      event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")
+    ) {
+      if (!timelineSlot) return;
+      event.preventDefault();
+      jumpChatTurn(timelineSlot, event.key === "ArrowDown" ? "next" : "prev");
+      return;
+    }
+
+    if (event.key !== "F9") return;
     event.preventDefault();
     toggleNavigator();
   };

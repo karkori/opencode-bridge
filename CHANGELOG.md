@@ -2,6 +2,15 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
+## [1.3.0] — 2026-12-06
+
+### Added
+
+- **Multiplexed SSE Event Hub (Phase 14 Wave 2 — Track D):** added ref-counted `SseEventHub` (`src/opencode/sse-hub.ts`) sharing a single `client.event.subscribe` stream across N listeners with live in-memory `SessionLiveProjection` tracking (`status`, `costUsd`, `activeJobCount`, `pendingPermissionCount`, `lastSeq`), error isolation, and exponential backoff reconnection.
+- **TLS Pinning + Corporate CA Support (Phase 14 Wave 2 — Track E):** added `OPENCODE_REMOTE_CA_FILE` (`src/config.ts`, `.env.example`), `loadCaPemFile`, `ca` support in `verifyTlsCertificatePin`, and `createPinnedTlsFetch` with host:port pin caching (`src/discovery.ts`).
+- **UI Inbox/Forms Indicators, Turn Shortcuts & `watch --ndjson` (Phase 14 Wave 2 — Track F):** rendered `Queue: N` and `Forms: N` pills in `ui/views/chat/header.ts`, added `Alt+ArrowUp` / `Alt+ArrowDown` turn navigation (`jumpChatTurn`) in `ui/views/chat/index.ts`, and added redacted `--ndjson` streaming to `src/watch.ts`.
+- **Tests:** added 23 tests across `tests/unit/phase14-sse-hub.test.ts`, `tests/unit/phase14-tls-ca.test.ts`, `tests/unit/phase14-watch-ndjson.test.ts`, and `tests/ui/phase14-inbox-and-shortcuts.test.ts` (47 test files, 427 tests passing).
+
 ## [1.2.0] — 2026-12-06
 
 ### Added

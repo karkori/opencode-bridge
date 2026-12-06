@@ -44,7 +44,10 @@ import {
  *
  * It never touches MCP stdio: milestones go to `stderr`, and the final
  * redacted summary goes to `stdout` so Antigravity can wake the conversation
- * with the watcher's output. The supervisor runs without a `waitMs` cap.
+ * with the watcher's output. `--json` prints that summary as one JSON object;
+ * `--ndjson` instead streams one redacted JSON record per milestone plus a
+ * final `{ type: "result", ... }` record. The supervisor runs without a
+ * `waitMs` cap.
  */
 
 export type WatchMode = "all" | "any";
@@ -55,6 +58,8 @@ export interface WatchCommandOptions {
   readonly sessionIDs: readonly string[];
   readonly mode: WatchMode;
   readonly json: boolean;
+  /** Stream redacted newline-delimited JSON milestones/result instead of a single summary. */
+  readonly ndjson?: boolean;
   readonly dataDir?: string;
   readonly cwd?: string;
   readonly permissionMode?: WatchPermissionMode;
@@ -107,6 +112,24 @@ export interface WatchSummary {
   readonly cost_limit_exceeded?: boolean;
   readonly sessions: readonly WatchSessionSummary[];
 }
+
+export const WATCH_USAGE = [
+  "Usage: opencode-bridge watch <ses_...> [<ses_...> ...] [options]",
+  "",
+  "Options:",
+  "  --all                    Wait until every watched session settles (default).",
+  "  --any                    Wait until any watched session settles.",
+  "  --json                   Print the final summary as a single JSON object.",
+  "  --ndjson                 Stream redacted newline-delimited JSON events to stdout.",
+  "                           Mutually exclusive with --json.",
+  "  --quiet, -q              Suppress per-step [watch] milestone lines on stderr.",
+  "  --permission-mode=<safe|readonly>",
+  "  --max-cost-usd=<usd>",
+  "  --timeout-ms=<ms>",
+  "  --data-dir=<path>",
+  "  --cwd=<path>",
+  "  --help, -h               Show this help.",
+].join("\n");
 
 export class WatchArgumentError extends Error {
   constructor(message: string) {
@@ -188,6 +211,7 @@ export function parseWatchArgs(argv: readonly string[]): WatchCommandOptions {
   let mode: WatchMode = "all";
   let modeFlag: WatchMode | undefined;
   let json = false;
+  let ndjson = false;
   let quiet = false;
   let dataDir: string | undefined;
   let cwd: string | undefined;
@@ -201,6 +225,11 @@ export function parseWatchArgs(argv: readonly string[]): WatchCommandOptions {
 
     if (raw === "--json") {
       json = true;
+      continue;
+    }
+
+    if (raw === "--ndjson") {
+      ndjson = true;
       continue;
     }
 
@@ -269,10 +298,17 @@ export function parseWatchArgs(argv: readonly string[]): WatchCommandOptions {
     );
   }
 
+  if (json && ndjson) {
+    throw new WatchArgumentError(
+      "--json and --ndjson are mutually exclusive; choose one output format.",
+    );
+  }
+
   return {
     sessionIDs,
     mode,
     json,
+    ...(ndjson ? { ndjson: true } : {}),
     ...(quiet ? { quiet: true } : {}),
     ...(dataDir !== undefined ? { dataDir } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
@@ -313,6 +349,37 @@ function formatMilestoneLine(
 ): string {
   const summary = redactSecrets(milestone.summary, secrets).replace(/\s+/g, " ").trim();
   return `[watch] ${milestone.sessionId} (${milestone.phase}) ${summary}`;
+}
+
+interface WatchNdjsonMilestone {
+  readonly type: "milestone";
+  readonly session_id: string;
+  readonly phase: MilestonePhase;
+  readonly step: number;
+  readonly summary: string;
+  readonly elapsed_ms: number;
+  readonly active_jobs: number;
+  readonly updated_at: string;
+  readonly reason: string;
+  readonly cost_usd?: number;
+  readonly active_tool?: string;
+}
+
+/** Phase 14: one deterministic NDJSON record per milestone (redacted by the caller). */
+function buildNdjsonMilestone(milestone: MilestoneSnapshot): WatchNdjsonMilestone {
+  return {
+    type: "milestone",
+    session_id: milestone.sessionId,
+    phase: milestone.phase,
+    step: milestone.step,
+    summary: milestone.summary,
+    elapsed_ms: milestone.elapsedMs,
+    active_jobs: milestone.activeJobsCount,
+    updated_at: new Date(milestone.updatedAt).toISOString(),
+    reason: milestone.reason,
+    ...(milestone.costUsd !== undefined ? { cost_usd: milestone.costUsd } : {}),
+    ...(milestone.activeTool !== undefined ? { active_tool: milestone.activeTool } : {}),
+  };
 }
 
 function redactDeniedPermissions(
@@ -643,6 +710,11 @@ async function executeWatch(
         bgHandoffGraceMs: deps.bgHandoffGraceMs ?? DEFAULT_WATCH_HANDOFF_GRACE_MS,
       },
       onMilestone: async (milestone) => {
+        if (options.ndjson === true) {
+          writeOut(
+            JSON.stringify(redactObjectStrings(buildNdjsonMilestone(milestone), getSecrets())),
+          );
+        }
         if (options.quiet !== true) {
           writeErr(formatMilestoneLine(milestone, getSecrets()));
         }
@@ -709,7 +781,9 @@ async function executeWatch(
     sessions: summaries,
   };
 
-  if (options.json) {
+  if (options.ndjson === true) {
+    writeOut(JSON.stringify(redactObjectStrings({ type: "result", ...summary }, getSecrets())));
+  } else if (options.json) {
     writeOut(JSON.stringify(redactObjectStrings(summary, getSecrets())));
   } else {
     writeOut(formatWatchSummaryText(summary, getSecrets()));
@@ -726,6 +800,11 @@ export async function runWatchCommand(
 ): Promise<number> {
   const writeErr = deps.stderr ?? writeStderrLine;
   const writeOut = deps.stdout ?? writeStdoutLine;
+
+  if (argv.includes("--help") || argv.includes("-h")) {
+    writeOut(WATCH_USAGE);
+    return 0;
+  }
 
   let options: WatchCommandOptions;
   try {

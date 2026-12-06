@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { z } from "zod";
 
@@ -26,6 +27,8 @@ export interface BridgeConfig {
   readonly logLevel: LogLevel;
   /** Normalized SHA-256 fingerprint pin for remote HTTPS OpenCode daemons. */
   readonly remoteTlsSha256?: string;
+  /** Optional PEM bundle (private/corporate CA) used while verifying the TLS pin. */
+  readonly remoteCaFile?: string;
   /** Opt-in local telemetry. Defaults to false. */
   readonly telemetryEnabled?: boolean;
   /** Verify the bundled panel.html against its sibling integrity.json. Defaults to true. */
@@ -150,6 +153,7 @@ const envSchema = z.object({
   OPENCODE_MAX_MESSAGE_CHARS: z.string().optional(),
   OPENCODE_LOG_LEVEL: z.enum(LOG_LEVELS).optional(),
   OPENCODE_REMOTE_TLS_SHA256: z.string().optional(),
+  OPENCODE_REMOTE_CA_FILE: z.string().optional(),
   OPENCODE_TELEMETRY_ENABLED: z.string().optional(),
   OPENCODE_VERIFY_PANEL_INTEGRITY: z.string().optional(),
   OPENCODE_REMOTE_URLS: z.string().optional(),
@@ -163,6 +167,18 @@ function normalizeOptionalString(value: string | undefined): string | undefined 
 
 function normalizeLowercaseOptionalString(value: string | undefined): string | undefined {
   return normalizeOptionalString(value)?.toLowerCase();
+}
+
+/** Expands a leading `~` while leaving otherwise portable paths untouched. */
+function expandHomePath(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed === "~") {
+    return homedir();
+  }
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return resolve(homedir(), trimmed.slice(2));
+  }
+  return trimmed;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
@@ -185,6 +201,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     OPENCODE_MAX_MESSAGE_CHARS: env["OPENCODE_MAX_MESSAGE_CHARS"],
     OPENCODE_LOG_LEVEL: normalizeLowercaseOptionalString(env["OPENCODE_LOG_LEVEL"]),
     OPENCODE_REMOTE_TLS_SHA256: env["OPENCODE_REMOTE_TLS_SHA256"],
+    OPENCODE_REMOTE_CA_FILE: normalizeOptionalString(env["OPENCODE_REMOTE_CA_FILE"]),
     OPENCODE_TELEMETRY_ENABLED: env["OPENCODE_TELEMETRY_ENABLED"],
     OPENCODE_VERIFY_PANEL_INTEGRITY: env["OPENCODE_VERIFY_PANEL_INTEGRITY"],
     OPENCODE_REMOTE_URLS: env["OPENCODE_REMOTE_URLS"],
@@ -196,6 +213,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     parsed.OPENCODE_REMOTE_TLS_SHA256,
     "OPENCODE_REMOTE_TLS_SHA256",
   );
+  const remoteCaFile =
+    parsed.OPENCODE_REMOTE_CA_FILE !== undefined
+      ? expandHomePath(parsed.OPENCODE_REMOTE_CA_FILE)
+      : undefined;
   const remoteDaemons = parseRemoteDaemons(parsed.OPENCODE_REMOTE_URLS, allowRemote);
 
   let baseUrl: string | undefined;
@@ -246,6 +267,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     ),
     logLevel: parsed.OPENCODE_LOG_LEVEL ?? "info",
     ...(remoteTlsSha256 !== undefined ? { remoteTlsSha256 } : {}),
+    ...(remoteCaFile !== undefined ? { remoteCaFile } : {}),
     ...(remoteDaemons.length > 0 ? { remoteDaemons } : {}),
     telemetryEnabled: parseBoolean(parsed.OPENCODE_TELEMETRY_ENABLED, false),
     verifyPanelIntegrity: parseBoolean(parsed.OPENCODE_VERIFY_PANEL_INTEGRITY, true),

@@ -188,6 +188,30 @@ function nonBlank(value: string | undefined): string {
   return value.trim().length > 0 ? value : "";
 }
 
+/**
+ * Phase 14: compact queue/forms pills keep pending work visible in the chat
+ * header without opening a sheet. Counts are omitted when zero/undefined.
+ */
+function appendInboxIndicators(metaRow: HTMLElement, detail: SessionStatusData): void {
+  const queued = detail.queued_inbox_count ?? 0;
+  if (queued > 0) {
+    const suffix = queued === 1 ? "" : "s";
+    const pill = el("span", "pill pill-info chat-inbox-pill", `Queue: ${queued}`);
+    pill.title = `${queued} message${suffix} queued for the agent`;
+    pill.setAttribute("aria-label", `${queued} queued inbox message${suffix}`);
+    metaRow.append(pill);
+  }
+
+  const forms = detail.pending_forms_count ?? 0;
+  if (forms > 0) {
+    const suffix = forms === 1 ? "" : "s";
+    const pill = el("span", "pill pill-warn chat-forms-pill", `Forms: ${forms}`);
+    pill.title = `${forms} form${suffix} awaiting your input`;
+    pill.setAttribute("aria-label", `${forms} pending form${suffix}`);
+    metaRow.append(pill);
+  }
+}
+
 const TODO_DONE_STATUSES = new Set(["completed", "complete", "done"]);
 const TODO_ACTIVE_STATUSES = new Set(["in_progress", "in-progress", "running", "active"]);
 
@@ -448,6 +472,7 @@ export function buildChatHeader(detail: SessionStatusData, onBack: () => void): 
   if (vcsChip) metaRow.append(vcsChip);
   const todoChip = buildTodoChip(detail);
   if (todoChip) metaRow.append(todoChip);
+  appendInboxIndicators(metaRow, detail);
 
   header.append(row1);
   const liveBar = buildLiveMilestoneBar(detail);
