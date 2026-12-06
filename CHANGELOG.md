@@ -2,7 +2,7 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
-## [Unreleased]
+## [1.0.0] — 2026-12-06
 
 ### Added
 

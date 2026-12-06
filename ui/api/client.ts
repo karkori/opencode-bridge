@@ -14,7 +14,7 @@ import { hasSessionDetailChanged, refreshSessions } from "./sessions";
 import { loadTimeline } from "./timeline";
 
 declare const __BRIDGE_VERSION__: string | undefined;
-const UI_CLIENT_VERSION = typeof __BRIDGE_VERSION__ === "string" ? __BRIDGE_VERSION__ : "0.6.0";
+const UI_CLIENT_VERSION = typeof __BRIDGE_VERSION__ === "string" ? __BRIDGE_VERSION__ : "1.0.0";
 
 export const app = new App({ name: "OpenCode Bridge", version: UI_CLIENT_VERSION }, {});
 
