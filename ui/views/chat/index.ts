@@ -1,4 +1,9 @@
 import { handleRetryWithModel, markSessionViewed, openSessionDetail } from "../../api";
+import {
+  buildTranscriptNavigator,
+  filterTranscriptItems,
+  type TranscriptFilterKind,
+} from "../../components/transcript-nav";
 import { buildViewHeader } from "../../components/view-header";
 import { el } from "../../dom";
 import { goHome, registerRouteCleanup } from "../../router";
@@ -16,9 +21,16 @@ let lastLastItemId: string | null = null;
 
 let chatRoot: HTMLElement | null = null;
 let headerSlot: HTMLElement | null = null;
+let navSlot: HTMLElement | null = null;
+let navToggle: HTMLButtonElement | null = null;
 let timelineSlot: HTMLElement | null = null;
 let liveSlot: HTMLElement | null = null;
 let jumpBtn: HTMLButtonElement | null = null;
+
+let navVisible = false;
+let navFilter: TranscriptFilterKind = "all";
+let navQuery = "";
+let lastNavSig = "";
 
 let detachRetryListener: (() => void) | null = null;
 
@@ -34,8 +46,103 @@ function resetMounted(): void {
   lastItemCount = 0;
   lastFirstItemId = null;
   lastLastItemId = null;
+  navVisible = false;
+  navFilter = "all";
+  navQuery = "";
+  lastNavSig = "";
   clearTimelineOpenSteps();
   clearComposerCaches();
+}
+
+function timelineItems(detail: SessionStatusData): readonly TimelineItem[] {
+  return state.timeline?.session_id === detail.session_id ? state.timeline.items : [];
+}
+
+/**
+ * Phase 11: renders the timeline through the transcript filter when the
+ * navigator is open and a search/filter is active. Unfiltered renders keep the
+ * historical "Load earlier messages" behavior.
+ */
+function renderTimeline(detail: SessionStatusData): void {
+  if (!timelineSlot) return;
+  const all = timelineItems(detail);
+  const filtering = navVisible && (navFilter !== "all" || navQuery.trim().length > 0);
+  if (!filtering) {
+    buildTimelineContainer(detail, timelineSlot);
+    return;
+  }
+  buildTimelineContainer(detail, timelineSlot, filterTranscriptItems(all, navFilter, navQuery));
+}
+
+function jumpToTimelineItem(itemId: string): void {
+  if (!timelineSlot) return;
+  const nodes = [...timelineSlot.querySelectorAll<HTMLElement>("[data-timeline-id]")];
+  const target =
+    nodes.find((node) => node.dataset["timelineId"] === itemId) ??
+    nodes.find((node) => (node.dataset["timelineIds"] ?? "").split(" ").includes(itemId));
+  if (!target) return;
+  if (typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({ block: "center" });
+  }
+  target.classList.add("is-jump-target");
+  setTimeout(() => target.classList.remove("is-jump-target"), 1200);
+}
+
+function maybeRebuildNavigator(detail: SessionStatusData, force = false): void {
+  if (!navSlot) return;
+  if (!navVisible) {
+    navSlot.replaceChildren();
+    lastNavSig = "";
+    return;
+  }
+  const items = timelineItems(detail);
+  const sig = `${items.length}|${items[items.length - 1]?.id ?? ""}|${navFilter}|${navQuery}`;
+  if (!force && sig === lastNavSig) return;
+  // Never steal focus from the search box while the user is typing.
+  if (!force && navSlot.contains(document.activeElement)) return;
+  lastNavSig = sig;
+
+  navSlot.replaceChildren(
+    buildTranscriptNavigator({
+      items,
+      activeFilter: navFilter,
+      searchQuery: navQuery,
+      onFilterChange: (filter) => {
+        navFilter = filter;
+        renderTimeline(detail);
+      },
+      onSearchChange: (query) => {
+        navQuery = query;
+        renderTimeline(detail);
+      },
+      onJumpToItem: (itemId) => jumpToTimelineItem(itemId),
+    }),
+  );
+}
+
+function syncNavToggle(): void {
+  if (!navToggle) return;
+  navToggle.setAttribute("aria-pressed", navVisible ? "true" : "false");
+  navToggle.classList.toggle("active", navVisible);
+}
+
+function toggleNavigator(): void {
+  const detail = state.sessionDetail;
+  if (!detail || !navSlot) return;
+  navVisible = !navVisible;
+  syncNavToggle();
+  if (!navVisible) {
+    // Closing the navigator always restores the full transcript.
+    navFilter = "all";
+    navQuery = "";
+    lastNavSig = "";
+    renderTimeline(detail);
+    maybeRebuildNavigator(detail, true);
+    return;
+  }
+  maybeRebuildNavigator(detail, true);
+  const search = navSlot.querySelector<HTMLInputElement>("input[type='search']");
+  search?.focus();
 }
 
 /**
@@ -52,12 +159,21 @@ function attachRetryListener(root: HTMLElement): void {
     void handleRetryWithModel(detail.sessionId, detail.promptText, detail.model);
   };
 
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (event.key !== "F9" || event.defaultPrevented) return;
+    event.preventDefault();
+    toggleNavigator();
+  };
+
   root.addEventListener("opencode:retry-turn", onRetryTurn);
+  root.addEventListener("keydown", onKeyDown);
   const unregisterRouteCleanup = registerRouteCleanup(() => {
     root.removeEventListener("opencode:retry-turn", onRetryTurn);
+    root.removeEventListener("keydown", onKeyDown);
   });
   detachRetryListener = () => {
     root.removeEventListener("opencode:retry-turn", onRetryTurn);
+    root.removeEventListener("keydown", onKeyDown);
     unregisterRouteCleanup();
   };
 }
@@ -109,9 +225,8 @@ function fillDynamic(detail: SessionStatusData): void {
     headerSlot.replaceChildren(buildChatHeader(detail, resetMounted));
   }
 
-  if (timelineSlot) {
-    buildTimelineContainer(detail, timelineSlot);
-  }
+  renderTimeline(detail);
+  maybeRebuildNavigator(detail);
 
   if (liveSlot) {
     const live = buildLiveRow(detail);
@@ -210,9 +325,20 @@ export function renderSessionDetail(container: HTMLElement): void {
   chatRoot = el("div", "chat");
   attachRetryListener(chatRoot);
   headerSlot = el("div");
+  navSlot = el("div", "chat-nav-slot");
   timelineSlot = el("div", "chat-timeline");
   liveSlot = el("div");
   lastHeaderSig = "";
+  lastNavSig = "";
+
+  const navBar = el("div", "inline-bar chat-nav-bar");
+  navToggle = el("button", "btn btn-sm btn-ghost chat-nav-toggle", "Search & filter (F9)");
+  navToggle.type = "button";
+  navToggle.title = "Toggle the in-session transcript navigator (F9)";
+  navToggle.setAttribute("aria-pressed", "false");
+  navToggle.addEventListener("click", () => toggleNavigator());
+  navBar.append(navToggle);
+  syncNavToggle();
 
   jumpBtn = el("button", "btn btn-sm btn-primary chat-jump-btn", "↓ New messages");
   jumpBtn.type = "button";
@@ -226,7 +352,7 @@ export function renderSessionDetail(container: HTMLElement): void {
   lastFirstItemId = initialItems[0]?.id ?? null;
   lastLastItemId = initialItems[initialItems.length - 1]?.id ?? null;
 
-  chatRoot.append(headerSlot, timelineSlot, liveSlot, jumpBtn, composer);
+  chatRoot.append(headerSlot, navBar, navSlot, timelineSlot, liveSlot, jumpBtn, composer);
   container.append(chatRoot);
 
   scrollToBottom(getScrollParent());

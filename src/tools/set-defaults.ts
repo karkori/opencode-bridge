@@ -9,6 +9,15 @@ const presetSchema = z.object({
   permission_mode: z.enum(["safe", "readonly"]).optional(),
 });
 
+const sessionTemplateSchema = z.object({
+  id: z.string().trim().min(1).max(60),
+  name: z.string().trim().min(1).max(80),
+  cwd: z.string().trim().min(1).max(1024).optional(),
+  model: z.string().trim().min(1).max(200).optional(),
+  agent: z.string().trim().min(1).max(80).optional(),
+  permission_mode: z.enum(["safe", "readonly"]).optional(),
+});
+
 const inputSchema = z.object({
   default_model: z
     .string()
@@ -35,6 +44,14 @@ const inputSchema = z.object({
     .nullable()
     .optional()
     .describe("Custom quick prompt presets saved in preferences.json, or null to clear."),
+  session_templates: z
+    .array(sessionTemplateSchema)
+    .max(20)
+    .nullable()
+    .optional()
+    .describe(
+      "Reusable workspace/model/agent/permission templates for the + New form, or null to clear.",
+    ),
 });
 
 const outputSchema = z.object({
@@ -42,6 +59,7 @@ const outputSchema = z.object({
   default_agent: z.string().optional(),
   default_permission_mode: z.enum(["safe", "readonly"]).optional(),
   prompt_presets: z.array(presetSchema).optional(),
+  session_templates: z.array(sessionTemplateSchema).optional(),
   updated_at: z.string().optional(),
 });
 
@@ -91,6 +109,23 @@ export function registerSetDefaultsTool(server: McpServer, deps: ToolDeps): void
                     })),
             }
           : {}),
+        ...(args.session_templates !== undefined
+          ? {
+              session_templates:
+                args.session_templates === null
+                  ? null
+                  : args.session_templates.map((template) => ({
+                      id: template.id,
+                      name: template.name,
+                      ...(template.cwd !== undefined ? { cwd: template.cwd } : {}),
+                      ...(template.model !== undefined ? { model: template.model } : {}),
+                      ...(template.agent !== undefined ? { agent: template.agent } : {}),
+                      ...(template.permission_mode !== undefined
+                        ? { permission_mode: template.permission_mode }
+                        : {}),
+                    })),
+            }
+          : {}),
       });
 
       const summary = [
@@ -98,6 +133,7 @@ export function registerSetDefaultsTool(server: McpServer, deps: ToolDeps): void
         `Model: ${updated.default_model ?? "(OpenCode native default)"}`,
         `Agent: ${updated.default_agent ?? "(OpenCode native default)"}`,
         `Permission mode: ${updated.default_permission_mode ?? "(server default)"}`,
+        `Session templates: ${updated.session_templates?.length ?? 0}`,
       ].join("\n");
 
       return {
@@ -110,6 +146,9 @@ export function registerSetDefaultsTool(server: McpServer, deps: ToolDeps): void
             : {}),
           ...(updated.prompt_presets !== undefined
             ? { prompt_presets: updated.prompt_presets.map((p) => ({ ...p })) }
+            : {}),
+          ...(updated.session_templates !== undefined
+            ? { session_templates: updated.session_templates.map((template) => ({ ...template })) }
             : {}),
           ...(updated.updated_at !== undefined ? { updated_at: updated.updated_at } : {}),
         },

@@ -296,6 +296,7 @@ function buildUserBubble(
   item: Extract<TimelineItem, { kind: "user" }>,
 ): HTMLElement {
   const wrap = el("div", "msg-user-wrap");
+  wrap.dataset["timelineId"] = item.id;
   const bubble = el("div", "msg-user");
   bubble.append(el("div", "msg-body", item.text));
   if (item.truncated) {
@@ -330,6 +331,8 @@ function buildTurnBlock(
   const first = block.items[0]!;
   const last = block.items[block.items.length - 1]!;
   const inProgress = block.items.some((it) => it.in_progress);
+  turn.dataset["timelineId"] = first.id;
+  turn.dataset["timelineIds"] = block.items.map((item) => item.id).join(" ");
 
   const hasSteps = block.items.some((it) => it.reasoning.length > 0 || it.tools.length > 0);
   if (hasSteps) {
@@ -451,6 +454,7 @@ function buildTurnBlock(
 
 function buildShellRow(item: Extract<TimelineItem, { kind: "shell" }>): HTMLElement {
   const row = el("div", "shell-row");
+  row.dataset["timelineId"] = item.id;
   const header = el("div", "inline-bar");
   header.append(el("span", "mono", `$ ${item.command}`));
   const statusLabel = item.exit !== undefined ? `${item.status} (${item.exit})` : item.status;
@@ -472,6 +476,7 @@ function buildShellRow(item: Extract<TimelineItem, { kind: "shell" }>): HTMLElem
 
 function buildCompactionRow(item: Extract<TimelineItem, { kind: "compaction" }>): HTMLElement {
   const wrap = el("div", "compaction-row");
+  wrap.dataset["timelineId"] = item.id;
   const label = `— Context compacted (${item.status}) —`;
   if (item.summary) {
     wrap.append(
@@ -488,13 +493,18 @@ function buildCompactionRow(item: Extract<TimelineItem, { kind: "compaction" }>)
   return wrap;
 }
 
-export function buildTimelineContainer(detail: SessionStatusData, container: HTMLElement): void {
+export function buildTimelineContainer(
+  detail: SessionStatusData,
+  container: HTMLElement,
+  itemsOverride?: readonly TimelineItem[],
+): void {
   const tl = state.timeline?.session_id === detail.session_id ? state.timeline : null;
-  const items = tl?.items ?? [];
+  const filtered = itemsOverride !== undefined;
+  const items = itemsOverride ?? tl?.items ?? [];
 
   // Load earlier button
   let loadMoreWrap = container.querySelector<HTMLElement>(".timeline-load-more");
-  if (tl?.has_more) {
+  if (tl?.has_more && !filtered) {
     if (!loadMoreWrap) {
       loadMoreWrap = el("div", "timeline-load-more");
       container.prepend(loadMoreWrap);

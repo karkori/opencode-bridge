@@ -124,6 +124,9 @@ const inputSchema = z.discriminatedUnion("action", [
     action: z.literal("mark_viewed"),
     session_id: sessionIdSchema.describe("Explicit OpenCode session ID (ses_...)."),
   }),
+  z.object({
+    action: z.literal("health"),
+  }),
 ]);
 
 const outputSchema = z.object({
@@ -147,6 +150,7 @@ const outputSchema = z.object({
     "find_files",
     "run_command",
     "mark_viewed",
+    "health",
   ]),
   session_id: z.string().optional(),
   request_id: z.string().optional(),
@@ -202,6 +206,22 @@ const outputSchema = z.object({
   command: z.string().optional(),
   queued: z.boolean().optional(),
   viewed: z.boolean().optional(),
+  // `health` action: redacted DoctorReport fields.
+  ok: z.boolean().optional(),
+  platform: z.string().optional(),
+  node_version: z.string().optional(),
+  data_dir: z.string().optional(),
+  checks: z
+    .array(
+      z.object({
+        name: z.string(),
+        status: z.enum(["ok", "warn", "fail"]),
+        detail: z.string(),
+        duration_ms: z.number().optional(),
+      }),
+    )
+    .optional(),
+  generated_at: z.string().optional(),
 });
 
 type ManageArgs = z.infer<typeof inputSchema>;
@@ -484,6 +504,37 @@ async function executeManageAction(
           action: "mark_viewed" as const,
           session_id: res.session_id,
           viewed: res.viewed,
+        },
+      };
+    }
+    case "health": {
+      const runDiagnostics =
+        deps.runDiagnostics ?? (await import("../doctor.js")).runDoctorDiagnostics;
+      const report = await runDiagnostics();
+      const okCount = report.checks.filter((check) => check.status === "ok").length;
+      const warnCount = report.checks.filter((check) => check.status === "warn").length;
+      const failCount = report.checks.filter((check) => check.status === "fail").length;
+      return {
+        text: [
+          `Bridge health: ${report.ok ? "OK" : "FAILED"} (${okCount} ok, ${warnCount} warn, ${failCount} fail)`,
+          ...report.checks.map(
+            (check) => `[${check.status.toUpperCase()}] ${check.name}: ${check.detail}`,
+          ),
+        ].join("\n"),
+        structuredContent: {
+          action: "health" as const,
+          ok: report.ok,
+          version: report.version,
+          platform: report.platform,
+          node_version: report.node_version,
+          data_dir: report.data_dir,
+          checks: report.checks.map((check) => ({
+            name: check.name,
+            status: check.status,
+            detail: check.detail,
+            ...(check.duration_ms !== undefined ? { duration_ms: check.duration_ms } : {}),
+          })),
+          generated_at: report.generated_at,
         },
       };
     }

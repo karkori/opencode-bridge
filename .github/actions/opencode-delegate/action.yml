@@ -1,0 +1,142 @@
+name: OpenCode Delegate
+description: Run a headless OpenCode 2.x prompt through the local opencode-bridge bundle.
+
+inputs:
+  prompt:
+    description: Prompt text to send to the OpenCode session.
+    required: true
+  cwd:
+    description: Workspace directory for the session. Defaults to the GitHub workspace.
+    required: false
+    default: ""
+  model:
+    description: Optional provider/model[#variant] to use for the session.
+    required: false
+    default: ""
+  agent:
+    description: Optional OpenCode agent ID to use for the session.
+    required: false
+    default: ""
+  permission_mode:
+    description: Optional headless permission mode. Must be safe or readonly.
+    required: false
+    default: ""
+  allowed_models:
+    description: Comma-separated OPENCODE_ALLOWED_MODELS glob list.
+    required: false
+    default: ""
+  blocked_models:
+    description: Comma-separated OPENCODE_BLOCKED_MODELS glob list.
+    required: false
+    default: ""
+  max_cost_usd:
+    description: Optional USD cost ceiling for the prompt.
+    required: false
+    default: ""
+  timeout_ms:
+    description: Optional wait budget in milliseconds.
+    required: false
+    default: ""
+  opencode_base_url:
+    description: Optional explicit OpenCode daemon base URL.
+    required: false
+    default: ""
+  opencode_password:
+    description: Optional OpenCode daemon password. Pass a GitHub secret, never a literal.
+    required: false
+    default: ""
+
+outputs:
+  status:
+    description: Final run status reported by opencode-bridge run.
+    value: ${{ steps.run.outputs.status }}
+  result_json:
+    description: Full redacted JSON summary emitted by opencode-bridge run.
+    value: ${{ steps.run.outputs.result_json }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run OpenCode headless delegation
+      id: run
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_PROMPT: ${{ inputs.prompt }}
+        INPUT_CWD: ${{ inputs.cwd }}
+        INPUT_MODEL: ${{ inputs.model }}
+        INPUT_AGENT: ${{ inputs.agent }}
+        INPUT_PERMISSION_MODE: ${{ inputs.permission_mode }}
+        INPUT_MAX_COST_USD: ${{ inputs.max_cost_usd }}
+        INPUT_TIMEOUT_MS: ${{ inputs.timeout_ms }}
+        OPENCODE_BASE_URL: ${{ inputs.opencode_base_url }}
+        OPENCODE_PASSWORD: ${{ inputs.opencode_password }}
+        OPENCODE_ALLOWED_MODELS: ${{ inputs.allowed_models }}
+        OPENCODE_BLOCKED_MODELS: ${{ inputs.blocked_models }}
+      run: |
+        set -euo pipefail
+
+        server_path="${ACTION_PATH}/../../../dist/plugin/dist/server.mjs"
+        if [[ ! -f "${server_path}" ]]; then
+          echo "::error::Missing OpenCode Bridge bundle at ${server_path}. Run 'npm run build' before using this action."
+          exit 1
+        fi
+
+        args=("${server_path}" "run" "--json")
+        args+=("--cwd=${INPUT_CWD:-${GITHUB_WORKSPACE}}")
+        if [[ -n "${INPUT_PROMPT}" ]]; then
+          args+=("--prompt=${INPUT_PROMPT}")
+        fi
+        if [[ -n "${INPUT_MODEL}" ]]; then
+          args+=("--model=${INPUT_MODEL}")
+        fi
+        if [[ -n "${INPUT_AGENT}" ]]; then
+          args+=("--agent=${INPUT_AGENT}")
+        fi
+        if [[ -n "${INPUT_PERMISSION_MODE}" ]]; then
+          args+=("--permission-mode=${INPUT_PERMISSION_MODE}")
+        fi
+        if [[ -n "${INPUT_MAX_COST_USD}" ]]; then
+          args+=("--max-cost-usd=${INPUT_MAX_COST_USD}")
+        fi
+        if [[ -n "${INPUT_TIMEOUT_MS}" ]]; then
+          args+=("--timeout-ms=${INPUT_TIMEOUT_MS}")
+        fi
+
+        result_path="${RUNNER_TEMP}/opencode-delegate-result.json"
+        stderr_path="${RUNNER_TEMP}/opencode-delegate-stderr.log"
+
+        set +e
+        node "${args[@]}" >"${result_path}" 2>"${stderr_path}"
+        exit_code=$?
+        set -e
+
+        if [[ -s "${stderr_path}" ]]; then
+          cat "${stderr_path}" >&2
+        fi
+
+        if [[ -s "${result_path}" ]]; then
+          node - "${result_path}" <<'NODE'
+        const fs = require("node:fs");
+        const resultPath = process.argv[2];
+        try {
+          const raw = fs.readFileSync(resultPath, "utf8").trim();
+          const parsed = JSON.parse(raw);
+          const status = typeof parsed.status === "string" ? parsed.status : "failed";
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `status=${status}\n`);
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `result_json<<OPENCODE_RESULT_EOF\n${raw}\nOPENCODE_RESULT_EOF\n`,
+          );
+        } catch (error) {
+          console.error(`Could not parse the OpenCode Bridge result: ${error}`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, "status=failed\n");
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, "result_json={}\n");
+        }
+        NODE
+        else
+          echo "status=failed" >>"${GITHUB_OUTPUT}"
+          echo "result_json={}" >>"${GITHUB_OUTPUT}"
+        fi
+
+        exit "${exit_code}"

@@ -5,7 +5,8 @@ import { buildPromptPresetChips } from "../components/prompt-presets";
 import { buildViewHeader } from "../components/view-header";
 import { el, shortWorkspaceName } from "../dom";
 import { getBackTargetLabel, navigateBack } from "../router";
-import { getKnownWorkspaces, requestRender, state } from "../state";
+import { getKnownWorkspaces, parseModelString, requestRender, state } from "../state";
+import type { SessionTemplate } from "../types";
 
 function buildWorkspaceChip(): HTMLButtonElement {
   const workspaces = getKnownWorkspaces();
@@ -127,6 +128,76 @@ function autoGrow(ta: HTMLTextAreaElement): void {
   ta.style.height = `${Math.min(240, Math.max(72, ta.scrollHeight))}px`;
 }
 
+function describeTemplate(template: SessionTemplate): string {
+  const parts: string[] = [];
+  if (template.cwd) parts.push(shortWorkspaceName(template.cwd));
+  if (template.model) parts.push(template.model);
+  if (template.agent) parts.push(`agent ${template.agent}`);
+  if (template.permission_mode) {
+    parts.push(template.permission_mode === "readonly" ? "read-only" : "safe");
+  }
+  return parts.length > 0 ? parts.join(" · ") : template.name;
+}
+
+function applySessionTemplate(template: SessionTemplate): void {
+  if (template.cwd && template.cwd !== state.newCwd) {
+    const cwd = template.cwd;
+    const known = getKnownWorkspaces().some((workspace) => workspace.cwd === cwd);
+    state.newWorkspaceMode = known ? "recent" : "custom";
+    state.newCwd = cwd;
+    // Models/agents are resolved per workspace, so refresh the catalog.
+    void loadModels(cwd);
+  }
+
+  if (template.model || template.agent) {
+    const parsed = template.model
+      ? parseModelString(template.model)
+      : {
+          provider: state.newSel.provider,
+          model: state.newSel.model,
+          variant: state.newSel.variant,
+        };
+    state.newSel = {
+      provider: parsed.provider,
+      model: parsed.model,
+      variant: parsed.variant,
+      agent: template.agent ?? state.newSel.agent,
+    };
+    state.newSelFromCard = true;
+  }
+
+  if (template.permission_mode) {
+    state.newPermissionMode = template.permission_mode;
+  }
+
+  requestRender();
+}
+
+function buildTemplatePillRow(): HTMLElement | null {
+  const templates =
+    state.bridgeDefaults.session_templates ??
+    state.modelsData?.bridge_defaults?.session_templates ??
+    [];
+  if (templates.length === 0) return null;
+
+  const row = el("div", "template-pill-row");
+  row.append(el("span", "template-pill-label", "Templates"));
+  for (const template of templates) {
+    const pill = el("button", "template-pill");
+    pill.type = "button";
+    const summary = describeTemplate(template);
+    pill.title = summary;
+    pill.setAttribute("aria-label", `Use template ${template.name}`);
+    pill.append(el("span", "template-pill-name", template.name));
+    if (summary !== template.name) {
+      pill.append(el("span", "template-pill-meta", summary));
+    }
+    pill.addEventListener("click", () => applySessionTemplate(template));
+    row.append(pill);
+  }
+  return row;
+}
+
 export function renderNewSessionView(container: HTMLElement): void {
   const wrap = el("div", "new-session-wrap");
 
@@ -164,6 +235,7 @@ export function renderNewSessionView(container: HTMLElement): void {
     ? `Default (${state.bridgeDefaults.default_model})`
     : `Native (${state.modelsData?.default_model ?? "auto"})`;
 
+  const templateRow = buildTemplatePillRow();
   const chipsRow = el("div", "composer-chips");
   const leftChips = el("div", "inline-bar");
   leftChips.append(
@@ -224,7 +296,9 @@ export function renderNewSessionView(container: HTMLElement): void {
   optionsBody.append(titleLabel, optsRow);
   optionsDetails.append(optionsBody);
 
-  wrap.append(top, presets, promptArea, chipsRow, optionsDetails);
+  wrap.append(top, presets);
+  if (templateRow) wrap.append(templateRow);
+  wrap.append(promptArea, chipsRow, optionsDetails);
   container.append(wrap);
 
   setTimeout(() => {

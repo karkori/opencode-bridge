@@ -1,4 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
+import { isIP } from "node:net";
+import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import { Service, fallback as defaultServiceFile } from "@opencode/client/service";
 import type { BridgeConfig } from "./config.js";
 import type { Logger } from "./logger.js";
@@ -12,11 +14,20 @@ export interface DiscoveredEndpoint {
   readonly secret?: string;
 }
 
+/** Injectable TLS pin verifier used by deterministic discovery tests. */
+export type TlsPinVerifier = (
+  url: string,
+  expectedSha256: string,
+  timeoutMs?: number,
+) => Promise<void>;
+
 export interface DiscoveryDeps {
   readonly fetchFn?: typeof globalThis.fetch;
   readonly readFileFn?: (path: string) => Promise<string>;
   readonly discoverService?: typeof Service.discover;
   readonly ensureService?: typeof Service.ensure;
+  /** Overrides the built-in node:tls certificate pin verification. */
+  readonly verifyTlsPin?: TlsPinVerifier;
 }
 
 interface RawServiceRegistration {
@@ -47,6 +58,120 @@ class RemotePolicyError extends Error {
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message.length > 0) return error.message;
   return String(error);
+}
+
+const DEFAULT_TLS_PIN_TIMEOUT_MS = 10_000;
+const SHA256_FINGERPRINT_PATTERN = /^[0-9a-f]{64}$/;
+
+function normalizeSha256Fingerprint(value: string): string | undefined {
+  const normalized = value.replace(/[\s:]/g, "").toLowerCase();
+  return SHA256_FINGERPRINT_PATTERN.test(normalized) ? normalized : undefined;
+}
+
+function formatTlsTarget(hostname: string, port: number): string {
+  return hostname.includes(":") ? `[${hostname}]:${port}` : `${hostname}:${port}`;
+}
+
+/**
+ * Connects to an HTTPS endpoint and verifies the peer certificate's SHA-256
+ * fingerprint (`fingerprint256`) against the configured pin. The socket is
+ * always destroyed, and errors never include URL userinfo or credentials.
+ */
+export async function verifyTlsCertificatePin(
+  url: string,
+  expectedSha256: string,
+  timeoutMs: number = DEFAULT_TLS_PIN_TIMEOUT_MS,
+): Promise<void> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error("TLS certificate pin verification requires a valid https:// URL.");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error("TLS certificate pin verification is only supported for https:// URLs.");
+  }
+
+  const expected = normalizeSha256Fingerprint(expectedSha256);
+  if (expected === undefined) {
+    throw new Error(
+      "Invalid TLS certificate pin: expected a SHA-256 fingerprint with 64 hexadecimal characters.",
+    );
+  }
+
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (hostname.length === 0) {
+    throw new Error("TLS certificate pin verification requires a hostname.");
+  }
+  const port = parsed.port.length > 0 ? Number.parseInt(parsed.port, 10) : 443;
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error("TLS certificate pin verification requires a valid port.");
+  }
+  const timeout =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.floor(timeoutMs)
+      : DEFAULT_TLS_PIN_TIMEOUT_MS;
+  const target = formatTlsTarget(hostname, port);
+
+  let socket: TLSSocket | undefined;
+  try {
+    await new Promise<void>((resolvePin, rejectPin) => {
+      let settled = false;
+      const activeSocket = tlsConnect({
+        host: hostname,
+        port,
+        ...(isIP(hostname) === 0 ? { servername: hostname } : {}),
+        rejectUnauthorized: true,
+      });
+      socket = activeSocket;
+      const finish = (error?: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (error !== undefined) {
+          rejectPin(error);
+        } else {
+          resolvePin();
+        }
+      };
+      const timer = setTimeout(() => {
+        finish(new Error(`timed out after ${timeout}ms`));
+      }, timeout);
+      timer.unref();
+
+      activeSocket.once("error", (error: Error) => {
+        finish(error);
+      });
+      activeSocket.once("close", () => {
+        finish(new Error("connection closed before the TLS handshake completed"));
+      });
+      activeSocket.once("secureConnect", () => {
+        try {
+          const certificate = activeSocket.getPeerCertificate(false);
+          const actual = normalizeSha256Fingerprint(certificate.fingerprint256 ?? "");
+          if (actual === undefined) {
+            finish(new Error("server did not present a SHA-256 certificate fingerprint"));
+            return;
+          }
+          if (actual !== expected) {
+            finish(new Error("certificate fingerprint mismatch"));
+            return;
+          }
+          finish();
+        } catch (error) {
+          finish(
+            error instanceof Error ? error : new Error("could not read the peer TLS certificate"),
+          );
+        }
+      });
+    });
+  } catch (error) {
+    throw new Error(
+      `TLS certificate pin verification failed for ${target}: ${redactSecrets(errorMessage(error), [])}`,
+    );
+  } finally {
+    socket?.destroy();
+  }
 }
 
 function decodeUrlComponent(value: string): string {
@@ -155,6 +280,28 @@ function buildInfoUrl(baseUrl: string): URL {
   return parsed;
 }
 
+/**
+ * Enforces the configured certificate pin for remote HTTPS endpoints before
+ * any Authorization header is built or sent. Loopback endpoints are exempt
+ * because OPENCODE_REMOTE_TLS_SHA256 targets remote daemons.
+ */
+async function enforceTlsPin(
+  url: string,
+  config: BridgeConfig,
+  verifyTlsPin: TlsPinVerifier,
+): Promise<void> {
+  const expected = config.remoteTlsSha256;
+  if (expected === undefined) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return;
+  }
+  if (parsed.protocol !== "https:" || isLoopbackHostname(parsed.hostname)) return;
+  await verifyTlsPin(url, expected);
+}
+
 async function readResponseTextCapped(
   response: Response,
   maxBytes: number,
@@ -237,6 +384,7 @@ async function fallbackReadAndProbeServiceFile(
   config: BridgeConfig,
   fetchFn: typeof globalThis.fetch,
   readFileFn: (path: string) => Promise<string>,
+  verifyTlsPin: TlsPinVerifier,
 ): Promise<DiscoveredEndpoint | undefined> {
   let raw: string;
   try {
@@ -266,6 +414,7 @@ async function fallbackReadAndProbeServiceFile(
   }
 
   const url = withoutTrailingSlash(prepared.url);
+  await enforceTlsPin(url, config, verifyTlsPin);
   const username = prepared.username ?? config.username;
   const password = prepared.password ?? parsed.password;
   const headers = buildBasicAuthHeaders(username, password);
@@ -301,31 +450,73 @@ export async function discoverOpenCodeEndpoint(
     });
   const discoverService = deps.discoverService ?? Service.discover;
   const ensureService = deps.ensureService ?? Service.ensure;
+  const verifyTlsPin = deps.verifyTlsPin ?? verifyTlsCertificatePin;
 
-  // 1. Explicit environment override
-  if (config.baseUrl !== undefined) {
-    const prepared = prepareUrl(config.baseUrl, "OPENCODE_BASE_URL", config.allowRemote);
-    const url = withoutTrailingSlash(prepared.url);
-    const username = prepared.username ?? config.username;
-    const password = config.password ?? prepared.password;
-    const headers = buildBasicAuthHeaders(username, password);
-    const info = await probeServerInfo(url, headers, fetchFn);
-    if (!info) {
+  // 1. Explicit environment override(s) with optional multi-daemon failover
+  const envCandidates: Array<{ readonly url: string; readonly context: string }> = [
+    ...(config.baseUrl !== undefined
+      ? [{ url: config.baseUrl, context: "OPENCODE_BASE_URL" }]
+      : []),
+    ...(config.remoteDaemons ?? []).map((url) => ({ url, context: "OPENCODE_REMOTE_URLS" })),
+  ];
+  if (envCandidates.length > 0) {
+    const attempted: Array<{ readonly url: string; readonly reason: string }> = [];
+    const seen = new Set<string>();
+
+    for (const candidate of envCandidates) {
+      const prepared = prepareUrl(candidate.url, candidate.context, config.allowRemote);
+      const url = withoutTrailingSlash(prepared.url);
+      if (seen.has(url)) continue;
+      seen.add(url);
+
+      const username = prepared.username ?? config.username;
+      const password = config.password ?? prepared.password;
+      try {
+        // Verify the pin BEFORE Authorization headers exist or reach the wire.
+        await enforceTlsPin(url, config, verifyTlsPin);
+        const headers = buildBasicAuthHeaders(username, password);
+        const info = await probeServerInfo(url, headers, fetchFn);
+        if (!info) {
+          attempted.push({ url, reason: "no /api/info response" });
+          logger.warn("OpenCode endpoint candidate did not answer /api/info", { url });
+          continue;
+        }
+        logger.info("Connected to OpenCode via OPENCODE_BASE_URL", {
+          url,
+          version: info.version,
+        });
+        return {
+          url,
+          headers,
+          source: "env",
+          ...(info.version !== undefined ? { version: info.version } : {}),
+          ...(password !== undefined && password.length > 0 ? { secret: password } : {}),
+        };
+      } catch (error) {
+        const reason = redactSecrets(errorMessage(error), [config.password, password]);
+        attempted.push({ url, reason });
+        logger.warn("OpenCode endpoint candidate failed; trying the next configured URL", {
+          url,
+          error: reason,
+        });
+      }
+    }
+
+    if (seen.size === 1) {
+      const failed = attempted[0];
+      const failedUrl = failed?.url ?? envCandidates[0]?.url ?? "the configured URL";
+      const failedReason = failed !== undefined ? `: ${failed.reason}` : "";
       throw new Error(
-        `Could not reach OpenCode server at ${url} (configured via OPENCODE_BASE_URL). Verify the server is running and credentials are valid.`,
+        `Could not reach OpenCode server at ${failedUrl} (configured via ${envCandidates[0]?.context ?? "OPENCODE_BASE_URL"})${failedReason}. Verify the server is running and credentials are valid.`,
       );
     }
-    logger.info("Connected to OpenCode via OPENCODE_BASE_URL", {
-      url,
-      version: info.version,
-    });
-    return {
-      url,
-      headers,
-      source: "env",
-      ...(info.version !== undefined ? { version: info.version } : {}),
-      ...(password !== undefined && password.length > 0 ? { secret: password } : {}),
-    };
+    const details =
+      attempted.length > 0
+        ? attempted.map((entry) => `${entry.url} (${entry.reason})`).join("; ")
+        : "no eligible candidate URL was found";
+    throw new Error(
+      `Could not reach any configured OpenCode server. Tried: ${details}. Verify the servers are running and credentials are valid.`,
+    );
   }
 
   // 2. Official @opencode/client/service discovery (without pinning an exact version)
@@ -346,6 +537,7 @@ export async function discoverOpenCodeEndpoint(
     registrationWasPresent = true;
     const prepared = prepareUrl(discovered.url, "OpenCode service.json url", config.allowRemote);
     const url = withoutTrailingSlash(prepared.url);
+    await enforceTlsPin(url, config, verifyTlsPin);
     const username = discovered.auth?.username ?? prepared.username ?? config.username;
     const password = discovered.auth?.password ?? prepared.password;
     const headers = buildBasicAuthHeaders(username, password);
@@ -375,6 +567,7 @@ export async function discoverOpenCodeEndpoint(
       config,
       fetchFn,
       readFileFn,
+      verifyTlsPin,
     );
     if (fallbackEndpoint !== undefined) {
       logger.info("Discovered running OpenCode 2.x service via normalized loopback", {
@@ -407,6 +600,7 @@ export async function discoverOpenCodeEndpoint(
       config.allowRemote,
     );
     const url = withoutTrailingSlash(prepared.url);
+    await enforceTlsPin(url, config, verifyTlsPin);
     const username = started.auth?.username ?? prepared.username ?? config.username;
     const password = started.auth?.password ?? prepared.password;
     const headers = buildBasicAuthHeaders(username, password);

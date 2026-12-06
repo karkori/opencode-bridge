@@ -9,8 +9,10 @@ import {
 } from "../../api";
 import { buildOverflowButton } from "../../components/overflow-menu";
 import { openPopover } from "../../components/popover";
+import { openQuotaCockpit } from "../../components/quota-cockpit";
 import { openSheet } from "../../components/sheet";
 import { showToast } from "../../components/toast";
+import { runSessionSlashCommand } from "../../api/sessions";
 import {
   copyTextReliable,
   copyToClipboard,
@@ -105,6 +107,29 @@ function appendContextBar(container: HTMLElement, detail: SessionStatusData): vo
   fill.style.width = `${pct}%`;
   bar.append(fill);
   container.append(bar);
+}
+
+/** Phase 11: opens the Context & Quota Cockpit with an explicit /compact action. */
+export function openContextCockpit(detail: SessionStatusData): void {
+  openQuotaCockpit({
+    detail,
+    modelsData: state.modelsData,
+    onCompact: () => runSessionSlashCommand(detail.session_id, "compact"),
+  });
+}
+
+function buildContextChip(detail: SessionStatusData): HTMLButtonElement | null {
+  if (!detail.tokens || detail.tokens.total <= 0) return null;
+  const chip = el(
+    "button",
+    "chip chat-context-chip",
+    `${formatCompactTokens(detail.tokens.total)} tok`,
+  );
+  chip.type = "button";
+  chip.title = "Open Context & Quota Cockpit (tokens, limits, /compact)";
+  chip.setAttribute("aria-haspopup", "dialog");
+  chip.addEventListener("click", () => openContextCockpit(detail));
+  return chip;
 }
 
 export function chatHeaderSignature(detail: SessionStatusData): string {
@@ -415,6 +440,9 @@ export function buildChatHeader(detail: SessionStatusData, onBack: () => void): 
   const metaRow = el("div", "chat-header-meta muted");
   metaRow.title = `${detail.session_id} · ${detail.cwd}`;
   metaRow.append(el("span", "chat-header-meta-text", metaParts.join(" · ")));
+
+  const contextChip = buildContextChip(detail);
+  if (contextChip) metaRow.append(contextChip);
 
   const vcsChip = buildVcsChip(detail);
   if (vcsChip) metaRow.append(vcsChip);

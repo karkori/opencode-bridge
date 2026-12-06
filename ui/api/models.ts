@@ -1,5 +1,5 @@
 import { extractError, requestRender, state, syncDraftsFromDefaults } from "../state";
-import type { ModelsData, PromptPreset } from "../types";
+import type { ModelsData, PromptPreset, SessionTemplate } from "../types";
 import { app } from "./client";
 
 let modelsRequestGeneration = 0;
@@ -78,6 +78,8 @@ export interface BridgeDefaultsPatch {
   default_agent?: string | null;
   default_permission_mode?: "safe" | "readonly" | null;
   prompt_presets?: PromptPreset[] | null;
+  /** Phase 11: reusable + New templates persisted in preferences.json. */
+  session_templates?: SessionTemplate[] | null;
 }
 
 // Rapid UI toggles (model, agent, permission) must reach the daemon in the
@@ -120,9 +122,23 @@ async function performSaveBridgeDefaults(patch: BridgeDefaultsPatch): Promise<vo
       state.bridgeDefaults = res.structuredContent;
       state.newSelFromCard = false;
       syncDraftsFromDefaults(true);
-      state.notice = state.bridgeDefaults.default_model
-        ? `Saved default for Antigravity & New Session: ${state.bridgeDefaults.default_model}`
-        : "Cleared pinned default model (using OpenCode native default).";
+      if (patch.session_templates !== undefined) {
+        const count = state.bridgeDefaults.session_templates?.length ?? 0;
+        state.notice =
+          count > 0
+            ? `Saved ${count} session template${count === 1 ? "" : "s"}.`
+            : "Cleared saved session templates.";
+      } else if (patch.prompt_presets !== undefined) {
+        const count = state.bridgeDefaults.prompt_presets?.length ?? 0;
+        state.notice =
+          count > 0
+            ? `Saved ${count} prompt preset${count === 1 ? "" : "s"}.`
+            : "Cleared saved prompt presets.";
+      } else {
+        state.notice = state.bridgeDefaults.default_model
+          ? `Saved default for Antigravity & New Session: ${state.bridgeDefaults.default_model}`
+          : "Cleared pinned default model (using OpenCode native default).";
+      }
     }
   } catch (error) {
     state.error = error instanceof Error ? error.message : String(error);

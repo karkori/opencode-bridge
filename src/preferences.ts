@@ -19,11 +19,21 @@ export interface PromptPreset {
   readonly permission_mode?: "safe" | "readonly";
 }
 
+export interface SessionTemplate {
+  readonly id: string;
+  readonly name: string;
+  readonly cwd?: string;
+  readonly model?: string;
+  readonly agent?: string;
+  readonly permission_mode?: "safe" | "readonly";
+}
+
 export interface BridgeDefaults {
   readonly default_model?: string;
   readonly default_agent?: string;
   readonly default_permission_mode?: "safe" | "readonly";
   readonly prompt_presets?: readonly PromptPreset[];
+  readonly session_templates?: readonly SessionTemplate[];
   readonly updated_at?: string;
 }
 
@@ -32,6 +42,7 @@ export interface UpdateBridgeDefaultsInput {
   readonly default_agent?: string | null;
   readonly default_permission_mode?: "safe" | "readonly" | null;
   readonly prompt_presets?: readonly PromptPreset[] | null;
+  readonly session_templates?: readonly SessionTemplate[] | null;
 }
 
 export interface PreferencesStoreOptions {
@@ -44,6 +55,7 @@ export interface PreferencesStoreOptions {
 }
 
 export const PREFERENCES_SCHEMA_VERSION = 1;
+export const MAX_SESSION_TEMPLATES = 20;
 const DEFAULT_RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200] as const;
 
 const promptPresetSchema = z.object({
@@ -53,12 +65,24 @@ const promptPresetSchema = z.object({
   permission_mode: z.enum(["safe", "readonly"]).optional(),
 });
 
+const sessionTemplateSchema = z.object({
+  id: z.string().trim().min(1).max(60),
+  name: z.string().trim().min(1).max(80),
+  cwd: z.string().trim().min(1).max(1024).optional(),
+  model: z.string().trim().min(1).max(200).optional(),
+  agent: z.string().trim().min(1).max(80).optional(),
+  permission_mode: z.enum(["safe", "readonly"]).optional(),
+});
+
+const sessionTemplatesSchema = z.array(sessionTemplateSchema).max(MAX_SESSION_TEMPLATES);
+
 const persistedDefaultsSchema = z.object({
   schema_version: z.number().int().min(1).optional(),
   default_model: z.string().min(1).optional(),
   default_agent: z.string().min(1).optional(),
   default_permission_mode: z.enum(["safe", "readonly"]).optional(),
   prompt_presets: z.array(promptPresetSchema).max(12).optional(),
+  session_templates: sessionTemplatesSchema.optional(),
   updated_at: z.string().optional(),
 });
 
@@ -87,6 +111,19 @@ function expandHomePath(value: string): string {
   return resolve(trimmed);
 }
 
+function toSessionTemplate(template: z.infer<typeof sessionTemplateSchema>): SessionTemplate {
+  return {
+    id: template.id,
+    name: template.name,
+    ...(template.cwd !== undefined ? { cwd: template.cwd } : {}),
+    ...(template.model !== undefined ? { model: template.model } : {}),
+    ...(template.agent !== undefined ? { agent: template.agent } : {}),
+    ...(template.permission_mode !== undefined
+      ? { permission_mode: template.permission_mode }
+      : {}),
+  };
+}
+
 function toBridgeDefaults(data: z.infer<typeof persistedDefaultsSchema>): BridgeDefaults {
   return {
     ...(data.default_model !== undefined ? { default_model: data.default_model } : {}),
@@ -105,6 +142,9 @@ function toBridgeDefaults(data: z.infer<typeof persistedDefaultsSchema>): Bridge
               : {}),
           })),
         }
+      : {}),
+    ...(data.session_templates !== undefined
+      ? { session_templates: data.session_templates.map(toSessionTemplate) }
       : {}),
     ...(data.updated_at !== undefined ? { updated_at: data.updated_at } : {}),
   };
@@ -302,7 +342,9 @@ export class PreferencesStore {
       this.logger.warn("Ignoring malformed preferences.json; using empty defaults");
       return undefined;
     }
-    return this.revalidatePersistedModel(toBridgeDefaults(data));
+    return this.revalidatePersistedSessionTemplates(
+      this.revalidatePersistedModel(toBridgeDefaults(data)),
+    );
   }
 
   private revalidatePersistedModel(defaults: BridgeDefaults): BridgeDefaults {
@@ -324,6 +366,45 @@ export class PreferencesStore {
     });
     const { default_model: _ignoredModel, ...rest } = defaults;
     return rest;
+  }
+
+  private revalidatePersistedSessionTemplates(defaults: BridgeDefaults): BridgeDefaults {
+    const templates = defaults.session_templates;
+    const validateModel = this.validateModel;
+    if (templates === undefined || validateModel === undefined) {
+      return defaults;
+    }
+
+    let changed = false;
+    const sanitized = templates.map((template): SessionTemplate => {
+      const model = template.model;
+      if (model === undefined) return template;
+
+      let normalized = model;
+      let allowed = false;
+      try {
+        normalized = formatModelRef(parseModelSpec(model)) ?? model;
+        allowed = validateModel(normalized);
+      } catch {
+        allowed = false;
+      }
+
+      if (allowed) {
+        if (normalized === model) return template;
+        changed = true;
+        return { ...template, model: normalized };
+      }
+
+      changed = true;
+      this.logger.warn(
+        "Ignoring persisted session template model rejected by the current model policy",
+        { template_id: template.id, model },
+      );
+      const { model: _ignoredTemplateModel, ...rest } = template;
+      return rest;
+    });
+
+    return changed ? { ...defaults, session_templates: sanitized } : defaults;
   }
 
   async update(
@@ -375,6 +456,22 @@ export class PreferencesStore {
       nextPermMode = patch.default_permission_mode;
     }
 
+    let nextTemplates = current.session_templates;
+    if (patch.session_templates === null) {
+      nextTemplates = undefined;
+    } else if (patch.session_templates !== undefined) {
+      const validated = sessionTemplatesSchema.parse(patch.session_templates);
+      const sanitized = validated.map((template): SessionTemplate => {
+        const normalizedTemplate = toSessionTemplate(template);
+        const model = normalizedTemplate.model;
+        if (model === undefined) return normalizedTemplate;
+        const normalizedModel = formatModelRef(parseModelSpec(model)) ?? model;
+        assertModelAllowed(normalizedModel, config);
+        return { ...normalizedTemplate, model: normalizedModel };
+      });
+      nextTemplates = sanitized.length > 0 ? sanitized : undefined;
+    }
+
     let nextPresets = current.prompt_presets;
     if (patch.prompt_presets === null) {
       nextPresets = undefined;
@@ -398,6 +495,7 @@ export class PreferencesStore {
       ...(nextAgent !== undefined ? { default_agent: nextAgent } : {}),
       ...(nextPermMode !== undefined ? { default_permission_mode: nextPermMode } : {}),
       ...(nextPresets !== undefined ? { prompt_presets: nextPresets } : {}),
+      ...(nextTemplates !== undefined ? { session_templates: nextTemplates } : {}),
       updated_at: new Date().toISOString(),
     };
 

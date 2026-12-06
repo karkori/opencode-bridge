@@ -2,6 +2,25 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Fase 11 — Pro Workspace UI:** the panel now uses a dual-mode `.workspace-layout` container query — a persistent sessions rail plus a readable centred chat column at ≥780px, and the original compact single column in the Antigravity side pane. A `Ctrl/Cmd+K` command palette jumps between sessions, workspaces, models, presets, session templates and quick actions (_New_, _Fork_, _Abort_, _Export_, _Compact_, _Settings_, _Health_).
+- **Diff Review Drawer:** files grouped by directory with `+N/-M` counts, textContent-only patch rendering, _Copy patch_, and an explicit preview + confirmation step before reverting.
+- **Transcript Navigator (`F9`):** in-session search and _Tools_/_Diffs_/_Errors_ filters with a turn minimap that jumps to the matching message.
+- **Context & Quota Cockpit:** token/cache breakdown, context-window gauge, rolling/weekly/monthly quota meters, and an explicit `/compact` quick action.
+- **Subagent Explorer:** non-destructive breadcrumb navigation across child sessions without leaving the parent chat.
+- **Session templates:** `opencode_set_defaults({ session_templates })` persists reusable `workspace + model + agent + permission_mode` presets in `preferences.json`; invalid or policy-blocked models are dropped on load. Templates appear in Settings and as pills in `+ New`.
+- **`opencode-bridge doctor [--json]`:** read-only diagnostics for Node, data-dir writability, daemon discovery, OpenCode 2.x version and the SSE stream, plus an app-only `opencode_manage_session({ action: "health" })` action that renders the same redacted report in Settings.
+- **`opencode-bridge run [--json]`:** headless one-shot delegation with `--cwd`, `--prompt`/`--prompt-file`, `--model`, `--agent`, `--permission-mode`, `--max-cost-usd`, `--timeout-ms`, `--worktree`, `--no-diff` and an official GitHub Action (`opencode-delegate`).
+- **Platform hardening:** multi-daemon failover (`OPENCODE_REMOTE_URLS`), optional SHA-256 certificate pinning (`OPENCODE_REMOTE_TLS_SHA256`), `dist/integrity.json` verified by `src/ui-resource.ts` at runtime, and strictly opt-in local telemetry (`OPENCODE_TELEMETRY_ENABLED`, default `false`) recording aggregate tool/error/timeout/SSE-fallback counters only.
+
+### Changed
+
+- `defineBridgeTool` records sanitized telemetry counters when (and only when) the store is enabled, with no disk I/O while disabled.
+- `src/index.ts` branches `doctor` and `run` before `serveStdio()`; `watch` and pure MCP stdio mode are unchanged.
+
 ## [0.6.0] — 2026-12-06
 
 ### Added

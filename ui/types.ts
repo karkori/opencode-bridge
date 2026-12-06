@@ -128,12 +128,44 @@ export interface PromptPreset {
   permission_mode?: "safe" | "readonly";
 }
 
+/** Phase 11: a reusable starting point for `+ New` sessions. */
+export interface SessionTemplate {
+  id: string;
+  name: string;
+  cwd?: string;
+  /** Full `provider/model[#variant]` spec, parsed on apply. */
+  model?: string;
+  agent?: string;
+  permission_mode?: "safe" | "readonly";
+}
+
 export interface BridgeDefaults {
   default_model?: string;
   default_agent?: string;
   default_permission_mode?: "safe" | "readonly";
   prompt_presets?: PromptPreset[];
+  /** Phase 11: saved session templates, newest last. */
+  session_templates?: SessionTemplate[];
   updated_at?: string;
+}
+
+/** Phase 11: one row of the bridge Doctor report. */
+export interface HealthCheckItem {
+  name: string;
+  status: "ok" | "warn" | "fail";
+  detail: string;
+  duration_ms?: number;
+}
+
+/** Phase 11: payload returned by `opencode_manage_session({ action: "health" })`. */
+export interface HealthCheckReport {
+  ok: boolean;
+  version: string;
+  platform: string;
+  node_version: string;
+  data_dir: string;
+  checks: HealthCheckItem[];
+  generated_at: string;
 }
 
 export interface ModelItem {

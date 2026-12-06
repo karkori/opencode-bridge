@@ -24,6 +24,14 @@ export interface BridgeConfig {
   readonly maxDiffChars: number;
   readonly maxMessageChars: number;
   readonly logLevel: LogLevel;
+  /** Normalized SHA-256 fingerprint pin for remote HTTPS OpenCode daemons. */
+  readonly remoteTlsSha256?: string;
+  /** Opt-in local telemetry. Defaults to false. */
+  readonly telemetryEnabled?: boolean;
+  /** Verify the bundled panel.html against its sibling integrity.json. Defaults to true. */
+  readonly verifyPanelIntegrity?: boolean;
+  /** Additional daemon URLs tried in order after `baseUrl` for multi-daemon failover. */
+  readonly remoteDaemons?: readonly string[];
 }
 
 const DEFAULT_PROMPT_TIMEOUT_MS = 300_000;
@@ -44,6 +52,67 @@ function parseBoolean(raw: string | undefined, defaultValue: boolean): boolean {
   if (["1", "true", "yes", "on"].includes(normalized)) return true;
   if (["0", "false", "no", "off"].includes(normalized)) return false;
   throw new Error(`Invalid boolean value: "${raw}"`);
+}
+
+const SHA256_FINGERPRINT_PATTERN = /^[0-9a-f]{64}$/;
+
+function normalizeSha256Fingerprint(raw: string | undefined, name: string): string | undefined {
+  if (raw === undefined || raw.trim().length === 0) return undefined;
+  const normalized = raw.replace(/[\s:]/g, "").toLowerCase();
+  if (!SHA256_FINGERPRINT_PATTERN.test(normalized)) {
+    throw new Error(
+      `${name} must be a SHA-256 certificate fingerprint with 64 hexadecimal characters ` +
+        `(':' and whitespace separators are ignored)`,
+    );
+  }
+  return normalized;
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (bare === "localhost" || bare === "0.0.0.0" || bare === "::" || bare === "::1") {
+    return true;
+  }
+  if (bare === "::ffff:127.0.0.1" || bare === "::ffff:7f00:1") return true;
+  return /^127(?:\.\d{1,3}){3}$/.test(bare);
+}
+
+/**
+ * Validates fallback daemon URLs under the same policy as explicit base URLs:
+ * loopback is always allowed, non-loopback requires OPENCODE_ALLOW_REMOTE=true
+ * and https://. URLs are normalized without a trailing slash and deduplicated.
+ */
+function parseRemoteDaemons(raw: string | undefined, allowRemote: boolean): readonly string[] {
+  const normalized: string[] = [];
+  for (const entry of parseCommaList(raw)) {
+    let url: URL;
+    try {
+      url = new URL(entry);
+    } catch {
+      throw new Error("OPENCODE_REMOTE_URLS must contain only valid http(s) URLs");
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new Error("OPENCODE_REMOTE_URLS must use http:// or https://");
+    }
+    const shown = `${url.protocol}//${url.host}`;
+    if (!isLoopbackHostname(url.hostname)) {
+      if (!allowRemote) {
+        throw new Error(
+          `OPENCODE_REMOTE_URLS entry "${shown}" points to a non-loopback host. ` +
+            `Set OPENCODE_ALLOW_REMOTE=true only when you intentionally expose OpenCode over the network.`,
+        );
+      }
+      if (url.protocol !== "https:") {
+        throw new Error(
+          `OPENCODE_REMOTE_URLS entry "${shown}" uses plaintext HTTP. ` +
+            `OPENCODE_ALLOW_REMOTE=true requires https:// for non-loopback hosts.`,
+        );
+      }
+    }
+    const value = url.toString().replace(/\/+$/, "");
+    if (!normalized.includes(value)) normalized.push(value);
+  }
+  return normalized;
 }
 
 function parsePositiveInt(
@@ -80,6 +149,10 @@ const envSchema = z.object({
   OPENCODE_MAX_DIFF_CHARS: z.string().optional(),
   OPENCODE_MAX_MESSAGE_CHARS: z.string().optional(),
   OPENCODE_LOG_LEVEL: z.enum(LOG_LEVELS).optional(),
+  OPENCODE_REMOTE_TLS_SHA256: z.string().optional(),
+  OPENCODE_TELEMETRY_ENABLED: z.string().optional(),
+  OPENCODE_VERIFY_PANEL_INTEGRITY: z.string().optional(),
+  OPENCODE_REMOTE_URLS: z.string().optional(),
 });
 
 function normalizeOptionalString(value: string | undefined): string | undefined {
@@ -111,9 +184,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     OPENCODE_MAX_DIFF_CHARS: env["OPENCODE_MAX_DIFF_CHARS"],
     OPENCODE_MAX_MESSAGE_CHARS: env["OPENCODE_MAX_MESSAGE_CHARS"],
     OPENCODE_LOG_LEVEL: normalizeLowercaseOptionalString(env["OPENCODE_LOG_LEVEL"]),
+    OPENCODE_REMOTE_TLS_SHA256: env["OPENCODE_REMOTE_TLS_SHA256"],
+    OPENCODE_TELEMETRY_ENABLED: env["OPENCODE_TELEMETRY_ENABLED"],
+    OPENCODE_VERIFY_PANEL_INTEGRITY: env["OPENCODE_VERIFY_PANEL_INTEGRITY"],
+    OPENCODE_REMOTE_URLS: env["OPENCODE_REMOTE_URLS"],
   };
 
   const parsed = envSchema.parse(cleanedEnv);
+  const allowRemote = parseBoolean(parsed.OPENCODE_ALLOW_REMOTE, false);
+  const remoteTlsSha256 = normalizeSha256Fingerprint(
+    parsed.OPENCODE_REMOTE_TLS_SHA256,
+    "OPENCODE_REMOTE_TLS_SHA256",
+  );
+  const remoteDaemons = parseRemoteDaemons(parsed.OPENCODE_REMOTE_URLS, allowRemote);
 
   let baseUrl: string | undefined;
   if (parsed.OPENCODE_BASE_URL !== undefined) {
@@ -139,7 +222,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     blockedModels: parseCommaList(parsed.OPENCODE_BLOCKED_MODELS),
     permissionMode: parsed.OPENCODE_PERMISSION_MODE ?? "safe",
     allowedRoots: parseCommaList(parsed.OPENCODE_ALLOWED_ROOTS).map((root) => resolve(root)),
-    allowRemote: parseBoolean(parsed.OPENCODE_ALLOW_REMOTE, false),
+    allowRemote,
     promptTimeoutMs: parsePositiveInt(
       parsed.OPENCODE_PROMPT_TIMEOUT_MS,
       "OPENCODE_PROMPT_TIMEOUT_MS",
@@ -162,5 +245,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
       100_000,
     ),
     logLevel: parsed.OPENCODE_LOG_LEVEL ?? "info",
+    ...(remoteTlsSha256 !== undefined ? { remoteTlsSha256 } : {}),
+    ...(remoteDaemons.length > 0 ? { remoteDaemons } : {}),
+    telemetryEnabled: parseBoolean(parsed.OPENCODE_TELEMETRY_ENABLED, false),
+    verifyPanelIntegrity: parseBoolean(parsed.OPENCODE_VERIFY_PANEL_INTEGRITY, true),
   };
 }

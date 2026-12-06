@@ -7,9 +7,11 @@ import type {
 } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { redactSecrets } from "../config.js";
+import type { DoctorReport } from "../doctor.js";
 import type { Logger } from "../logger.js";
 import type { BridgeBackend } from "../opencode-client.js";
 import { SESSION_ID_PATTERN } from "../security.js";
+import type { LocalTelemetryStore } from "../telemetry.js";
 
 export const sessionIdSchema = z
   .string()
@@ -18,6 +20,16 @@ export const sessionIdSchema = z
 export interface ToolDeps {
   readonly backend: BridgeBackend;
   readonly logger: Logger;
+  /**
+   * Opt-in local telemetry store. Absent or disabled means `defineBridgeTool`
+   * performs no extra work beyond a single boolean check per invocation.
+   */
+  readonly telemetry?: LocalTelemetryStore;
+  /**
+   * Runs the read-only Doctor diagnostics. Injected by the stdio entrypoint so
+   * the app-only `health` action uses the same config/data-dir as the server.
+   */
+  readonly runDiagnostics?: () => Promise<DoctorReport>;
 }
 
 export const compactDiffFileSchema = z.object({
@@ -163,8 +175,12 @@ export function defineBridgeTool<
     args: z.output<InputSchema>,
     ctx: ServerContext,
   ): Promise<CallToolResult> => {
+    const telemetry = deps.telemetry?.enabled === true ? deps.telemetry : undefined;
     try {
       const outcome = await options.execute(args, ctx, createProgressHooks(ctx));
+      if (telemetry !== undefined) {
+        void telemetry.recordToolCall(options.name, true).catch(() => undefined);
+      }
       if ("structuredContent" in outcome) {
         return toToolSuccess(outcome.text, outcome.structuredContent);
       }
@@ -172,6 +188,9 @@ export function defineBridgeTool<
         outcome.text ?? options.formatText?.(outcome.result) ?? defaultFormatText(outcome.result);
       return toToolSuccess(text, outcome.result);
     } catch (error) {
+      if (telemetry !== undefined) {
+        void telemetry.recordToolCall(options.name, false).catch(() => undefined);
+      }
       return toToolError(options.name, error, deps);
     }
   };

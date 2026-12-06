@@ -1,8 +1,14 @@
-import { handleAbortSession, handleReplyPermission, handleSendPrompt } from "../../api";
+import {
+  handleAbortSession,
+  handleReplyPermission,
+  handleRevertSession,
+  handleSendPrompt,
+} from "../../api";
 import { runSessionSlashCommand } from "../../api/sessions";
 import { buildAgentChip, buildModelChip } from "../../components/model-picker";
 import { openPopover } from "../../components/popover";
 import { BUILTIN_PROMPT_PRESETS } from "../../components/prompt-presets";
+import { openDiffReviewDrawer } from "../../components/diff-drawer";
 import {
   attachComposerAutocomplete,
   parseSlashCommand,
@@ -182,11 +188,26 @@ function buildSubagentsCollapsible(detail: SessionStatusData): HTMLElement | nul
 
 function buildChangesCollapsible(detail: SessionStatusData): HTMLElement | null {
   if (!detail.diff || detail.diff.files_changed === 0) return null;
+  const diff = detail.diff;
   const det = document.createElement("details");
   det.className = "step";
   const sum = document.createElement("summary");
-  sum.textContent = `◧ ${detail.diff.files_changed} files changed +${detail.diff.total_additions} −${detail.diff.total_deletions}`;
+  sum.textContent = `◧ ${diff.files_changed} files changed +${diff.total_additions} −${diff.total_deletions}`;
   det.append(sum);
+
+  const reviewBtn = el("button", "btn btn-sm btn-ghost", "Review diff");
+  reviewBtn.type = "button";
+  reviewBtn.title = "Open the diff review drawer (file tree, copy patch, preview revert)";
+  reviewBtn.addEventListener("click", () => {
+    const messageId = findLatestAssistantMessageId(detail);
+    openDiffReviewDrawer({
+      sessionId: detail.session_id,
+      diff,
+      ...(messageId !== undefined
+        ? { onRevert: () => handleRevertSession(detail.session_id, messageId) }
+        : {}),
+    });
+  });
 
   const list = el("div", "step-body");
   const openDiffFiles = getOpenDiffFiles(detail.session_id);
@@ -205,8 +226,22 @@ function buildChangesCollapsible(detail: SessionStatusData): HTMLElement | null 
     }
     list.append(fileDet);
   }
-  det.append(list);
+  det.append(reviewBtn, list);
   return det;
+}
+
+/** Phase 11: the diff drawer reverts to the latest assistant turn when known. */
+function findLatestAssistantMessageId(detail: SessionStatusData): string | undefined {
+  const items = state.timeline?.session_id === detail.session_id ? state.timeline.items : [];
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item?.kind === "assistant") return item.id;
+  }
+  for (let i = detail.recent_messages.length - 1; i >= 0; i -= 1) {
+    const message = detail.recent_messages[i];
+    if (message?.role === "assistant") return message.id;
+  }
+  return undefined;
 }
 
 function openPresetsPopover(

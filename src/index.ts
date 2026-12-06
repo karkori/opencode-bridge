@@ -2,12 +2,15 @@
 import "./polyfills.js";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { loadConfig, redactSecrets } from "./config.js";
+import { runDoctorCommand, runDoctorDiagnostics } from "./doctor.js";
 import { LiveStatusStore } from "./live-status.js";
 import { createLogger } from "./logger.js";
 import { OpenCodeBridgeService } from "./opencode-client.js";
 import { PreferencesStore, resolveDefaultDataDir, resolveLegacyDataDir } from "./preferences.js";
+import { runHeadlessCommand } from "./run-cli.js";
 import { isModelAllowed } from "./security.js";
 import { SERVER_NAME, SERVER_VERSION, createBridgeServer } from "./server.js";
+import { LocalTelemetryStore } from "./telemetry.js";
 import { runWatchCommand } from "./watch.js";
 
 function parseCliDataDir(argv: readonly string[]): string | undefined {
@@ -58,14 +61,29 @@ function main(): void {
   const liveStatus = new LiveStatusStore(dataDir);
   const activeBackend = new OpenCodeBridgeService(config, logger, preferences, { liveStatus });
   backendRef.current = activeBackend;
-
-  const handle = serveStdio(() => createBridgeServer({ backend: activeBackend, logger }), {
-    onerror: (error) => {
-      logger.error("MCP stdio transport error", {
-        error: redactSecrets(error.message, activeBackend.getActiveSecrets()),
-      });
-    },
+  // Local telemetry performs zero I/O while disabled; when enabled it records
+  // sanitized tool names and aggregate counters only.
+  const telemetry = new LocalTelemetryStore(dataDir, {
+    enabled: config.telemetryEnabled === true,
   });
+
+  const handle = serveStdio(
+    () =>
+      createBridgeServer({
+        backend: activeBackend,
+        logger,
+        telemetry,
+        runDiagnostics: () => runDoctorDiagnostics({ config, dataDir, env: process.env }),
+        verifyPanelIntegrity: config.verifyPanelIntegrity ?? true,
+      }),
+    {
+      onerror: (error) => {
+        logger.error("MCP stdio transport error", {
+          error: redactSecrets(error.message, activeBackend.getActiveSecrets()),
+        });
+      },
+    },
+  );
 
   logger.info("MCP server started on stdio", {
     name: SERVER_NAME,
@@ -127,28 +145,41 @@ function main(): void {
 
 const cliArgs = process.argv.slice(2);
 
-if (cliArgs[0] === "watch") {
+function reportCliFailure(label: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error);
+  const cliLogger = createLogger({ level: "error" });
+  cliLogger.error(`Failed to run opencode-bridge ${label}`, {
+    error: redactSecrets(message, [process.env["OPENCODE_PASSWORD"]]),
+  });
+  process.exitCode = 1;
+}
+
+if (cliArgs[0] === "doctor") {
+  // Native CLI mode: stdout is the human/JSON report, never JSON-RPC.
+  try {
+    process.exitCode = await runDoctorCommand(cliArgs.slice(1));
+  } catch (error) {
+    reportCliFailure("doctor", error);
+  }
+} else if (cliArgs[0] === "run") {
+  // Native CLI mode: stdout carries the redacted run summary only.
+  try {
+    process.exitCode = await runHeadlessCommand(cliArgs.slice(1));
+  } catch (error) {
+    reportCliFailure("run", error);
+  }
+} else if (cliArgs[0] === "watch") {
   // Branch BEFORE initializing the MCP server or serveStdio(): in watch mode
   // stdout is the human/structured summary, never JSON-RPC.
   try {
     process.exitCode = await runWatchCommand(cliArgs.slice(1));
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const watchLogger = createLogger({ level: "error" });
-    watchLogger.error("Failed to run opencode-bridge watch", {
-      error: redactSecrets(message, [process.env["OPENCODE_PASSWORD"]]),
-    });
-    process.exitCode = 1;
+    reportCliFailure("watch", error);
   }
 } else {
   try {
     main();
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const startupLogger = createLogger({ level: "error" });
-    startupLogger.error("Failed to start opencode-bridge", {
-      error: redactSecrets(message, [process.env["OPENCODE_PASSWORD"]]),
-    });
-    process.exitCode = 1;
+    reportCliFailure("serve", error);
   }
 }

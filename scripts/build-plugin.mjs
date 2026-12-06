@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +11,7 @@ const pluginOutDir = resolve(rootDir, "dist", "plugin");
 const serverOutFile = resolve(pluginOutDir, "dist", "server.mjs");
 const panelOutFile = resolve(pluginOutDir, "dist", "panel.html");
 const hookOutFile = resolve(pluginOutDir, "dist", "pre-invocation-hook.mjs");
+const integrityOutFile = resolve(pluginOutDir, "dist", "integrity.json");
 
 const MIN_PANEL_JS_CHARS = 100;
 const MAX_SERVER_BUNDLE_BYTES = 8 * 1024 * 1024;
@@ -105,6 +107,33 @@ async function buildPanelHtml(version) {
   return html.length;
 }
 
+async function sha256File(filePath) {
+  const contents = await readFile(filePath);
+  return createHash("sha256").update(contents).digest("hex");
+}
+
+/**
+ * Writes the sibling `integrity.json` manifest consumed by src/ui-resource.ts at
+ * runtime. Digests are computed over the exact bytes written to disk.
+ */
+async function writeIntegrityManifest() {
+  const [panel, server, hook] = await Promise.all([
+    sha256File(panelOutFile),
+    sha256File(serverOutFile),
+    sha256File(hookOutFile),
+  ]);
+  const manifest = {
+    schema_version: 1,
+    files: {
+      "panel.html": panel,
+      "server.mjs": server,
+      "pre-invocation-hook.mjs": hook,
+    },
+  };
+  await writeFile(integrityOutFile, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  return manifest;
+}
+
 async function main() {
   const version = await resolveVersion();
 
@@ -162,6 +191,8 @@ async function main() {
     );
   }
 
+  const integrity = await writeIntegrityManifest();
+
   const hooksPath = resolve(pluginOutDir, "hooks.json");
   let hooksRaw;
   try {
@@ -181,7 +212,7 @@ async function main() {
   }
 
   console.error(
-    `Built opencode-bridge v${version} plugin bundle at ${pluginOutDir} (server.mjs: ${(serverInfo.size / 1024).toFixed(1)} KB, panel.html: ${(panelInfo.size / 1024).toFixed(1)} KB, pre-invocation-hook.mjs: ${(hookInfo.size / 1024).toFixed(1)} KB)`,
+    `Built opencode-bridge v${version} plugin bundle at ${pluginOutDir} (server.mjs: ${(serverInfo.size / 1024).toFixed(1)} KB, panel.html: ${(panelInfo.size / 1024).toFixed(1)} KB, pre-invocation-hook.mjs: ${(hookInfo.size / 1024).toFixed(1)} KB, integrity: ${Object.keys(integrity.files).length} files)`,
   );
 }
 
