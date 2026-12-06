@@ -2,6 +2,19 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
+## [1.4.0] — 2026-12-06
+
+### Added
+
+- **Release Automation (Phase 15.4):** added `.github/workflows/release.yml` to run full verification + V8 coverage, package `dist/plugin/` into `.tar.gz` and `.zip`, generate `SHA256SUMS.txt`, attest build provenance via `actions/attest-build-provenance`, and publish GitHub Releases on `v*` tags.
+- **Live SSE Hub Wiring (Phase 15.3):** integrated `SseEventHub` into `OpenCodeBridgeService` (`subscribeLiveEvents`, `getLiveProjection`, live enrichment in `getSessionStatus`, automatic reset on daemon rediscovery and `close()`).
+- **Tests:** added `tests/unit/fs-atomic.test.ts`, `tests/unit/phase15-tls-wiring.test.ts`, and `tests/unit/phase15-sse-hub-wiring.test.ts`.
+
+### Changed
+
+- **Unified Atomic Storage (Phase 15.1):** migrated `src/preferences.ts`, `src/telemetry.ts`, and `src/live-status.ts` to the shared `src/fs-atomic.ts` writer (`O_EXCL` + `O_NOFOLLOW` + `fstat` + Windows rename retries), eliminating 3× duplicated atomic-write code.
+- **End-to-End TLS Pinning & CA Wiring (Phase 15.2):** wired `createPinnedTlsFetch` and `OPENCODE_REMOTE_CA_FILE` into `src/discovery.ts` (`probeServerInfo` + `DiscoveredEndpoint.fetch`) and `src/opencode/discovery-manager.ts` (`OpenCode.make({ fetch })`) so every remote HTTPS/SSE call enforces the pin/CA.
+
 ## [1.3.0] — 2026-12-06
 
 ### Added

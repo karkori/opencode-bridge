@@ -12,6 +12,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { writeTextFileAtomic } from "./fs-atomic.js";
 import { redactSecrets } from "./secrets.js";
 
 export const TELEMETRY_SCHEMA_VERSION = 1 as const;
@@ -204,6 +205,7 @@ export class LocalTelemetryStore {
   private readonly now: () => number;
   private readonly renameRetryDelaysMs: readonly number[];
   private readonly fsOps: TelemetryFsOps;
+  private readonly usesDefaultFsOps: boolean;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(dataDir: string, options: LocalTelemetryStoreOptions = {}) {
@@ -214,6 +216,7 @@ export class LocalTelemetryStore {
       options.renameRetryDelaysMs !== undefined
         ? options.renameRetryDelaysMs.map((ms) => Math.max(0, Math.floor(ms)))
         : [...DEFAULT_RENAME_RETRY_DELAYS_MS];
+    this.usesDefaultFsOps = options.fsOps === undefined;
     this.fsOps = {
       mkdir: options.fsOps?.mkdir ?? defaultFsOps.mkdir,
       open: options.fsOps?.open ?? defaultFsOps.open,
@@ -371,6 +374,10 @@ export class LocalTelemetryStore {
 
   private async writeSnapshot(snapshot: TelemetrySnapshot): Promise<void> {
     const contents = JSON.stringify(snapshot);
+    if (this.usesDefaultFsOps) {
+      await writeTextFileAtomic(this.filePath, contents, { mode: 0o600, dirMode: 0o700 });
+      return;
+    }
     await this.fsOps.mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
     let handle: TelemetryFileHandle | undefined;

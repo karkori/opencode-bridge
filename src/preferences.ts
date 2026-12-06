@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, open, readFile, rename, stat, unlink, type FileHandle } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { z } from "zod";
 import { type BridgeConfig, PERMISSION_MODES, type PermissionMode } from "./config.js";
+import { writeJsonFileAtomic } from "./fs-atomic.js";
 import type { Logger } from "./logger.js";
 import {
   assertModelAllowed,
@@ -309,7 +309,7 @@ export class PreferencesStore {
     }
 
     try {
-      await this.writeAtomically(this.serialize(parsed));
+      await this.writeAtomically(parsed);
       const migratedInfo = await stat(this.filePath).catch(() => undefined);
       this.cached = parsed;
       this.cachedMtimeMs = migratedInfo?.mtimeMs;
@@ -499,7 +499,7 @@ export class PreferencesStore {
       updated_at: new Date().toISOString(),
     };
 
-    await this.writeAtomically(this.serialize(updated));
+    await this.writeAtomically(updated);
 
     const fileInfo = await stat(this.filePath).catch(() => undefined);
     this.cached = updated;
@@ -512,38 +512,17 @@ export class PreferencesStore {
     return updated;
   }
 
-  private serialize(defaults: BridgeDefaults): string {
-    return `${JSON.stringify({ schema_version: PREFERENCES_SCHEMA_VERSION, ...defaults }, null, 2)}\n`;
-  }
-
   /**
-   * Writes through a per-process temp file, fsyncs it, then renames with
-   * Windows AV/indexer-safe retries. The temp file is always removed on failure.
+   * Writes the defaults through the shared atomic writer. A transient
+   * EPERM/EBUSY/EACCES rename failure (common on Windows) retries the whole
+   * write with backoff; the shared helper always removes its temporary file
+   * before rethrowing.
    */
-  private async writeAtomically(contents: string): Promise<void> {
-    await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
-    const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
-    let handle: FileHandle | undefined;
-    try {
-      handle = await open(tmpPath, "w", 0o600);
-      await handle.writeFile(contents, "utf8");
-      await handle.sync();
-      await handle.close();
-      handle = undefined;
-      await this.renameWithRetry(tmpPath);
-    } catch (error) {
-      if (handle !== undefined) {
-        await handle.close().catch(() => undefined);
-      }
-      await unlink(tmpPath).catch(() => undefined);
-      throw error;
-    }
-  }
-
-  private async renameWithRetry(tmpPath: string): Promise<void> {
-    for (let attempt = 0; ; attempt++) {
+  private async writeAtomically(defaults: BridgeDefaults): Promise<void> {
+    const persisted = { schema_version: PREFERENCES_SCHEMA_VERSION, ...defaults };
+    for (let attempt = 0; ; attempt += 1) {
       try {
-        await rename(tmpPath, this.filePath);
+        await writeJsonFileAtomic(this.filePath, persisted, { mode: 0o600, dirMode: 0o700 });
         return;
       } catch (error) {
         if (!isRetryableRenameError(error) || attempt >= this.renameRetryDelaysMs.length) {

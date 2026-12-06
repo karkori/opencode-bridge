@@ -33,6 +33,7 @@ import {
 import { ModelCatalogCache, listModelsCatalog } from "./opencode/models.js";
 import type { MilestoneSnapshot } from "./opencode/milestones.js";
 import { SessionOperationQueue } from "./opencode/session-queue.js";
+import { SseEventHub, type SessionLiveProjection } from "./opencode/sse-hub.js";
 import { fetchSessionTimeline } from "./opencode/timeline.js";
 import type {
   AbortSessionParams,
@@ -121,6 +122,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
   private readonly abortSettleMs: number;
   private readonly modelListRetryDelayMs: number;
 
+  private sseHub: SseEventHub | undefined;
+  private sseHubClient: OpenCodeClient | undefined;
+
   constructor(
     private readonly config: BridgeConfig,
     private readonly logger: Logger,
@@ -133,7 +137,9 @@ export class OpenCodeBridgeService implements BridgeBackend {
       logger,
       ...(overrides?.client !== undefined ? { client: overrides.client } : {}),
       onClientEstablished: () => {
-        // A new daemon may expose a different catalog; never serve a stale one.
+        // A new daemon may expose a different catalog or event stream; never
+        // serve stale data from the previous generation.
+        this.resetSseHub();
         this.modelCatalogCache.invalidate();
       },
     });
@@ -282,8 +288,48 @@ export class OpenCodeBridgeService implements BridgeBackend {
     return this.secretRegistry.list();
   }
 
+  /** Latest SSE-derived projection for a session, when a live hub exists. */
+  getLiveProjection(sessionId: string): SessionLiveProjection | undefined {
+    return this.sseHub?.getProjection(sessionId);
+  }
+
+  /**
+   * Subscribes to the shared SSE stream, creating (or reusing) the hub for the
+   * active client. The returned unsubscribe function is ref-counted; the
+   * underlying `client.event.subscribe` stream closes with the last subscriber.
+   */
+  async subscribeLiveEvents(
+    listener: (event: Record<string, unknown>) => void | Promise<void>,
+  ): Promise<() => void> {
+    const client = await this.ensureClient();
+    return this.getOrCreateSseHub(client).subscribe(listener);
+  }
+
   close(): void {
+    this.resetSseHub();
     this.discovery.close();
+  }
+
+  private resetSseHub(): void {
+    this.sseHub?.close();
+    this.sseHub = undefined;
+    this.sseHubClient = undefined;
+  }
+
+  private getOrCreateSseHub(client: OpenCodeClient): SseEventHub {
+    const existing = this.sseHub;
+    if (existing !== undefined && this.sseHubClient === client) {
+      return existing;
+    }
+    this.resetSseHub();
+    const hub = new SseEventHub({
+      client,
+      logger: this.logger,
+      getSecrets: () => this.getActiveSecrets(),
+    });
+    this.sseHub = hub;
+    this.sseHubClient = client;
+    return hub;
   }
 
   private async ensureClient(forceRediscover = false): Promise<OpenCodeClient> {
@@ -763,14 +809,29 @@ export class OpenCodeBridgeService implements BridgeBackend {
           : undefined;
       const modelStr = formatModelRef(sessionInfo.model);
       const tokens = formatTokenUsage(sessionInfo.tokens);
-      const costUsd =
+      const projection = this.sseHub?.getProjection(sessionID);
+      const reportedCostUsd =
         typeof sessionInfo.cost === "number" &&
         Number.isFinite(sessionInfo.cost) &&
         sessionInfo.cost > 0
           ? sessionInfo.cost
           : undefined;
+      const costUsd =
+        reportedCostUsd ??
+        (projection?.costUsd !== undefined && Number.isFinite(projection.costUsd)
+          ? Math.max(0, projection.costUsd)
+          : undefined);
       const archived = sessionInfo.time.archived !== undefined ? true : undefined;
-      const status = deriveSessionState(sessionInfo, isActive, activeBackgroundJobs.length > 0);
+      let status = deriveSessionState(sessionInfo, isActive, activeBackgroundJobs.length > 0);
+      if (
+        status === "idle" &&
+        projection?.status === "running" &&
+        projection.lastEventType === "session.execution.started"
+      ) {
+        // The daemon snapshot can lag the SSE stream by one poll. Trust a
+        // fresh execution-started projection without overriding terminal states.
+        status = "running";
+      }
       const liveSnapshot = await this.readLiveSnapshot();
       const liveEntry = liveSnapshot?.sessions[sessionInfo.id];
       if (status !== "running" && liveEntry?.status === "running") {

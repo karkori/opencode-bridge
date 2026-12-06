@@ -137,7 +137,11 @@ interface InFlightDiscovery {
 }
 
 function defaultCreateClient(endpoint: DiscoveredEndpoint): OpenCodeClient {
-  return OpenCode.make({ baseUrl: endpoint.url, headers: endpoint.headers });
+  return OpenCode.make({
+    baseUrl: endpoint.url,
+    headers: endpoint.headers,
+    ...(endpoint.fetch !== undefined ? { fetch: endpoint.fetch } : {}),
+  });
 }
 
 export class DiscoveryManager {

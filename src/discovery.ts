@@ -12,6 +12,8 @@ export interface DiscoveredEndpoint {
   readonly source: "env" | "service.json" | "auto-started";
   readonly version?: string;
   readonly secret?: string;
+  /** Pin/CA-verifying transport reused by downstream OpenCode clients. */
+  readonly fetch?: typeof globalThis.fetch;
 }
 
 /** Optional TLS verification inputs for pin checks against private/corporate CAs. */
@@ -268,6 +270,31 @@ export function createPinnedTlsFetch(options: PinnedTlsFetchOptions = {}): typeo
   };
 }
 
+/**
+ * Builds the pin-verifying fetch used for an HTTPS probe when a remote TLS pin
+ * or private CA bundle is configured. The same instance is attached to the
+ * discovered endpoint so downstream clients reuse the verified transport.
+ */
+async function buildPinnedFetch(
+  url: string,
+  config: BridgeConfig,
+  fetchFn: typeof globalThis.fetch,
+  verifyTlsPin: TlsPinVerifier,
+): Promise<typeof globalThis.fetch | undefined> {
+  if (config.remoteTlsSha256 === undefined && config.remoteCaFile === undefined) {
+    return undefined;
+  }
+  if (new URL(url).protocol !== "https:") return undefined;
+  const ca =
+    config.remoteCaFile !== undefined ? await loadCaPemFile(config.remoteCaFile) : undefined;
+  return createPinnedTlsFetch({
+    ...(config.remoteTlsSha256 !== undefined ? { expectedSha256: config.remoteTlsSha256 } : {}),
+    ...(ca !== undefined ? { ca } : {}),
+    baseFetch: fetchFn,
+    verifyPin: verifyTlsPin,
+  });
+}
+
 function decodeUrlComponent(value: string): string {
   try {
     return decodeURIComponent(value);
@@ -514,13 +541,14 @@ async function fallbackReadAndProbeServiceFile(
   }
 
   const url = withoutTrailingSlash(prepared.url);
+  const pinnedFetch = await buildPinnedFetch(url, config, fetchFn, verifyTlsPin);
   await enforceTlsPin(url, config, verifyTlsPin);
   const username = prepared.username ?? config.username;
   const servicePassword =
     typeof parsed.password === "string" && parsed.password.length > 0 ? parsed.password : undefined;
   const password = prepared.password ?? servicePassword;
   const headers = buildBasicAuthHeaders(username, password);
-  const info = await probeServerInfo(url, headers, fetchFn);
+  const info = await probeServerInfo(url, headers, pinnedFetch ?? fetchFn);
   if (!info) return undefined;
   if (typeof parsed.pid === "number" && info.pid !== undefined && info.pid !== parsed.pid) {
     return undefined;
@@ -530,6 +558,7 @@ async function fallbackReadAndProbeServiceFile(
     url,
     headers,
     source: "service.json",
+    ...(pinnedFetch !== undefined ? { fetch: pinnedFetch } : {}),
     ...(info.version !== undefined ? { version: info.version } : {}),
     ...(password !== undefined && password.length > 0 ? { secret: password } : {}),
   };
@@ -574,10 +603,11 @@ export async function discoverOpenCodeEndpoint(
       const username = prepared.username ?? config.username;
       const password = config.password ?? prepared.password;
       try {
+        const pinnedFetch = await buildPinnedFetch(url, config, fetchFn, verifyTlsPin);
         // Verify the pin BEFORE Authorization headers exist or reach the wire.
         await enforceTlsPin(url, config, verifyTlsPin);
         const headers = buildBasicAuthHeaders(username, password);
-        const info = await probeServerInfo(url, headers, fetchFn);
+        const info = await probeServerInfo(url, headers, pinnedFetch ?? fetchFn);
         if (!info) {
           attempted.push({ url, reason: "no /api/info response" });
           logger.warn("OpenCode endpoint candidate did not answer /api/info", { url });
@@ -591,6 +621,7 @@ export async function discoverOpenCodeEndpoint(
           url,
           headers,
           source: "env",
+          ...(pinnedFetch !== undefined ? { fetch: pinnedFetch } : {}),
           ...(info.version !== undefined ? { version: info.version } : {}),
           ...(password !== undefined && password.length > 0 ? { secret: password } : {}),
         };
@@ -639,11 +670,12 @@ export async function discoverOpenCodeEndpoint(
     registrationWasPresent = true;
     const prepared = prepareUrl(discovered.url, "OpenCode service.json url", config.allowRemote);
     const url = withoutTrailingSlash(prepared.url);
+    const pinnedFetch = await buildPinnedFetch(url, config, fetchFn, verifyTlsPin);
     await enforceTlsPin(url, config, verifyTlsPin);
     const username = discovered.auth?.username ?? prepared.username ?? config.username;
     const password = discovered.auth?.password ?? prepared.password;
     const headers = buildBasicAuthHeaders(username, password);
-    const info = await probeServerInfo(url, headers, fetchFn);
+    const info = await probeServerInfo(url, headers, pinnedFetch ?? fetchFn);
     if (info !== undefined) {
       logger.info("Discovered running OpenCode 2.x background service", {
         url,
@@ -653,6 +685,7 @@ export async function discoverOpenCodeEndpoint(
         url,
         headers,
         source: "service.json",
+        ...(pinnedFetch !== undefined ? { fetch: pinnedFetch } : {}),
         ...(info.version !== undefined ? { version: info.version } : {}),
         ...(password !== undefined && password.length > 0 ? { secret: password } : {}),
       };
@@ -702,15 +735,17 @@ export async function discoverOpenCodeEndpoint(
       config.allowRemote,
     );
     const url = withoutTrailingSlash(prepared.url);
+    const pinnedFetch = await buildPinnedFetch(url, config, fetchFn, verifyTlsPin);
     await enforceTlsPin(url, config, verifyTlsPin);
     const username = started.auth?.username ?? prepared.username ?? config.username;
     const password = started.auth?.password ?? prepared.password;
     const headers = buildBasicAuthHeaders(username, password);
-    const info = await probeServerInfo(url, headers, fetchFn);
+    const info = await probeServerInfo(url, headers, pinnedFetch ?? fetchFn);
     return {
       url,
       headers,
       source: "auto-started",
+      ...(pinnedFetch !== undefined ? { fetch: pinnedFetch } : {}),
       ...(info?.version !== undefined ? { version: info.version } : {}),
       ...(password !== undefined && password.length > 0 ? { secret: password } : {}),
     };

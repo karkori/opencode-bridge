@@ -5,14 +5,16 @@
  * plus the shared redactor. It is written by the SessionSupervisor/watch flow
  * and read synchronously by the ultra-fast `PreInvocation` hook.
  *
- * Writes mirror the proven `PreferencesStore` strategy: temp file + fsync +
- * Windows-safe rename retries, serialized through an in-process write queue.
+ * Writes use the shared `fs-atomic` helper (exclusive temp file + Windows-safe
+ * rename retries) unless custom filesystem operations are injected, and are
+ * serialized through an in-process write queue.
  */
 import { randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { mkdir, open, readFile, rename, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { writeTextFileAtomic } from "./fs-atomic.js";
 import { redactSecrets } from "./secrets.js";
 
 export const LIVE_STATUS_SCHEMA_VERSION = 1 as const;
@@ -582,6 +584,7 @@ export class LiveStatusStore {
   private readonly maxBytes: number;
   private readonly renameRetryDelaysMs: readonly number[];
   private readonly fsOps: LiveStatusFsOps;
+  private readonly usesDefaultFsOps: boolean;
   private writeQueue: Promise<void> = Promise.resolve();
 
   constructor(dataDir: string, options: LiveStatusStoreOptions = {}) {
@@ -593,6 +596,7 @@ export class LiveStatusStore {
       options.renameRetryDelaysMs !== undefined
         ? options.renameRetryDelaysMs.map((ms) => Math.max(0, Math.floor(ms)))
         : [...DEFAULT_RENAME_RETRY_DELAYS_MS];
+    this.usesDefaultFsOps = options.fsOps === undefined;
     this.fsOps = {
       mkdir: options.fsOps?.mkdir ?? defaultFsOps.mkdir,
       open: options.fsOps?.open ?? defaultFsOps.open,
@@ -706,6 +710,10 @@ export class LiveStatusStore {
 
   private async writeSnapshot(snapshot: LiveStatusSnapshot): Promise<void> {
     const contents = serializeSnapshot(snapshot);
+    if (this.usesDefaultFsOps) {
+      await writeTextFileAtomic(this.filePath, contents, { mode: 0o600, dirMode: 0o700 });
+      return;
+    }
     await this.fsOps.mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 });
     const tmpPath = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
     let handle: LiveStatusFileHandle | undefined;
