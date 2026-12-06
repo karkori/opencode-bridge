@@ -1,6 +1,6 @@
 # opencode-bridge
 
-Official **Google Antigravity** plugin that connects Antigravity to your local **OpenCode 2.x** daemon via a lightweight **MCP v2** (`stdio`) server, the `/opencode` skill, and an interactive **Antigravity MCP App** panel.
+Native **Google Antigravity** plugin that connects Antigravity to your local **OpenCode 2.x** daemon via a lightweight **MCP v2** (`stdio`) server, the `/opencode` skill, and an interactive **Antigravity MCP App** panel.
 
 Delegate coding tasks, code reviews, second opinions, and multi-turn engineering sessions to any model or provider configured in OpenCode — with explicit `session_id` continuity, persistent default model/effort controls, non-mutating AI context handoffs, and zero binary patching.
 

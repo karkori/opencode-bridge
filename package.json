@@ -1,7 +1,7 @@
 {
   "name": "opencode-bridge",
   "version": "1.4.0",
-  "description": "Official Google Antigravity plugin bridging Antigravity to local OpenCode 2.x via MCP v2",
+  "description": "Native Google Antigravity plugin bridging Antigravity to local OpenCode 2.x via MCP v2",
   "type": "module",
   "private": true,
   "license": "MIT",

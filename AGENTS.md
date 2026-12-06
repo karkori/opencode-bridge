@@ -4,7 +4,7 @@ Guidelines for AI coding agents and human contributors working on this repositor
 
 ## Project Overview
 
-`opencode-bridge` is an official **Google Antigravity** plugin (`plugin.json` + `mcp_config.json` + `SKILL.md` + MCP App UI) that bridges Antigravity to a local **OpenCode 2.x** daemon using:
+`opencode-bridge` is a native **Google Antigravity** plugin (`plugin.json` + `mcp_config.json` + `SKILL.md` + MCP App UI) that bridges Antigravity to a local **OpenCode 2.x** daemon using:
 
 - **MCP SDK v2:** `@modelcontextprotocol/server` (`McpServer`, `registerTool`, `registerResource`, `serveStdio`)
 - **OpenCode 2.x Client:** `@opencode/client` (`OpenCode.make`, `@opencode/client/service`)
