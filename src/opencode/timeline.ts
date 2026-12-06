@@ -293,14 +293,22 @@ interface StringSlot {
   readonly length: number;
 }
 
-function collectStringSlots(value: unknown, out: StringSlot[]): void {
+const SHRINKABLE_CONTENT_KEYS: ReadonlySet<string> = new Set([
+  "text",
+  "output_preview",
+  "summary",
+  "error",
+  "command",
+]);
+
+function collectStringSlots(value: unknown, out: StringSlot[], parentKey?: string): void {
   if (Array.isArray(value)) {
     for (let index = 0; index < value.length; index++) {
       const entry: unknown = value[index];
-      if (typeof entry === "string") {
+      if (typeof entry === "string" && parentKey === "reasoning") {
         out.push({ parent: value, key: index, length: entry.length });
       } else if (entry !== null && typeof entry === "object") {
-        collectStringSlots(entry, out);
+        collectStringSlots(entry, out, parentKey);
       }
     }
     return;
@@ -308,10 +316,10 @@ function collectStringSlots(value: unknown, out: StringSlot[]): void {
   if (value === null || typeof value !== "object") return;
   const record = value as Record<string, unknown>;
   for (const [key, entry] of Object.entries(record)) {
-    if (typeof entry === "string") {
+    if (typeof entry === "string" && SHRINKABLE_CONTENT_KEYS.has(key)) {
       out.push({ parent: record, key, length: entry.length });
     } else if (entry !== null && typeof entry === "object") {
-      collectStringSlots(entry, out);
+      collectStringSlots(entry, out, key);
     }
   }
 }
@@ -326,7 +334,8 @@ function setStringSlot(slot: StringSlot, value: string): void {
 
 /**
  * Last-resort guard for a single item larger than the whole page budget:
- * progressively shortens its longest string field (surrogate-safe).
+ * progressively shortens its longest content string field (surrogate-safe)
+ * without ever mutating structural schema fields (`kind`, `id`, `status`).
  */
 function shrinkTimelineItemToBudget(item: TimelineItem, maxBytes: number): TimelineItem {
   let candidate = item;
@@ -399,7 +408,7 @@ async function fetchTimelinePageWithinBudget(
   }
 
   let low = 1;
-  let high = initial.items.length - 1;
+  let high = Math.max(1, initial.response.data.length - 1);
   let best: TimelinePage | undefined;
   while (low <= high) {
     const mid = Math.floor((low + high) / 2);

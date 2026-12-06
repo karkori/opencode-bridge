@@ -297,6 +297,10 @@ function submitActiveComposer(): void {
 
   const detail = state.sessionDetail;
   const running = detail?.session_id === sessionId && detail.status === "running";
+  if (draft.trim().length > 0) {
+    textarea.value = "";
+    autoGrowTextarea(textarea);
+  }
   void handleSendPrompt(running ? deliveryMode : undefined);
 }
 

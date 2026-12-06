@@ -206,17 +206,26 @@ function normalizeByteCap(maxBytes: number | undefined, minimum = 0): number {
   return clampInteger(maxBytes, DEFAULT_MAX_LIVE_STATUS_BYTES, minimum);
 }
 
-function isControlCodePoint(codePoint: number): boolean {
-  return codePoint <= 0x1f || (codePoint >= 0x7f && codePoint <= 0x9f);
+function isControlOrUnsafeFormatCodePoint(codePoint: number): boolean {
+  return (
+    codePoint <= 0x1f ||
+    (codePoint >= 0x7f && codePoint <= 0x9f) ||
+    // Zero-width and BOM invisible characters
+    (codePoint >= 0x200b && codePoint <= 0x200f) ||
+    codePoint === 0xfeff ||
+    // Unicode bidirectional override / isolate characters (Trojan Source / prompt spoofing)
+    (codePoint >= 0x202a && codePoint <= 0x202e) ||
+    (codePoint >= 0x2066 && codePoint <= 0x2069)
+  );
 }
 
 function stripControlCharacters(value: string): string {
   let withoutControls = "";
   for (const character of value) {
     const codePoint = character.codePointAt(0) ?? 0;
-    withoutControls += isControlCodePoint(codePoint) ? " " : character;
+    withoutControls += isControlOrUnsafeFormatCodePoint(codePoint) ? " " : character;
   }
-  // Newlines/tabs/control characters must never break the one-line hook contract.
+  // Newlines/tabs/control/bidi characters must never break the one-line hook contract.
   return withoutControls.replace(/\s+/g, " ").trim();
 }
 
@@ -233,9 +242,12 @@ function sanitizeText(
   return `${cleaned.slice(0, maxLength - 1).trimEnd()}…`;
 }
 
+const LIVE_SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
 function sanitizeSessionId(value: unknown): string {
   if (typeof value !== "string") return "";
-  return stripControlCharacters(value).slice(0, MAX_LIVE_STATUS_SESSION_ID_LENGTH);
+  const cleaned = stripControlCharacters(value).slice(0, MAX_LIVE_STATUS_SESSION_ID_LENGTH);
+  return LIVE_SESSION_ID_PATTERN.test(cleaned) ? cleaned : "";
 }
 
 function parseTimestamp(value: unknown): number {

@@ -139,7 +139,7 @@ export async function verifyTlsCertificatePin(
       }, timeout);
       timer.unref();
 
-      activeSocket.once("error", (error: Error) => {
+      activeSocket.on("error", (error: Error) => {
         finish(error);
       });
       activeSocket.once("close", () => {
@@ -358,7 +358,7 @@ async function probeServerInfo(
 ): Promise<ServerInfoResponse | undefined> {
   const signal = AbortSignal.timeout(PROBE_TIMEOUT_MS);
   try {
-    const response = await fetchFn(buildInfoUrl(url), { headers, signal });
+    const response = await fetchFn(buildInfoUrl(url), { headers, signal, redirect: "error" });
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined);
       return undefined;
@@ -394,12 +394,16 @@ async function fallbackReadAndProbeServiceFile(
   }
   if (Buffer.byteLength(raw, "utf8") > MAX_SERVICE_FILE_BYTES) return undefined;
 
-  let parsed: RawServiceRegistration;
+  let rawParsed: unknown;
   try {
-    parsed = JSON.parse(raw) as RawServiceRegistration;
+    rawParsed = JSON.parse(raw);
   } catch {
     return undefined;
   }
+  if (rawParsed === null || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+    return undefined;
+  }
+  const parsed = rawParsed as RawServiceRegistration;
 
   if (typeof parsed.url !== "string" || parsed.url.length === 0) {
     return undefined;
@@ -416,7 +420,9 @@ async function fallbackReadAndProbeServiceFile(
   const url = withoutTrailingSlash(prepared.url);
   await enforceTlsPin(url, config, verifyTlsPin);
   const username = prepared.username ?? config.username;
-  const password = prepared.password ?? parsed.password;
+  const servicePassword =
+    typeof parsed.password === "string" && parsed.password.length > 0 ? parsed.password : undefined;
+  const password = prepared.password ?? servicePassword;
   const headers = buildBasicAuthHeaders(username, password);
   const info = await probeServerInfo(url, headers, fetchFn);
   if (!info) return undefined;

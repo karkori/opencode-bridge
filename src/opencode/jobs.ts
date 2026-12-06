@@ -450,10 +450,10 @@ export async function cascadeAbortSession(
     }
   }
 
-  const directChildren = sessionTree.flatMap((entry) =>
-    entry.depth === 1 && entry.info !== undefined ? [entry.info] : [],
+  const descendants = sessionTree.flatMap((entry) =>
+    entry.depth > 0 && entry.info !== undefined ? [entry.info] : [],
   );
-  for (const child of directChildren) {
+  for (const child of descendants) {
     const childActive = Object.prototype.hasOwnProperty.call(activeMap, child.id);
     if (deriveSessionState(child, childActive) === "running") {
       childSessionIds.add(child.id);

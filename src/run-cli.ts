@@ -17,6 +17,7 @@ import type { CompactDiffSummary, DeniedPermissionRecord } from "./formatters.js
 import { LiveStatusStore } from "./live-status.js";
 import { type Logger, createLogger } from "./logger.js";
 import { OpenCodeBridgeService } from "./opencode-client.js";
+import { redactObjectStrings } from "./secrets.js";
 import type {
   AbortSessionParams,
   AbortSessionResult,
@@ -148,7 +149,12 @@ function readFlagValue(
     return { value: trimmed, nextIndex: index };
   }
   const candidate = argv[index + 1];
-  if (candidate === undefined || candidate.trim().length === 0 || candidate.startsWith("-")) {
+  const allowLeadingDash = flag === "--prompt";
+  if (
+    candidate === undefined ||
+    candidate.trim().length === 0 ||
+    (!allowLeadingDash && candidate.startsWith("-"))
+  ) {
     throw new RunCliArgumentError(
       `Missing value for ${flag}. Pass ${flag} <value> or ${flag}=<value>.`,
     );
@@ -567,9 +573,21 @@ export async function runHeadlessCommand(
       }
     }
 
+    const currentSecrets = (): readonly (string | undefined)[] => {
+      const merged = new Set<string>(secrets);
+      try {
+        for (const secret of backend?.getActiveSecrets?.() ?? []) {
+          if (secret !== undefined && secret.length > 0) merged.add(secret);
+        }
+      } catch {
+        // Best-effort only.
+      }
+      return [...merged];
+    };
+
     status = resolveFinalStatus(result, failure, receivedSignal);
 
-    if (status === "completed" && created !== undefined) {
+    if (created !== undefined) {
       try {
         const statusInfo = await backend?.getSessionStatus?.({
           session_id: created.session_id,
@@ -581,7 +599,7 @@ export async function runHeadlessCommand(
           costUsd = reportedCost;
         }
       } catch {
-        // Cost reporting is optional and must never fail a successful run.
+        // Cost reporting is optional and must never fail a run.
       }
     }
 
@@ -627,12 +645,15 @@ export async function runHeadlessCommand(
       ...(errorText !== undefined ? { error: errorText } : {}),
     };
 
-    const output = parsed.json ? JSON.stringify(summary) : formatHeadlessRunSummary(summary);
+    const finalSecrets = currentSecrets();
+    const output = parsed.json
+      ? JSON.stringify(redactObjectStrings(summary, finalSecrets))
+      : redactSecrets(formatHeadlessRunSummary(summary), finalSecrets);
     try {
-      writeOut(redactSecrets(output, getSecrets()));
+      writeOut(output);
     } catch (error) {
       logger.error("Failed to write the headless run summary", {
-        error: redactSecrets(errorMessage(error), getSecrets()),
+        error: redactSecrets(errorMessage(error), finalSecrets),
       });
       return 1;
     }

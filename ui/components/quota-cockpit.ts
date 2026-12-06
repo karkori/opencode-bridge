@@ -6,7 +6,7 @@ import { showToast } from "./toast";
 export interface QuotaCockpitOptions {
   readonly detail: SessionStatusData;
   readonly modelsData?: ModelsData | null;
-  readonly onCompact?: () => void | Promise<void>;
+  readonly onCompact?: () => boolean | void | Promise<boolean | void>;
 }
 
 function errorMessage(error: unknown): string {
@@ -221,14 +221,19 @@ export function openQuotaCockpit(options: QuotaCockpitOptions): () => void {
     compactStatus.setAttribute("role", "status");
     let compacting = false;
 
-    const runCompact = async (handler: () => void | Promise<void>): Promise<void> => {
+    const runCompact = async (
+      handler: () => boolean | void | Promise<boolean | void>,
+    ): Promise<void> => {
       if (compacting) return;
       compacting = true;
       compactBtn.disabled = true;
       compactBtn.textContent = "Compacting…";
       compactStatus.textContent = "Requesting /compact…";
       try {
-        await Promise.resolve(handler());
+        const outcome = await Promise.resolve(handler());
+        if (outcome === false) {
+          throw new Error("Compact request failed.");
+        }
         compactStatus.textContent = "Compact requested.";
         showToast("Compact requested.", "info");
       } catch (error) {

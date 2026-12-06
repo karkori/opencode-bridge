@@ -16,6 +16,7 @@ import { type BridgeConfig, loadConfig, redactSecrets } from "./config.js";
 import { type DiscoveredEndpoint, discoverOpenCodeEndpoint } from "./discovery.js";
 import type { Logger } from "./logger.js";
 import { resolveDefaultDataDir } from "./preferences.js";
+import { redactObjectStrings } from "./secrets.js";
 import { SERVER_VERSION } from "./server.js";
 
 export type DoctorCheckStatus = "ok" | "warn" | "fail";
@@ -328,7 +329,7 @@ export async function runDoctorDiagnostics(options: DoctorOptions = {}): Promise
   } else {
     const daemonStartedAt = now();
     try {
-      endpoint = await discoverOpenCodeEndpoint(config, silentLogger);
+      endpoint = await discoverOpenCodeEndpoint({ ...config, autoStart: false }, silentLogger);
       if (endpoint.secret !== undefined && endpoint.secret.length > 0) {
         secrets.add(endpoint.secret);
       }
@@ -515,8 +516,8 @@ export async function runDoctorCommand(
 
   const secrets: (string | undefined)[] = [env["OPENCODE_PASSWORD"], options.config?.password];
   const output = json
-    ? JSON.stringify(report, null, 2)
-    : formatDoctorReportLines(report).join("\n");
-  writeOut(redactSecrets(output, secrets));
+    ? JSON.stringify(redactObjectStrings(report, secrets), null, 2)
+    : redactSecrets(formatDoctorReportLines(report).join("\n"), secrets);
+  writeOut(output);
   return report.ok ? 0 : 1;
 }

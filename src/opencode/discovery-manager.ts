@@ -22,14 +22,19 @@ import type { Logger } from "../logger.js";
 export const CONNECTION_ERROR_CODES: ReadonlySet<string> = new Set([
   "ECONNREFUSED",
   "ECONNRESET",
+  "ECONNABORTED",
   "ETIMEDOUT",
   "EPIPE",
   "EAI_AGAIN",
   "ENOTFOUND",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
   "UND_ERR_CONNECT_TIMEOUT",
   "UND_ERR_SOCKET",
   "UND_ERR_HEADERS_TIMEOUT",
   "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_CLOSED",
+  "UND_ERR_DESTROYED",
 ]);
 
 export const MAX_CONNECTION_CAUSE_DEPTH = 4;
@@ -53,6 +58,12 @@ function readCause(value: unknown): unknown {
   return (value as { readonly cause?: unknown }).cause;
 }
 
+function readAggregateErrors(value: unknown): readonly unknown[] | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const errors = (value as { readonly errors?: unknown }).errors;
+  return Array.isArray(errors) ? (errors as readonly unknown[]) : undefined;
+}
+
 function readMessage(value: unknown): string | undefined {
   if (value instanceof Error) return value.message;
   return typeof value === "string" ? value : undefined;
@@ -64,8 +75,9 @@ export interface IsConnectionErrorOptions {
 }
 
 /**
- * Structured connection-error classifier: walks `error.cause` chains and
- * matches `error.code` / `cause.code` against known transport failures.
+ * Structured connection-error classifier: walks `error.cause` chains (and
+ * `AggregateError.errors` on Node 20+ dual-stack connect failures) matching
+ * `error.code` / `cause.code` against known transport failures.
  * Falls back to conservative message checks only when no `code` exists.
  */
 export function isConnectionError(error: unknown, options: IsConnectionErrorOptions = {}): boolean {
@@ -80,6 +92,14 @@ export function isConnectionError(error: unknown, options: IsConnectionErrorOpti
     if (code !== undefined) {
       sawCode = true;
       if (CONNECTION_ERROR_CODES.has(code)) return true;
+    }
+    const aggregate = readAggregateErrors(current);
+    if (aggregate !== undefined && depth < maxDepth) {
+      for (const nested of aggregate) {
+        if (isConnectionError(nested, { maxCauseDepth: maxDepth - depth - 1 })) {
+          return true;
+        }
+      }
     }
     const message = readMessage(current);
     if (message !== undefined) messages.push(message);

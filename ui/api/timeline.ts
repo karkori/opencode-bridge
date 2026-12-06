@@ -15,13 +15,13 @@ interface TimelinePayload {
   has_more: boolean;
 }
 
-let timelineRequestGeneration = 0;
+let headRequestGeneration = 0;
+let olderRequestGeneration = 0;
 
 export async function loadTimeline(
   sessionId: string,
   opts: { readonly older?: boolean } = {},
 ): Promise<void> {
-  const requestGeneration = ++timelineRequestGeneration;
   const older = opts.older === true;
   const current = state.timeline?.session_id === sessionId ? state.timeline : null;
   if (older) {
@@ -29,6 +29,12 @@ export async function loadTimeline(
     current.loading_older = true;
     requestRender();
   }
+
+  const requestGeneration = older ? ++olderRequestGeneration : ++headRequestGeneration;
+  const isCurrentRequest = (): boolean =>
+    (older
+      ? requestGeneration === olderRequestGeneration
+      : requestGeneration === headRequestGeneration) && state.selectedSessionId === sessionId;
 
   try {
     const args: Record<string, unknown> = {
@@ -43,13 +49,16 @@ export async function loadTimeline(
       name: "opencode_session_timeline",
       arguments: args,
     });
-    if (requestGeneration !== timelineRequestGeneration || state.selectedSessionId !== sessionId) {
+    if (!isCurrentRequest()) {
       return;
     }
 
     const err = extractError(res);
     if (err || !res.structuredContent) {
-      if (current) current.loading_older = false;
+      if (older && state.timeline?.session_id === sessionId) {
+        state.timeline.loading_older = false;
+        requestRender();
+      }
       return;
     }
 
@@ -86,7 +95,7 @@ export async function loadTimeline(
             ? { next_cursor: payload.next_cursor }
             : {}),
         has_more: preservedOlder.length > 0 ? prev.has_more : payload.has_more,
-        loading_older: false,
+        loading_older: prev.loading_older,
       };
     } else {
       state.timeline = {
@@ -98,11 +107,9 @@ export async function loadTimeline(
       };
     }
   } catch {
-    if (
-      requestGeneration === timelineRequestGeneration &&
-      state.timeline?.session_id === sessionId
-    ) {
+    if (isCurrentRequest() && state.timeline?.session_id === sessionId) {
       state.timeline.loading_older = false;
+      requestRender();
     }
   }
 }

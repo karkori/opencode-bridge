@@ -6,7 +6,7 @@ import { showToast } from "./toast";
 export interface DiffReviewDrawerOptions {
   readonly sessionId: string;
   readonly diff: CompactDiffSummary;
-  readonly onRevert?: () => void | Promise<void>;
+  readonly onRevert?: () => boolean | void | Promise<boolean | void>;
 }
 
 interface DirectoryGroup {
@@ -310,7 +310,7 @@ export function openDiffReviewDrawer(options: DiffReviewDrawerOptions): () => vo
   };
 
   const revert = async (
-    handler: () => void | Promise<void>,
+    handler: () => boolean | void | Promise<boolean | void>,
     confirmBtn: HTMLButtonElement,
     cancelBtn: HTMLButtonElement,
   ): Promise<void> => {
@@ -320,7 +320,10 @@ export function openDiffReviewDrawer(options: DiffReviewDrawerOptions): () => vo
     cancelBtn.disabled = true;
     confirmBtn.textContent = "Reverting…";
     try {
-      await Promise.resolve(handler());
+      const outcome = await Promise.resolve(handler());
+      if (outcome === false) {
+        throw new Error("Revert failed.");
+      }
       showToast("Revert requested.", "info");
       close();
     } catch (error) {

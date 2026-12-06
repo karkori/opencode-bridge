@@ -1,6 +1,6 @@
 import { dirname } from "node:path";
 import type { JobInfo, OpenCodeClient } from "@opencode/client";
-import type { BridgeConfig, PermissionMode } from "./config.js";
+import { type BridgeConfig, type PermissionMode, redactSecrets } from "./config.js";
 import {
   type CompactSessionSummary,
   deriveSessionState,
@@ -148,6 +148,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
       getSecrets: () => this.getActiveSecrets(),
       pollIntervalMs: this.pollIntervalMs,
       bgHandoffGraceMs: this.bgHandoffGraceMs,
+      abortSettleMs: this.abortSettleMs,
       ...(this.liveStatus !== undefined
         ? {
             onMilestone: (milestone: MilestoneSnapshot) => this.recordLiveMilestone(milestone),
@@ -451,6 +452,8 @@ export class OpenCodeBridgeService implements BridgeBackend {
             client,
             {
               cwd: baseCwd,
+              allowedRoots: this.config.allowedRoots,
+              permissionMode: effectiveMode,
               ...(request.name !== undefined ? { name: request.name } : {}),
               ...(request.branch !== undefined ? { branch: request.branch } : {}),
               ...(request.start_command !== undefined
@@ -459,21 +462,38 @@ export class OpenCodeBridgeService implements BridgeBackend {
             },
             this.getActiveSecrets(),
           );
-          targetCwd = await resolveAndValidateCwd(worktree.directory, {
-            allowedRoots: this.config.allowedRoots,
-          });
+          targetCwd = worktree.directory;
           worktreeDirectory = targetCwd;
         }
 
-        const created = await client.session.create({
-          ...(explicitTitle !== undefined ? { title: explicitTitle } : {}),
-          location: { directory: targetCwd },
-          permissions,
-          ...(parsedModel !== undefined ? { model: parsedModel } : {}),
-          ...(effectiveAgent !== undefined ? { agent: effectiveAgent } : {}),
-        });
+        let created;
+        try {
+          created = await client.session.create({
+            ...(explicitTitle !== undefined ? { title: explicitTitle } : {}),
+            location: { directory: targetCwd },
+            permissions,
+            ...(parsedModel !== undefined ? { model: parsedModel } : {}),
+            ...(effectiveAgent !== undefined ? { agent: effectiveAgent } : {}),
+          });
+        } catch (error) {
+          if (worktreeDirectory !== undefined) {
+            await removeWorktreeForCwd(
+              client,
+              {
+                cwd: baseCwd,
+                directory: worktreeDirectory,
+                force: true,
+                allowedRoots: this.config.allowedRoots,
+                permissionMode: effectiveMode,
+              },
+              this.getActiveSecrets(),
+            ).catch(() => undefined);
+          }
+          throw error;
+        }
 
         this.sessionModes.set(created.id, effectiveMode);
+        this.liveTitles.set(created.id, created.title ?? explicitTitle ?? "(auto-titled)");
         this.logger.info("Created persistent OpenCode session", {
           session_id: created.id,
           cwd: created.location.directory,
@@ -484,12 +504,17 @@ export class OpenCodeBridgeService implements BridgeBackend {
         const modelStr = formatModelRef(created.model);
         return {
           session_id: created.id,
-          title: created.title ?? explicitTitle ?? "(auto-titled)",
-          cwd: created.location.directory,
+          title: redactSecrets(
+            created.title ?? explicitTitle ?? "(auto-titled)",
+            this.getActiveSecrets(),
+          ),
+          cwd: redactSecrets(created.location.directory, this.getActiveSecrets()),
           ...(modelStr !== undefined ? { model: modelStr } : {}),
           ...(created.agent !== undefined ? { agent: created.agent } : {}),
           permission_mode: effectiveMode,
-          ...(worktreeDirectory !== undefined ? { worktree_directory: worktreeDirectory } : {}),
+          ...(worktreeDirectory !== undefined
+            ? { worktree_directory: redactSecrets(worktreeDirectory, this.getActiveSecrets()) }
+            : {}),
         };
       },
       { retryOnConnectionError: false },
@@ -506,20 +531,20 @@ export class OpenCodeBridgeService implements BridgeBackend {
       throw new Error("prompt must be non-empty.");
     }
 
-    // Serialize every prompt turn for this session: two concurrent
-    // `opencode_prompt` calls must never interleave `switchModel`/`switchAgent`
-    // pre-flight or cross-wire their waiters. Different sessions stay parallel.
-    return this.promptQueue.enqueue(sessionID, async () => {
-      const wait = params.wait ?? true;
-      const timeoutMs = params.timeout_ms ?? this.config.promptTimeoutMs;
-      const includeDiff = params.include_diff ?? true;
+    const wait = params.wait ?? true;
+    const timeoutMs = params.timeout_ms ?? this.config.promptTimeoutMs;
+    const includeDiff = params.include_diff ?? true;
 
-      let parsedModel: ParsedModelRef | undefined;
-      if (params.model !== undefined && params.model.trim().length > 0) {
-        parsedModel = parseModelSpec(params.model);
-        assertModelAllowed(formatModelRef(parsedModel) ?? params.model, this.config);
+    let parsedModel: ParsedModelRef | undefined;
+    if (params.model !== undefined && params.model.trim().length > 0) {
+      parsedModel = parseModelSpec(params.model);
+      assertModelAllowed(formatModelRef(parsedModel) ?? params.model, this.config);
+    }
+
+    const executePreFlight = async () => {
+      if (hooks.signal?.aborted) {
+        return { cancelled: true as const };
       }
-
       // Only idempotent pre-flight runs inside withClient so a transient error after
       // enqueuing session.prompt() never retries and duplicates the prompt.
       const { client, existing } = await this.withClient(async (c) => {
@@ -553,45 +578,80 @@ export class OpenCodeBridgeService implements BridgeBackend {
         includeDiff,
         effectiveMode,
         hooks,
+        sessionCwd: existing.location.directory,
+        allowedRoots: this.config.allowedRoots,
         ...(requestID !== undefined && requestID.length > 0 ? { promptId: requestID } : {}),
         ...(params.delivery !== undefined ? { delivery: params.delivery } : {}),
         ...(params.attachments !== undefined ? { attachments: params.attachments } : {}),
         ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
       };
 
-      if (!wait) {
-        // Same input builder as the blocking path: idempotency id, delivery and
-        // structured attachments must never diverge between modes.
-        await client.session.prompt(buildSessionPromptInput(enqueueOptions));
-        await this.upsertLiveEntry({
-          session_id: sessionID,
-          title: this.liveTitles.get(sessionID) ?? "(untitled)",
-          status: "running",
-          phase: "planning",
-          latest_milestone: "Prompt enqueued",
-          updated_at: new Date().toISOString(),
-        });
-        const modelStr = formatModelRef(parsedModel ?? existing.model);
-        const watchHint = this.buildWatchCommandHint(sessionID);
-        const costHint =
-          maxCostUsd !== undefined
-            ? " max_cost_usd is only enforced while waiting; call opencode_session_status with wait_ms to arm it."
-            : "";
-        const note =
-          watchHint.length > 0
-            ? `Prompt enqueued asynchronously (wait=false).${watchHint} (or call opencode_session_status / opencode_abort).${costHint}`
-            : `Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.${costHint}`;
+      return { cancelled: false as const, client, existing, enqueueOptions, maxCostUsd };
+    };
+
+    // Serialize pre-flight + non-blocking enqueue per session so concurrent
+    // calls never interleave switchModel/switchAgent. Keep blocking waits
+    // outside the lock (and let delivery="steer" bypass a waiting turn) so
+    // steering an active turn never deadlocks behind a 5-minute wait.
+    const runTurn = async (): Promise<PromptSessionResult> => {
+      const prepared = await this.promptQueue.enqueue(sessionID, async () => {
+        const pre = await executePreFlight();
+        if (pre.cancelled) return pre;
+        if (!wait) {
+          await pre.client.session.prompt(buildSessionPromptInput(pre.enqueueOptions));
+          await this.upsertLiveEntry({
+            session_id: sessionID,
+            title: this.liveTitles.get(sessionID) ?? "(untitled)",
+            status: "running",
+            phase: "planning",
+            latest_milestone: "Prompt enqueued",
+            updated_at: new Date().toISOString(),
+          });
+          const modelStr = formatModelRef(parsedModel ?? pre.existing.model);
+          const watchHint = this.buildWatchCommandHint(sessionID);
+          const costHint =
+            pre.maxCostUsd !== undefined
+              ? " max_cost_usd is only enforced while waiting (wait: true)."
+              : "";
+          const note =
+            watchHint.length > 0
+              ? `Prompt enqueued asynchronously (wait=false).${watchHint} (or call opencode_session_status / opencode_abort).${costHint}`
+              : `Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.${costHint}`;
+          return {
+            cancelled: false as const,
+            asyncResult: {
+              session_id: sessionID,
+              status: "running" as const,
+              ...(modelStr !== undefined ? { model: modelStr } : {}),
+              ...((params.agent ?? pre.existing.agent)
+                ? { agent: params.agent ?? pre.existing.agent }
+                : {}),
+              note,
+            },
+          };
+        }
+        return pre;
+      });
+
+      if (prepared.cancelled) {
         return {
           session_id: sessionID,
-          status: "running",
-          ...(modelStr !== undefined ? { model: modelStr } : {}),
-          ...((params.agent ?? existing.agent) ? { agent: params.agent ?? existing.agent } : {}),
-          note,
+          status: "cancelled",
+          note: "Request cancelled before prompt was sent.",
         };
       }
+      if ("asyncResult" in prepared) {
+        return prepared.asyncResult;
+      }
 
-      return enqueueAndWaitForPrompt(client, enqueueOptions, this.getWaiterDeps());
-    });
+      return enqueueAndWaitForPrompt(
+        prepared.client,
+        prepared.enqueueOptions,
+        this.getWaiterDeps(),
+      );
+    };
+
+    return runTurn();
   }
 
   async getSessionStatus(
@@ -695,10 +755,11 @@ export class OpenCodeBridgeService implements BridgeBackend {
       }
       const attachLive = status === "running" ? liveEntry : undefined;
 
+      const activeSecrets = this.getActiveSecrets();
       return {
         session_id: sessionInfo.id,
-        title: sessionInfo.title?.trim() || "(untitled)",
-        cwd: sessionInfo.location.directory,
+        title: redactSecrets(sessionInfo.title?.trim() || "(untitled)", activeSecrets),
+        cwd: redactSecrets(sessionInfo.location.directory, activeSecrets),
         status,
         ...(attachLive !== undefined
           ? {
@@ -714,8 +775,8 @@ export class OpenCodeBridgeService implements BridgeBackend {
         updated_at: toIsoTimestamp(sessionInfo.time.updated),
         pending_permissions: pendingPermissions.map((p) => ({
           id: p.id,
-          action: p.action,
-          resources: p.resources,
+          action: redactSecrets(p.action, activeSecrets),
+          resources: p.resources.map((resource) => redactSecrets(resource, activeSecrets)),
         })),
         ...(activeBackgroundJobs.length > 0
           ? { active_background_jobs: activeBackgroundJobs }
@@ -779,7 +840,20 @@ export class OpenCodeBridgeService implements BridgeBackend {
 
   async abortSession(params: AbortSessionParams): Promise<AbortSessionResult> {
     const sessionID = assertValidSessionId(params.session_id);
-    return this.withClient((client) => cascadeAbortSession(client, sessionID, this.abortSettleMs));
+    const result = await this.withClient((client) =>
+      cascadeAbortSession(client, sessionID, this.abortSettleMs),
+    );
+    const nowIso = new Date().toISOString();
+    await this.upsertLiveEntry({
+      session_id: sessionID,
+      title: this.liveTitles.get(sessionID) ?? "(untitled)",
+      status: "interrupted",
+      phase: "interrupted",
+      latest_milestone: "Aborted",
+      updated_at: nowIso,
+      completed_at: nowIso,
+    });
+    return result;
   }
 
   async summarizeSession(params: SummarizeSessionParams): Promise<SummarizeSessionResult> {
@@ -814,6 +888,10 @@ export class OpenCodeBridgeService implements BridgeBackend {
     if (requestID.length === 0) {
       throw new Error("request_id must be non-empty.");
     }
+    const effectiveMode = this.sessionModes.get(sessionID) ?? this.config.permissionMode;
+    if (params.decision === "once" && effectiveMode === "readonly") {
+      throw new Error("Approving permission requests is blocked in readonly permission mode.");
+    }
     await this.withClient((client) =>
       client.permission.reply({
         sessionID,
@@ -843,6 +921,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
     await this.withClient((client) => client.session.update({ sessionID, title }), {
       retryOnConnectionError: false,
     });
+    this.liveTitles.set(sessionID, title);
     return { session_id: sessionID, title };
   }
 
@@ -866,6 +945,8 @@ export class OpenCodeBridgeService implements BridgeBackend {
       retryOnConnectionError: false,
     });
     this.sessionModes.delete(sessionID);
+    this.liveTitles.delete(sessionID);
+    await this.liveStatus?.remove(sessionID).catch(() => undefined);
     return { session_id: sessionID, deleted: true };
   }
 
@@ -898,12 +979,17 @@ export class OpenCodeBridgeService implements BridgeBackend {
     if (messageID.length === 0) {
       throw new Error("message_id must be non-empty.");
     }
+    const revertFiles = params.files ?? true;
+    const effectiveMode = this.sessionModes.get(sessionID) ?? this.config.permissionMode;
+    if (revertFiles && effectiveMode === "readonly") {
+      throw new Error("Reverting workspace files is blocked in readonly permission mode.");
+    }
     return this.withClient(
       async (client) => {
         const staged = await client.session.revert.stage({
           sessionID,
           messageID,
-          files: params.files ?? true,
+          files: revertFiles,
         });
         await client.session.revert.commit({ sessionID });
         return {
@@ -960,7 +1046,10 @@ export class OpenCodeBridgeService implements BridgeBackend {
   }): Promise<ExportSessionResult> {
     const sessionID = assertValidSessionId(params.session_id);
     return this.withClient((client) =>
-      exportSessionMarkdown(client, sessionID, this.getActiveSecrets(), params.save_to_file),
+      exportSessionMarkdown(client, sessionID, this.getActiveSecrets(), params.save_to_file, {
+        allowedRoots: this.config.allowedRoots,
+        permissionMode: this.config.permissionMode,
+      }),
     );
   }
 
@@ -1006,6 +1095,8 @@ export class OpenCodeBridgeService implements BridgeBackend {
           client,
           {
             cwd,
+            allowedRoots: this.config.allowedRoots,
+            permissionMode: this.config.permissionMode,
             ...(params.name !== undefined ? { name: params.name } : {}),
             ...(params.branch !== undefined ? { branch: params.branch } : {}),
             ...(params.start_command !== undefined ? { startCommand: params.start_command } : {}),
@@ -1031,6 +1122,8 @@ export class OpenCodeBridgeService implements BridgeBackend {
           {
             cwd,
             directory: params.directory,
+            allowedRoots: this.config.allowedRoots,
+            permissionMode: this.config.permissionMode,
             ...(params.force !== undefined ? { force: params.force } : {}),
           },
           this.getActiveSecrets(),
@@ -1061,15 +1154,22 @@ export class OpenCodeBridgeService implements BridgeBackend {
       params.cwd !== undefined && params.cwd.trim().length > 0
         ? await resolveAndValidateCwd(params.cwd, { allowedRoots: this.config.allowedRoots })
         : undefined;
-    return this.withClient(
+    const imported = await this.withClient(
       (client) =>
         importSessionTransfer(
           client,
-          { data: params.data, ...(cwd !== undefined ? { cwd } : {}) },
+          {
+            data: params.data,
+            allowedRoots: this.config.allowedRoots,
+            permissionMode: this.config.permissionMode,
+            ...(cwd !== undefined ? { cwd } : {}),
+          },
           this.getActiveSecrets(),
         ),
       { retryOnConnectionError: false },
     );
+    this.sessionModes.set(imported.session_id, this.config.permissionMode);
+    return imported;
   }
 
   async listWorkspaceCommands(params: {
@@ -1115,18 +1215,20 @@ export class OpenCodeBridgeService implements BridgeBackend {
     readonly arguments?: string | readonly string[];
   }): Promise<SessionCommandRunResult> {
     const sessionID = assertValidSessionId(params.session_id);
-    return this.withClient(
-      (client) =>
-        runCommandInSession(
-          client,
-          {
-            sessionID,
-            command: params.command,
-            ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
-          },
-          this.getActiveSecrets(),
-        ),
-      { retryOnConnectionError: false },
+    return this.promptQueue.enqueue(sessionID, () =>
+      this.withClient(
+        (client) =>
+          runCommandInSession(
+            client,
+            {
+              sessionID,
+              command: params.command,
+              ...(params.arguments !== undefined ? { arguments: params.arguments } : {}),
+            },
+            this.getActiveSecrets(),
+          ),
+        { retryOnConnectionError: false },
+      ),
     );
   }
 

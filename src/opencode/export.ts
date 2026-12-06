@@ -1,4 +1,5 @@
-import { mkdir, realpath, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import path from "node:path";
 import type {
   ExperimentalSessionImportInput,
@@ -6,9 +7,15 @@ import type {
   SessionInfo,
   SessionMessageInfo,
 } from "@opencode/client";
-import { redactSecrets } from "../config.js";
+import { type PermissionMode, redactSecrets } from "../config.js";
 import { formatCompactMessages } from "../formatters.js";
-import { assertValidSessionId, formatModelRef, resolveAndValidateCwd } from "../security.js";
+import {
+  assertValidSessionId,
+  buildSessionPermissions,
+  formatModelRef,
+  isSensitiveResourcePath,
+  resolveAndValidateCwd,
+} from "../security.js";
 import type { ExportSessionResult } from "./types.js";
 
 const EXPORT_MAX_MESSAGE_CHARS = 32_000;
@@ -26,6 +33,8 @@ const SAFE_EXPORT_FILE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 export interface ExportSessionOptions {
   /** Maximum characters returned in `markdown` (clamped to 1..1,000,000). Defaults to 100k. */
   readonly maxPreviewChars?: number;
+  readonly allowedRoots?: readonly string[];
+  readonly permissionMode?: PermissionMode;
 }
 
 function formatRoleHeading(role: string): string {
@@ -279,10 +288,41 @@ export async function exportSessionMarkdown(
   const fullMarkdown = redactSecrets(lines.join("\n"), secrets);
   let savedPath: string | undefined;
   if (saveToFile) {
-    const exportsDir = await resolveExportDirectory(info.location.directory);
+    if (options.permissionMode === "readonly") {
+      throw new Error("Saving session exports to disk is blocked in readonly permission mode.");
+    }
+    const workspaceDir =
+      options.allowedRoots !== undefined && options.allowedRoots.length > 0
+        ? await resolveAndValidateCwd(info.location.directory, {
+            allowedRoots: options.allowedRoots,
+          })
+        : info.location.directory;
+    const exportsDir = await resolveExportDirectory(workspaceDir);
     const fileName = `opencode-${sanitizeExportFileId(info.id)}.md`;
     savedPath = path.join(exportsDir, fileName);
-    await writeFile(savedPath, fullMarkdown, { encoding: "utf8", mode: 0o600 });
+    try {
+      const existing = await lstat(savedPath);
+      if (existing.isSymbolicLink() || !existing.isFile()) {
+        throw new Error(
+          `Refusing to export: target path ${savedPath} is a symlink or non-regular file.`,
+        );
+      }
+    } catch (error) {
+      if ((error as { code?: unknown })?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+    const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+    const handle = await open(
+      savedPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | noFollow,
+      0o600,
+    );
+    try {
+      await handle.writeFile(fullMarkdown, "utf8");
+    } finally {
+      await handle.close();
+    }
   }
 
   const markdown = boundMarkdownPreview(
@@ -296,7 +336,7 @@ export async function exportSessionMarkdown(
     title: redactSecrets(title, secrets),
     message_count: compact.length,
     markdown,
-    ...(savedPath !== undefined ? { saved_path: savedPath } : {}),
+    ...(savedPath !== undefined ? { saved_path: redactSecrets(savedPath, secrets) } : {}),
   };
 }
 
@@ -304,6 +344,11 @@ export async function exportSessionMarkdown(
 export const IMPORT_MAX_TRANSFER_CHARS = 32 * 1024 * 1024;
 /** Depth guard for defensive deep redaction of caller-supplied JSON. */
 const IMPORT_MAX_REDACTION_DEPTH = 64;
+const FORBIDDEN_IMPORT_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
 
 /** Minimal structural shape accepted by `experimental.session.import`. */
 export interface SessionTransferPayload {
@@ -315,6 +360,8 @@ export interface ImportSessionTransferInput {
   readonly data: SessionTransferPayload;
   /** Optional target workspace directory for the imported session. */
   readonly cwd?: string;
+  readonly allowedRoots?: readonly string[];
+  readonly permissionMode?: PermissionMode;
 }
 
 export interface ImportedSessionTransfer {
@@ -338,7 +385,8 @@ function asErrorMessage(error: unknown): string {
 
 /**
  * Redacts every string leaf in a transfer payload without touching its shape.
- * Depth-bounded so a hostile payload cannot exhaust the stack.
+ * Depth-bounded and fail-closed so a hostile deeply-nested payload cannot
+ * smuggle unredacted secrets past the depth cap.
  */
 function redactTransferValue(
   value: unknown,
@@ -350,7 +398,9 @@ function redactTransferValue(
     return { value: redacted, redacted: redacted !== value };
   }
   if (depth >= IMPORT_MAX_REDACTION_DEPTH) {
-    return { value, redacted: false };
+    throw new Error(
+      `Session transfer payload exceeds maximum nesting depth (${IMPORT_MAX_REDACTION_DEPTH}).`,
+    );
   }
   if (Array.isArray(value)) {
     let changed = false;
@@ -365,6 +415,7 @@ function redactTransferValue(
     let changed = false;
     const next: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (FORBIDDEN_IMPORT_KEYS.has(key)) continue;
       const result = redactTransferValue(item, secrets, depth + 1);
       if (result.redacted) changed = true;
       next[key] = result.value;
@@ -407,9 +458,10 @@ async function runSessionImport(
  * `exportSessionMarkdown`'s experimental export) through `session.import`.
  *
  * Safety:
- * - Rejects payloads above `IMPORT_MAX_TRANSFER_CHARS`.
+ * - Rejects payloads above `IMPORT_MAX_TRANSFER_CHARS` or depth `IMPORT_MAX_REDACTION_DEPTH`.
  * - Deep-redacts every string leaf before the daemon sees it.
- * - Optionally validates + pins the destination workspace via `cwd`.
+ * - Enforces `allowedRoots` and overwrites `info.permissions` with the bridge's
+ *   deterministic headless permission ruleset.
  */
 export async function importSessionTransfer(
   client: OpenCodeClient,
@@ -435,17 +487,40 @@ export async function importSessionTransfer(
     );
   }
 
+  const allowedRoots = input.allowedRoots ?? [];
   const targetCwd = input.cwd?.trim();
-  const location =
-    targetCwd !== undefined && targetCwd.length > 0
-      ? { directory: await resolveAndValidateCwd(targetCwd) }
+  const embeddedDir =
+    typeof (info as { location?: { directory?: unknown } }).location?.directory === "string"
+      ? (info as { location: { directory: string } }).location.directory.trim()
       : undefined;
+
+  if (embeddedDir !== undefined && embeddedDir.length > 0 && isSensitiveResourcePath(embeddedDir)) {
+    throw new Error(`Refusing to import session targeting sensitive directory: ${embeddedDir}`);
+  }
+
+  let location: { directory: string } | undefined;
+  if (targetCwd !== undefined && targetCwd.length > 0) {
+    location = { directory: await resolveAndValidateCwd(targetCwd, { allowedRoots }) };
+  } else if (allowedRoots.length > 0) {
+    if (embeddedDir === undefined || embeddedDir.length === 0) {
+      throw new Error(
+        "Session import requires a valid workspace directory when OPENCODE_ALLOWED_ROOTS is configured.",
+      );
+    }
+    location = { directory: await resolveAndValidateCwd(embeddedDir, { allowedRoots }) };
+  }
 
   const redacted = redactTransferValue({ info, messages: data.messages }, secrets);
   const payload = redacted.value as SessionTransferPayload;
+  const effectivePermissions = buildSessionPermissions(input.permissionMode ?? "safe");
+  const safeInfo = {
+    ...payload.info,
+    permissions: effectivePermissions,
+  } as ExperimentalSessionImportInput["info"];
+
   const importInput: ExperimentalSessionImportInput = {
     ...(location !== undefined ? { location } : {}),
-    info: payload.info,
+    info: safeInfo,
     messages: payload.messages,
   };
 

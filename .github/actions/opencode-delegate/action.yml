@@ -117,16 +117,18 @@ runs:
 
         if [[ -s "${result_path}" ]]; then
           node - "${result_path}" <<'NODE'
+        const crypto = require("node:crypto");
         const fs = require("node:fs");
         const resultPath = process.argv[2];
         try {
           const raw = fs.readFileSync(resultPath, "utf8").trim();
           const parsed = JSON.parse(raw);
           const status = typeof parsed.status === "string" ? parsed.status : "failed";
+          const delimiter = `OPENCODE_RESULT_${crypto.randomBytes(16).toString("hex")}`;
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `status=${status}\n`);
           fs.appendFileSync(
             process.env.GITHUB_OUTPUT,
-            `result_json<<OPENCODE_RESULT_EOF\n${raw}\nOPENCODE_RESULT_EOF\n`,
+            `result_json<<${delimiter}\n${raw}\n${delimiter}\n`,
           );
         } catch (error) {
           console.error(`Could not parse the OpenCode Bridge result: ${error}`);

@@ -117,7 +117,11 @@ async function readPanelIntegrityManifest(
 /** Verifies loaded panel HTML against an already parsed integrity manifest. */
 export function verifyPanelHtmlIntegrity(html: string, manifest: PanelIntegrityManifest): void {
   const declared = manifest.files[PANEL_HTML_MANIFEST_KEY];
-  if (declared === undefined) return;
+  if (declared === undefined) {
+    throw new PanelIntegrityError(
+      `Refusing to serve panel.html: integrity manifest is missing required "${PANEL_HTML_MANIFEST_KEY}" digest.`,
+    );
+  }
 
   const expected = normalizeSha256Hex(declared);
   if (expected === undefined) {

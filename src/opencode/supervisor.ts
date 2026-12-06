@@ -467,10 +467,11 @@ function createPermissionResolver(
 
     if (verdict.decision === "reject" && !deniedIds.has(requestID)) {
       deniedIds.add(requestID);
+      const secrets = deps.getSecrets();
       const record: DeniedPermissionRecord = {
-        action: request.action,
-        resources: [...request.resources],
-        reason: verdict.reason,
+        action: redactSecrets(request.action, secrets),
+        resources: request.resources.map((resource) => redactSecrets(resource, secrets)),
+        reason: redactSecrets(verdict.reason, secrets),
       };
       watch.deniedPermissions.push(record);
       if (onPermissionDenied !== undefined) {
@@ -667,18 +668,27 @@ class SessionWatch {
   async recordJobs(jobs: readonly ActiveBackgroundJob[]): Promise<void> {
     this.latestActiveJobs = [...jobs];
     this.jobsById.clear();
+    const activeChildIds = new Set<string>();
     for (const job of jobs) {
       this.jobsById.set(job.id, job);
       if (job.child_session_id !== undefined) {
+        activeChildIds.add(job.child_session_id);
         this.knownChildSessionIds.add(job.child_session_id);
+      }
+    }
+    // Prune completed child session IDs so long-running sessions don't amplify polling O(N).
+    for (const known of this.knownChildSessionIds) {
+      if (!activeChildIds.has(known)) {
+        this.knownChildSessionIds.delete(known);
       }
     }
 
     if (jobs.length > 0) {
-      const firstWave = !this.sawBackgroundJobs;
+      const needsAssistantAnchor =
+        !this.sawBackgroundJobs || this.lastAssistantIdAtBgStart === undefined;
       this.sawBackgroundJobs = true;
       this.backgroundJobsClearedAt = undefined;
-      if (firstWave) {
+      if (needsAssistantAnchor) {
         const snapshot = await this.client.message
           .list({ sessionID: this.sessionID, limit: 6, order: "desc" })
           .catch(() => ({ data: [] }));
@@ -953,7 +963,7 @@ async function dispatchEventToWatch(
     const info = asRecord(data?.info);
     if (info === undefined) return;
     const jobSessionID = readString(info, "sessionID");
-    if (jobSessionID !== undefined && jobSessionID !== watch.sessionID) return;
+    if (jobSessionID !== undefined && !watch.isTrackedSession(jobSessionID)) return;
     if (readString(info, "id") === undefined || readString(info, "status") === undefined) return;
     watch.recordJobUpdate(info as unknown as JobInfo);
     await emitMilestone(state, watch, event, invokeMilestoneCallback);
@@ -970,7 +980,18 @@ async function dispatchEventToWatch(
     return;
   }
 
+  if (type === "session.execution.started") {
+    watch.sawRunningOrEnqueued = true;
+    watch.resumeWatching();
+    await emitMilestone(state, watch, event, invokeMilestoneCallback);
+    return;
+  }
+
   if (!watch.sawRunningOrEnqueued) return;
+
+  // Once the cost guardrail has triggered cascadeAbortSession, it exclusively
+  // owns settling the watch with its budget-exceeded error message.
+  if (watch.costLimitExceeded) return;
 
   if (type === "session.idle" || type === "session.execution.succeeded") {
     // Terminal milestone emission is owned by settleWatch, and only after the
@@ -1242,7 +1263,14 @@ async function pollWatch(
     const prefix = watch.requireTurnAssistant
       ? `OpenCode session ${watch.sessionID} still running`
       : `Waiting for OpenCode session ${watch.sessionID}`;
-    await state.hooks.onProgress(tick, `${prefix}${bgHint} (${elapsedSec}s elapsed)…`);
+    try {
+      await state.hooks.onProgress(tick, `${prefix}${bgHint} (${elapsedSec}s elapsed)…`);
+    } catch (error) {
+      state.deps.logger.warn("onProgress callback failed during supervisor poll", {
+        session_id: watch.sessionID,
+        error: safeError(error, state.deps.getSecrets()),
+      });
+    }
   }
 
   if (isStillActive) {
@@ -1262,6 +1290,7 @@ async function pollWatch(
 
   watch.recordCost(sessionSnapshot.cost);
   if (await enforceCostBudget(state, watch)) return;
+  if (watch.costLimitExceeded) return;
 
   if (deriveSessionState(sessionSnapshot, false, false) === "running") {
     watch.resumeWatching();
@@ -1284,7 +1313,16 @@ async function pollWatch(
     return;
   }
 
+  if (sessionSnapshot.outcome === "interrupted") {
+    await settleWatch(state, watch, "interrupted");
+    return;
+  }
+
   if (!watch.requireTurnAssistant && newestAssistant === undefined) {
+    if (sessionSnapshot.outcome === "failed") {
+      await settleWatch(state, watch, "failed");
+      return;
+    }
     await settleWatch(state, watch, "completed");
     return;
   }
@@ -1302,6 +1340,12 @@ async function pollWatch(
     } else {
       await settleWatch(state, watch, "completed");
     }
+  } else if (sessionSnapshot.outcome === "failed") {
+    const executionError =
+      newestAssistant?.error !== undefined
+        ? redactSecrets(newestAssistant.error.message, state.deps.getSecrets())
+        : undefined;
+    await settleWatch(state, watch, "failed", executionError);
   }
 }
 
@@ -1475,15 +1519,15 @@ async function runSupervisor(options: InternalRunOptions): Promise<SuperviseSess
       clearTimeout(connectGraceHandle);
 
       if (!controller.signal.aborted) {
+        const primaryWatch = watches[0];
+        primaryWatch.sawRunningOrEnqueued = true;
         const enqueued = await options.onEnqueued(controller.signal, resolveConnected);
         if ("cancelledBeforeSend" in enqueued) {
           state.cancelled = true;
           watches.forEach((watch) => watch.markCancelled());
           controller.abort();
         } else {
-          const primaryWatch = watches[0];
           primaryWatch.promptEnqueuedAt = enqueued.promptEnqueuedAt;
-          primaryWatch.sawRunningOrEnqueued = true;
         }
       }
     } else {

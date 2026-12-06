@@ -9,6 +9,7 @@ import type {
 import { OpenCode } from "@opencode/client";
 import { type BridgeConfig, type PermissionMode, loadConfig, redactSecrets } from "./config.js";
 import { discoverOpenCodeEndpoint } from "./discovery.js";
+import { redactObjectStrings } from "./secrets.js";
 import {
   type CompactDiffSummary,
   type DeniedPermissionRecord,
@@ -643,7 +644,7 @@ async function executeWatch(
   };
 
   if (options.json) {
-    writeOut(redactSecrets(JSON.stringify(summary), getSecrets()));
+    writeOut(JSON.stringify(redactObjectStrings(summary, getSecrets())));
   } else {
     writeOut(formatWatchSummaryText(summary, getSecrets()));
   }

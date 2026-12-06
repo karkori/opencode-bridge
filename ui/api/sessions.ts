@@ -45,15 +45,72 @@ let listLoadingGeneration: number | null = null;
  * `include_diff: true` + timeline refresh when this signature moved.
  */
 export function sessionDetailSignature(
-  detail: Pick<SessionStatusData, "updated_at" | "status"> | null | undefined,
+  detail:
+    | Pick<
+        SessionStatusData,
+        | "updated_at"
+        | "status"
+        | "pending_permissions"
+        | "active_background_jobs"
+        | "live_phase"
+        | "latest_milestone"
+        | "todos"
+        | "queued_inbox_count"
+        | "pending_forms_count"
+      >
+    | null
+    | undefined,
 ): string | null {
   if (!detail) return null;
-  return `${detail.status}\u0000${detail.updated_at}`;
+  const perms = (detail.pending_permissions ?? []).map((p) => p.id).join(",");
+  const jobs = (detail.active_background_jobs ?? [])
+    .map((j) => `${j.id}:${j.status}:${j.current_activity ?? ""}`)
+    .join(",");
+  const todos = (detail.todos ?? []).map((t) => `${t.status}:${t.content}`).join(",");
+  return [
+    detail.status,
+    detail.updated_at,
+    perms,
+    jobs,
+    detail.live_phase ?? "",
+    detail.latest_milestone ?? "",
+    todos,
+    String(detail.queued_inbox_count ?? 0),
+    String(detail.pending_forms_count ?? 0),
+  ].join("\u0000");
 }
 
 export function hasSessionDetailChanged(
-  previous: Pick<SessionStatusData, "updated_at" | "status"> | null | undefined,
-  next: Pick<SessionStatusData, "updated_at" | "status"> | null | undefined,
+  previous:
+    | Pick<
+        SessionStatusData,
+        | "updated_at"
+        | "status"
+        | "pending_permissions"
+        | "active_background_jobs"
+        | "live_phase"
+        | "latest_milestone"
+        | "todos"
+        | "queued_inbox_count"
+        | "pending_forms_count"
+      >
+    | null
+    | undefined,
+  next:
+    | Pick<
+        SessionStatusData,
+        | "updated_at"
+        | "status"
+        | "pending_permissions"
+        | "active_background_jobs"
+        | "live_phase"
+        | "latest_milestone"
+        | "todos"
+        | "queued_inbox_count"
+        | "pending_forms_count"
+      >
+    | null
+    | undefined,
 ): boolean {
   return sessionDetailSignature(previous) !== sessionDetailSignature(next);
 }
@@ -502,13 +559,15 @@ export async function handleDeleteSession(sessionId: string): Promise<void> {
     if (err) {
       state.error = err;
     } else {
-      stopSessionPolling();
       clearOptimisticPrompts(sessionId);
-      state.selectedSessionId = null;
-      state.sessionDetail = null;
-      state.timeline = null;
-      state.exportedTranscript = null;
-      if (state.route === "chat") state.route = "list";
+      if (state.selectedSessionId === sessionId) {
+        stopSessionPolling();
+        state.selectedSessionId = null;
+        state.sessionDetail = null;
+        state.timeline = null;
+        state.exportedTranscript = null;
+        if (state.route === "chat") state.route = "list";
+      }
       state.notice = `Deleted session ${sessionId}.`;
       await refreshSessions(true);
     }
@@ -548,10 +607,11 @@ export async function handleReconnectDaemon(): Promise<void> {
   }
 }
 
-export async function handleRevertSession(sessionId: string, messageId: string): Promise<void> {
+export async function handleRevertSession(sessionId: string, messageId: string): Promise<boolean> {
   state.error = null;
   state.loading = true;
   requestRender();
+  let ok = false;
   try {
     const res = await app.callServerTool({
       name: "opencode_manage_session",
@@ -561,6 +621,7 @@ export async function handleRevertSession(sessionId: string, messageId: string):
     if (err) {
       state.error = err;
     } else {
+      ok = true;
       const payload = res.structuredContent as { reverted_files?: number } | undefined;
       setConfirmRevertMessageId(sessionId, null);
       state.notice = `Reverted ${payload?.reverted_files ?? 0} file(s) to ${messageId}.`;
@@ -572,6 +633,7 @@ export async function handleRevertSession(sessionId: string, messageId: string):
     state.loading = false;
     requestRender();
   }
+  return ok;
 }
 
 export async function handleCancelJob(
@@ -783,13 +845,14 @@ export async function handleCreateSession(sendInitialPrompt: boolean): Promise<v
     state.newPrompt = "";
     state.notice = null;
 
+    state.route = "chat";
+    state.selectedSessionId = createdId;
+    state.sessionDetail = null;
+    state.timeline = null;
+
     let enqueueFailed = false;
     if (sendInitialPrompt) {
       const optimistic = addOptimisticPrompt(createdId, initialPrompt, "sending");
-      state.route = "chat";
-      state.selectedSessionId = createdId;
-      state.sessionDetail = null;
-      state.timeline = null;
       requestRender();
 
       const promptRes = await app.callServerTool({
@@ -808,6 +871,8 @@ export async function handleCreateSession(sendInitialPrompt: boolean): Promise<v
         state.error = promptErr;
         state.notice = null;
       }
+    } else {
+      requestRender();
     }
 
     await refreshSessions(true);
@@ -970,14 +1035,15 @@ export async function runSessionSlashCommand(
   sessionId: string,
   command: string,
   args?: string,
-): Promise<void> {
+): Promise<boolean> {
   const name = command.trim().replace(/^\/+/, "");
-  if (!sessionId || !name) return;
+  if (!sessionId || !name) return false;
   const trimmedArgs = args?.trim() ?? "";
   const label = trimmedArgs ? `/${name} ${trimmedArgs}` : `/${name}`;
   state.error = null;
   state.notice = `Running ${label}…`;
   requestRender();
+  let ok = false;
   try {
     const previousAssistantCount =
       state.timeline?.session_id === sessionId
@@ -998,8 +1064,9 @@ export async function runSessionSlashCommand(
     if (err) {
       state.error = err;
       state.notice = null;
-      return;
+      return false;
     }
+    ok = true;
     state.notice = `Ran ${label}.`;
     if (isViewingSession(sessionId)) {
       await openSessionDetail(sessionId);
@@ -1015,6 +1082,7 @@ export async function runSessionSlashCommand(
   } finally {
     requestRender();
   }
+  return ok;
 }
 
 /** Best-effort `mark_viewed` so unread badges clear without surfacing errors. */

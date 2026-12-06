@@ -1,5 +1,6 @@
+import { realpathSync } from "node:fs";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { OpenCodeClient, SessionMessageAssistant, SessionPromptInput } from "@opencode/client";
 import { type BridgeConfig, type PermissionMode, redactSecrets } from "../config.js";
 import {
@@ -9,7 +10,11 @@ import {
   truncateText,
 } from "../formatters.js";
 import type { Logger } from "../logger.js";
-import { formatModelRef, inferSessionPermissionMode } from "../security.js";
+import {
+  formatModelRef,
+  inferSessionPermissionMode,
+  isSensitiveResourcePath,
+} from "../security.js";
 import { listActiveBackgroundJobs } from "./jobs.js";
 import type { MilestoneSnapshot } from "./milestones.js";
 import { superviseSession } from "./supervisor.js";
@@ -34,7 +39,7 @@ export interface WaiterDeps {
 
 /** Structured prompt attachments forwarded verbatim to `session.prompt`. */
 export interface PromptAttachments {
-  /** Local paths or `file:`/`http(s):` URIs (bounded, deduplicated). */
+  /** Local paths or `file:` URIs (bounded, deduplicated, policy-validated). */
   readonly files?: readonly string[];
   readonly skills?: readonly string[];
   readonly agents?: readonly string[];
@@ -47,6 +52,10 @@ export interface EnqueuePromptOptions {
   readonly includeDiff: boolean;
   readonly effectiveMode: PermissionMode;
   readonly hooks: PromptProgressHooks;
+  /** Optional session workspace directory used to resolve relative attachment paths. */
+  readonly sessionCwd?: string;
+  /** Optional OPENCODE_ALLOWED_ROOTS containment policy for file attachments. */
+  readonly allowedRoots?: readonly string[];
   /** Optional cost guardrail forwarded to the supervisor (USD). */
   readonly maxCostUsd?: number;
   /** Optional client-supplied inbox/message id for idempotent prompts. */
@@ -60,7 +69,9 @@ export interface EnqueuePromptOptions {
 const MAX_PROMPT_FILES = 20;
 const MAX_PROMPT_SKILLS = 20;
 const MAX_PROMPT_AGENTS = 10;
-const URI_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:/i;
+// Require at least 2 scheme characters so Windows drive prefixes (`C:\...`) are never
+// misclassified as URI schemes.
+const URI_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]+:/i;
 
 type PromptFileInput = NonNullable<SessionPromptInput["files"]>[number];
 type PromptSkillInput = NonNullable<SessionPromptInput["skills"]>[number];
@@ -76,13 +87,88 @@ function isUriLike(value: string): boolean {
   return URI_SCHEME_PATTERN.test(value);
 }
 
+function resolveAttachmentRealPath(absPath: string): string {
+  try {
+    return realpathSync(absPath);
+  } catch {
+    // Walk up to deepest existing ancestor so symlinks cannot escape allowedRoots
+    // even for files that do not exist yet.
+    const tail: string[] = [];
+    let cursor = absPath;
+    for (;;) {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return absPath;
+      tail.unshift(path.basename(cursor));
+      cursor = parent;
+      try {
+        return path.join(realpathSync(cursor), ...tail);
+      } catch {
+        // Keep walking up.
+      }
+    }
+  }
+}
+
+function isPathWithinRoot(candidate: string, root: string): boolean {
+  const norm = (value: string): string =>
+    process.platform === "win32" ? value.toLowerCase() : value;
+  const rel = path.relative(norm(root), norm(candidate));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function resolveSafeAttachmentFile(
+  raw: string,
+  sessionCwd: string | undefined,
+  allowedRoots: readonly string[] | undefined,
+): { readonly uri: string; readonly name?: string } {
+  let localPath: string;
+  if (isUriLike(raw)) {
+    if (!/^file:/i.test(raw)) {
+      throw new Error(
+        `Attachment URI scheme is not permitted ("${raw.slice(0, 32)}"): only local file paths and file:// URIs are allowed.`,
+      );
+    }
+    try {
+      localPath = fileURLToPath(raw);
+    } catch {
+      throw new Error(`Invalid file:// attachment URI.`);
+    }
+  } else {
+    localPath =
+      sessionCwd !== undefined && sessionCwd.trim().length > 0
+        ? path.resolve(sessionCwd, raw)
+        : path.resolve(raw);
+  }
+
+  const canonical = resolveAttachmentRealPath(localPath);
+  if (isSensitiveResourcePath(localPath) || isSensitiveResourcePath(canonical)) {
+    throw new Error(`Attachment "${raw}" targets a sensitive file blocked by security policy.`);
+  }
+
+  const roots = (allowedRoots ?? []).filter((root) => root.trim().length > 0);
+  if (roots.length > 0) {
+    const canonicalRoots = roots.map((root) => resolveAttachmentRealPath(path.resolve(root)));
+    if (!canonicalRoots.some((root) => isPathWithinRoot(canonical, root))) {
+      throw new Error(
+        `Attachment "${raw}" resolves outside the configured OPENCODE_ALLOWED_ROOTS.`,
+      );
+    }
+  }
+
+  const uri = pathToFileURL(canonical).href;
+  const name = path.basename(canonical);
+  return name.length > 0 ? { uri, name } : { uri };
+}
+
 /**
  * Converts caller-friendly attachment strings into the exact 2.x prompt shape.
- * Local paths become `file://` URIs; anything already carrying a scheme is
- * preserved. Every list is bounded and deduplicated.
+ * Local paths and `file://` URIs are validated against sensitive-file and
+ * `OPENCODE_ALLOWED_ROOTS` policies; remote/non-file schemes are rejected.
  */
 function buildPromptAttachmentFields(
   attachments: PromptAttachments | undefined,
+  sessionCwd: string | undefined,
+  allowedRoots: readonly string[] | undefined,
 ): PromptAttachmentFields {
   if (attachments === undefined) return {};
 
@@ -91,23 +177,13 @@ function buildPromptAttachmentFields(
   for (const raw of attachments.files ?? []) {
     const value = raw.trim();
     if (value.length === 0) continue;
-    let uri: string;
-    if (isUriLike(value)) {
-      uri = value;
-    } else {
-      try {
-        uri = pathToFileURL(path.resolve(value)).href;
-      } catch {
-        continue;
-      }
-    }
-    if (seenFiles.has(uri)) continue;
-    seenFiles.add(uri);
-    const name = isUriLike(value) ? undefined : path.basename(value);
+    const resolved = resolveSafeAttachmentFile(value, sessionCwd, allowedRoots);
+    if (seenFiles.has(resolved.uri)) continue;
+    seenFiles.add(resolved.uri);
     files.push({
-      uri,
-      source: { type: "uri", uri },
-      ...(name !== undefined && name.length > 0 ? { name } : {}),
+      uri: resolved.uri,
+      source: { type: "uri", uri: resolved.uri },
+      ...(resolved.name !== undefined ? { name: resolved.name } : {}),
     });
     if (files.length >= MAX_PROMPT_FILES) break;
   }
@@ -150,7 +226,7 @@ export function buildSessionPromptInput(options: EnqueuePromptOptions): SessionP
     text: options.promptText,
     ...(promptID !== undefined && promptID.length > 0 ? { id: promptID } : {}),
     ...(options.delivery !== undefined ? { delivery: options.delivery } : {}),
-    ...buildPromptAttachmentFields(options.attachments),
+    ...buildPromptAttachmentFields(options.attachments, options.sessionCwd, options.allowedRoots),
   };
 }
 
@@ -248,9 +324,11 @@ export async function enqueueAndWaitForPrompt(
         extractAssistantContent(message, secrets).text.length > 0,
     ) ??
     turnAssistantsDesc[0] ??
-    messagesRes.data.find((message): message is SessionMessageAssistant => {
-      return message.type === "assistant";
-    });
+    (loop.outcome === "completed"
+      ? messagesRes.data.find((message): message is SessionMessageAssistant => {
+          return message.type === "assistant";
+        })
+      : undefined);
 
   let responseText: string | undefined;
   let responseTruncated: boolean | undefined;

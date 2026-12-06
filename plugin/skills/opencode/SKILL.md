@@ -166,11 +166,10 @@ the session is idle, `steer` and `queue` are equivalent — send a normal prompt
   Antigravity timeout, duplicate tool call). The daemon deduplicates on that ID, so a retry
   with the **same** `request_id` never posts the prompt twice. Generate a fresh ID per
   _logical_ prompt and reuse it verbatim on retries.
-- Attach structured context instead of stuffing it into the prompt text:
-  - `files`: `{ uri, name?, description? }` — pin exact files so OpenCode does not have to
-    search for them.
-  - `skills`: `{ id }` — activate a specific OpenCode skill for this turn.
-  - `agents`: `{ name }` — mention a subagent explicitly (e.g. `explore`, `review`).
+- Attach structured context via `attachments` instead of stuffing it into the prompt text:
+  - `attachments.files`: `string[]` (local workspace paths or `file://` URIs) — pin exact files so OpenCode does not have to search for them.
+  - `attachments.skills`: `string[]` (skill IDs) — activate specific OpenCode skills for this turn.
+  - `attachments.agents`: `string[]` (agent names) — mention subagents explicitly (e.g. `explore`, `review`).
 
 Keep the prompt itself short and intent-focused when attachments already carry the context.
 

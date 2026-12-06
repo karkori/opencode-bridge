@@ -233,8 +233,13 @@ export class LocalTelemetryStore {
     if (!this.enabled) return;
     await this.mutate((snapshot) => {
       const name = sanitizeToolName(toolName);
-      const existing = snapshot.by_tool[name];
-      const byTool = { ...snapshot.by_tool };
+      const existing = Object.prototype.hasOwnProperty.call(snapshot.by_tool, name)
+        ? snapshot.by_tool[name]
+        : undefined;
+      const byTool: Record<string, TelemetryToolStats> = Object.assign(
+        Object.create(null) as Record<string, TelemetryToolStats>,
+        snapshot.by_tool,
+      );
       if (existing !== undefined) {
         byTool[name] = {
           calls: incrementCounter(existing.calls),
@@ -339,16 +344,24 @@ export class LocalTelemetryStore {
     try {
       const info = await this.fsOps.stat(this.filePath);
       size = info.size;
-    } catch {
-      return createEmptyTelemetrySnapshot(nowMs);
+    } catch (error) {
+      // Only treat ENOENT as an empty snapshot; propagate transient lock errors
+      // (EBUSY/EACCES/EPERM) so mutate() aborts instead of wiping history to zeros.
+      if (isErrnoCode(error, "ENOENT")) {
+        return createEmptyTelemetrySnapshot(nowMs);
+      }
+      throw error;
     }
     if (size > MAX_TELEMETRY_BYTES) return createEmptyTelemetrySnapshot(nowMs);
 
     let raw: string;
     try {
       raw = await this.fsOps.readFile(this.filePath, "utf8");
-    } catch {
-      return createEmptyTelemetrySnapshot(nowMs);
+    } catch (error) {
+      if (isErrnoCode(error, "ENOENT")) {
+        return createEmptyTelemetrySnapshot(nowMs);
+      }
+      throw error;
     }
     if (Buffer.byteLength(raw, "utf8") > MAX_TELEMETRY_BYTES) {
       return createEmptyTelemetrySnapshot(nowMs);

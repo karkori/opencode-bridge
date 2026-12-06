@@ -151,3 +151,43 @@ export function redactSecrets(
 
   return result;
 }
+
+const DEFAULT_REDACT_OBJECT_MAX_DEPTH = 32;
+const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+/**
+ * Recursively redacts all string leaves of a plain JSON-compatible value
+ * BEFORE `JSON.stringify`, preventing line-oriented header regexes (such as
+ * `cookie:` / `set-cookie:`) from corrupting serialized JSON output.
+ */
+export function redactObjectStrings<T>(
+  value: T,
+  secrets: readonly (string | undefined)[] = [],
+  maxDepth = DEFAULT_REDACT_OBJECT_MAX_DEPTH,
+): T {
+  const walk = (node: unknown, depth: number): unknown => {
+    if (typeof node === "string") {
+      return redactSecrets(node, secrets);
+    }
+    if (node === null || typeof node !== "object") {
+      return node;
+    }
+    if (depth >= maxDepth) {
+      return "[REDACTED_DEPTH_LIMIT]";
+    }
+    if (Array.isArray(node)) {
+      return node.map((item) => walk(item, depth + 1));
+    }
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(node as Record<string, unknown>)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(key)) continue;
+      out[key] = walk(item, depth + 1);
+    }
+    return out;
+  };
+  return walk(value, 0) as T;
+}

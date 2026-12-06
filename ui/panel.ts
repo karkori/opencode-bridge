@@ -391,7 +391,9 @@ function buildCommandPaletteItems(): CommandPaletteItem[] {
         label: "Compact context (/compact)",
         subtitle: id,
         keywords: ["context", "summarize", "tokens"],
-        onSelect: () => runSessionSlashCommand(id, "compact"),
+        onSelect: async () => {
+          await runSessionSlashCommand(id, "compact");
+        },
       },
     );
   }
@@ -511,20 +513,26 @@ app.onhostcontextchanged = (ctx) => {
 
 async function boot(): Promise<void> {
   render();
-  await app.connect();
-  const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
-  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  if (ctx?.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
+  try {
+    await app.connect();
+    const ctx = app.getHostContext();
+    if (ctx?.theme) applyDocumentTheme(ctx.theme);
+    if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+    if (ctx?.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
 
-  const caps = app.getHostCapabilities();
-  state.canMessageHost = Boolean(caps?.message);
-  state.canUpdateContext = Boolean(caps?.updateModelContext);
+    const caps = app.getHostCapabilities();
+    state.canMessageHost = Boolean(caps?.message);
+    state.canUpdateContext = Boolean(caps?.updateModelContext);
 
-  if (state.sessions.length === 0 && !state.error) {
-    await refreshSessions();
+    if (state.sessions.length === 0 && !state.error) {
+      await refreshSessions();
+    }
+    await loadModels(true);
+  } catch (error) {
+    state.loading = false;
+    state.daemonConnected = false;
+    state.error = error instanceof Error ? error.message : String(error);
   }
-  await loadModels(true);
   render();
 }
 

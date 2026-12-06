@@ -1,7 +1,12 @@
 import path from "node:path";
 import type { OpenCodeClient, Project, WorktreeDirectory } from "@opencode/client";
-import { redactSecrets } from "../config.js";
-import { assertValidSessionId, resolveAndValidateCwd } from "../security.js";
+import { type PermissionMode, redactSecrets } from "../config.js";
+import {
+  assertValidGitBranchName,
+  assertValidSessionId,
+  evaluateRuntimePermission,
+  resolveAndValidateCwd,
+} from "../security.js";
 
 /**
  * Typed, redacted wrappers over the OpenCode 2.x worktree + VCS surface.
@@ -34,6 +39,8 @@ export interface CreateWorktreeInput {
    * failure never rolls back the worktree itself.
    */
   readonly startCommand?: string;
+  readonly allowedRoots?: readonly string[];
+  readonly permissionMode?: PermissionMode;
 }
 
 export interface CreateWorktreeStartCommandResult {
@@ -54,6 +61,8 @@ export interface RemoveWorktreeInput {
   readonly directory: string;
   /** Forwarded to the daemon; defaults to `false` so dirty worktrees are protected. */
   readonly force?: boolean;
+  readonly allowedRoots?: readonly string[];
+  readonly permissionMode?: PermissionMode;
 }
 
 export interface MoveSessionToDirectoryInput {
@@ -245,12 +254,32 @@ export async function createWorktree(
   input: CreateWorktreeInput,
   secrets: readonly (string | undefined)[] = [],
 ): Promise<CreateWorktreeResult> {
-  const cwd = await resolveAndValidateCwd(input.cwd);
-  const projectID = await resolveProjectID(client, cwd, secrets);
+  const mode = input.permissionMode ?? "safe";
+  if (mode === "readonly") {
+    throw new Error("Creating a Git worktree is blocked in readonly permission mode.");
+  }
 
+  const allowedRoots = input.allowedRoots ?? [];
+  const cwd = await resolveAndValidateCwd(input.cwd, { allowedRoots });
   const name = input.name?.trim();
-  const branch = input.branch?.trim();
+  const normalizedName =
+    name !== undefined && name.length > 0 ? normalizeWorktreeName(name) : undefined;
+  const branch =
+    input.branch !== undefined && input.branch.trim().length > 0
+      ? assertValidGitBranchName(input.branch)
+      : undefined;
   const startCommand = input.startCommand?.trim();
+
+  if (startCommand !== undefined && startCommand.length > 0) {
+    // Evaluate start_command against headless shell guardrails BEFORE creating
+    // the worktree so destructive or secret-reading commands are never launched.
+    const verdict = evaluateRuntimePermission({ action: "shell", resources: [startCommand] }, mode);
+    if (verdict.decision !== "once") {
+      throw new Error(`worktree.start_command rejected: ${verdict.reason}`);
+    }
+  }
+
+  const projectID = await resolveProjectID(client, cwd, secrets);
 
   const worktreeApi = client.worktree as unknown as {
     readonly create?: (input: {
@@ -270,14 +299,14 @@ export async function createWorktree(
   const created = await worktreeApi.create
     .call(client.worktree, {
       projectID,
-      ...(name !== undefined && name.length > 0 ? { name: normalizeWorktreeName(name) } : {}),
-      ...(branch !== undefined && branch.length > 0 ? { branch } : {}),
+      ...(normalizedName !== undefined ? { name: normalizedName } : {}),
+      ...(branch !== undefined ? { branch } : {}),
     })
     .catch((error: unknown) => {
       throw wrapWorktreeError("create an OpenCode worktree", error, secrets);
     });
 
-  const directory = created.directory;
+  const directory = await resolveAndValidateCwd(created.directory, { allowedRoots });
   const startResult =
     startCommand !== undefined && startCommand.length > 0
       ? await startWorktreeCommand(client, directory, startCommand, secrets)
@@ -285,9 +314,7 @@ export async function createWorktree(
 
   return {
     directory: redactSecrets(directory, secrets),
-    ...(name !== undefined && name.length > 0
-      ? { name: redactSecrets(normalizeWorktreeName(name), secrets) }
-      : {}),
+    ...(normalizedName !== undefined ? { name: redactSecrets(normalizedName, secrets) } : {}),
     ...(startResult !== undefined ? { start_command: startResult } : {}),
   };
 }
@@ -313,7 +340,7 @@ async function startWorktreeCommand(
   }
 
   try {
-    const created = await shellApi.create({
+    const created = await shellApi.create.call(client.shell, {
       location: { directory },
       command,
       cwd: directory,
@@ -337,11 +364,23 @@ export async function removeWorktree(
   input: RemoveWorktreeInput,
   secrets: readonly (string | undefined)[] = [],
 ): Promise<{ directory: string; removed: true }> {
-  const cwd = await resolveAndValidateCwd(input.cwd);
-  const directory = await resolveAndValidateCwd(input.directory);
+  const mode = input.permissionMode ?? "safe";
+  if (mode === "readonly") {
+    throw new Error("Removing a Git worktree is blocked in readonly permission mode.");
+  }
+
+  const allowedRoots = input.allowedRoots ?? [];
+  const cwd = await resolveAndValidateCwd(input.cwd, { allowedRoots });
+  const directory = await resolveAndValidateCwd(input.directory, { allowedRoots });
+  if (normalizeForCompare(directory) === normalizeForCompare(cwd)) {
+    throw new Error("Refusing to remove the primary workspace directory as a worktree.");
+  }
   const projectID = await resolveProjectID(client, cwd, secrets);
 
   const worktreeApi = client.worktree as unknown as {
+    readonly list?: (input: {
+      readonly projectID: string;
+    }) => Promise<readonly WorktreeDirectory[]>;
     readonly remove?: (input: {
       readonly projectID: string;
       readonly directory: string;
@@ -354,6 +393,23 @@ export async function removeWorktree(
       new Error("The daemon does not expose worktree.remove."),
       secrets,
     );
+  }
+
+  if (typeof worktreeApi.list === "function") {
+    const listed: readonly WorktreeDirectory[] | undefined = await worktreeApi.list
+      .call(client.worktree, { projectID })
+      .catch(() => undefined);
+    if (
+      listed !== undefined &&
+      listed.length > 0 &&
+      !listed.some(
+        (entry) => normalizeForCompare(entry.directory) === normalizeForCompare(directory),
+      )
+    ) {
+      throw new Error(
+        `Refusing to remove "${directory}": directory is not a registered worktree for this project.`,
+      );
+    }
   }
 
   await worktreeApi.remove

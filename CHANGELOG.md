@@ -2,6 +2,20 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
+## [1.0.1] — 2026-12-06
+
+### Security
+
+- **Worktree & shell hardening:** enforced `permissionMode` (`readonly` blocked), strict git branch validation (`assertValidGitBranchName`), `start_command` policy evaluation, `allowedRoots` checks, and `worktree.list` membership checks before removal (`src/opencode/worktrees.ts`, `src/security.ts`).
+- **Prompt attachment & export/import hardening:** rejected non-`file:` URI schemes (anti-SSRF), blocked sensitive paths and out-of-root attachments, fixed Windows drive-letter regex (`src/opencode/waiter.ts`); blocked `save_to_file` in `readonly`, prevented file-level symlink overwrite via `lstat` + `O_NOFOLLOW`, made `importSessionTransfer` redaction depth fail-closed, stripped prototype-pollution keys, and enforced `buildSessionPermissions` on imported sessions (`src/opencode/export.ts`).
+- **Discovery, integrity & redaction:** added `redirect: "error"` and malformed `service.json` guards in `src/discovery.ts`; made `verifyPanelHtmlIntegrity` fail-closed when `"panel.html"` is missing from `integrity.json` (`src/ui-resource.ts`); introduced `redactObjectStrings` pre-serialization so `Set-Cookie` values never corrupt JSON CLI output (`src/secrets.ts`, `src/watch.ts`, `src/run-cli.ts`, `src/doctor.ts`); stripped Unicode bidi overrides in `src/live-status.ts`; switched `.github/actions/opencode-delegate/action.yml` to a cryptographic heredoc delimiter.
+
+### Fixed
+
+- **Engine & Supervisor:** unblocked `delivery: "steer"` while a blocking `wait: true` prompt is waiting (`src/opencode-client.ts`); wired `abortSettleMs`, worktree rollback on `session.create` failure, `readonly` guards on `replyPermission("once")` and `revertSession(files: true)`, and `promptQueue` serialization for `runSessionCommand`; fixed cost-budget settlement races, `depth > 0` cascade aborts, `timeline` metadata preservation, `AggregateError`/`ENETUNREACH` connection detection, `telemetry` `toString`/`EBUSY` safety, dash-prefixed `--prompt` in `run-cli.ts`, and `autoStart: false` in `doctor.ts`.
+- **MCP App UI:** cleared composer textarea after submit, transitioned to `chat` on empty session creation, stopped closing the active chat when deleting a different session, expanded `sessionDetailSignature`, split `head`/`older` timeline request generations, propagated `false` errors in `diff-drawer` / `quota-cockpit`, and wrapped `boot()` in `try/catch`.
+- **Docs & Skill:** corrected `attachments` input schema in `plugin/skills/opencode/SKILL.md`, added `docs/DEEP_AUDIT_REPORT_v1.0.0.md` and `docs/roadmaps/006-v1.0.1-hardening-and-v1.1-evolution.md`.
+
 ## [1.0.0] — 2026-12-06
 
 ### Added
