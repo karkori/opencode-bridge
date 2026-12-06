@@ -153,6 +153,8 @@ export interface SuperviseSessionsOptions {
     ((result: SupervisedSessionOutcome) => void | Promise<void>) | undefined;
   readonly reconnect?: SupervisorReconnectOptions | undefined;
   readonly milestoneCooldownMs?: number | undefined;
+  /** Optional USD ceiling applied to every watched session (and its subtree). */
+  readonly maxCostUsd?: number | undefined;
 }
 
 export interface SuperviseSessionsResult {
@@ -1241,11 +1243,20 @@ async function pollWatch(
   );
 
   if (watch.maxCostUsd !== undefined) {
-    const usageSnapshot = await state.client.session
-      .get({ sessionID: watch.sessionID })
-      .catch(() => undefined);
-    if (usageSnapshot !== undefined) {
-      watch.recordCost(usageSnapshot.cost);
+    // Roll up spend for the watched session plus every tracked descendant so
+    // child subagent runs count toward the same ceiling.
+    const costSnapshots = await Promise.all(
+      [watch.sessionID, ...watch.getChildSessionIds()].map((sessionID) =>
+        state.client.session.get({ sessionID }).catch(() => undefined),
+      ),
+    );
+    let totalCostUsd: number | undefined;
+    for (const snapshot of costSnapshots) {
+      if (snapshot === undefined || !Number.isFinite(snapshot.cost) || snapshot.cost < 0) continue;
+      totalCostUsd = (totalCostUsd ?? 0) + snapshot.cost;
+    }
+    if (totalCostUsd !== undefined) {
+      watch.recordCost(totalCostUsd);
       if (await enforceCostBudget(state, watch)) return;
     }
   }
@@ -1628,5 +1639,6 @@ export async function superviseSessions(
     },
     reconnect: options.reconnect,
     milestoneCooldownMs: options.milestoneCooldownMs,
+    maxCostUsd: options.maxCostUsd,
   });
 }

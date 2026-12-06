@@ -8,9 +8,9 @@
  * shared `redactSecrets` filter.
  */
 import { randomUUID } from "node:crypto";
-import { mkdir, open, stat, unlink } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve as resolvePath } from "node:path";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type BridgeConfig, loadConfig, redactSecrets } from "./config.js";
 import { type DiscoveredEndpoint, discoverOpenCodeEndpoint } from "./discovery.js";
@@ -18,6 +18,12 @@ import type { Logger } from "./logger.js";
 import { resolveDefaultDataDir } from "./preferences.js";
 import { redactObjectStrings } from "./secrets.js";
 import { SERVER_VERSION } from "./server.js";
+import {
+  PANEL_INTEGRITY_MAX_BYTES,
+  PANEL_MAX_BYTES,
+  type PanelIntegrityManifest,
+  verifyPanelHtmlIntegrity,
+} from "./ui-resource.js";
 
 export type DoctorCheckStatus = "ok" | "warn" | "fail";
 
@@ -35,6 +41,8 @@ export interface DoctorReport {
   readonly node_version: string;
   readonly data_dir: string;
   readonly checks: readonly DoctorCheckItem[];
+  /** Remediation applied by `doctor --fix`, when requested. */
+  readonly fixes?: readonly string[];
   readonly generated_at: string;
 }
 
@@ -48,6 +56,8 @@ export interface DoctorOptions {
   readonly dataDir?: string;
   readonly config?: BridgeConfig;
   readonly probeSse?: DoctorSseProbe;
+  /** Directory holding the deployed panel.html/integrity.json; defaults to the module directory. */
+  readonly panelDir?: string;
   /** Clock override, mainly for deterministic tests. */
   readonly now?: () => number;
 }
@@ -64,7 +74,7 @@ export interface DoctorCommandOptions {
 
 const MINIMUM_NODE_MAJOR = 20;
 const SSE_PROBE_TIMEOUT_MS = 4_000;
-const DOCTOR_USAGE = "Usage: opencode-bridge doctor [--json] [--data-dir=<path>]";
+const DOCTOR_USAGE = "Usage: opencode-bridge doctor [--json] [--fix] [--data-dir=<path>]";
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 
@@ -216,6 +226,126 @@ function bundleCandidates(): {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveDoctorDataDir(explicit: string | undefined, env: NodeJS.ProcessEnv): string {
+  const trimmed = explicit?.trim();
+  return trimmed !== undefined && trimmed.length > 0
+    ? expandDataDirPath(trimmed)
+    : resolvePath(resolveDefaultDataDir(env));
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fileSize(path: string): Promise<number | undefined> {
+  try {
+    const info = await stat(path);
+    return info.isFile() ? info.size : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface PanelIntegrityCheck {
+  readonly status: DoctorCheckStatus;
+  readonly detail: string;
+}
+
+async function checkPanelIntegrity(panelDir: string): Promise<PanelIntegrityCheck> {
+  const panelPath = join(panelDir, "panel.html");
+  const integrityPath = join(panelDir, "integrity.json");
+  const [panelSize, integritySize] = await Promise.all([
+    fileSize(panelPath),
+    fileSize(integrityPath),
+  ]);
+
+  if (panelSize === undefined && integritySize === undefined) {
+    const sourceHint =
+      basename(panelDir) === "src" ? " Doctor is running from an unbuilt src/ checkout." : "";
+    return {
+      status: "warn",
+      detail: `No bundled panel.html or integrity.json found in ${panelDir}.${sourceHint} Run \`npm run build\` to produce the plugin bundle.`,
+    };
+  }
+  if (panelSize === undefined) {
+    return {
+      status: "fail",
+      detail: `Found ${integrityPath} but panel.html is missing next to it; rebuild the plugin bundle.`,
+    };
+  }
+  if (integritySize === undefined) {
+    return {
+      status: "warn",
+      detail: `Found ${panelPath} but integrity.json is missing; the panel cannot be verified. Run \`npm run build\` to regenerate it.`,
+    };
+  }
+  if (panelSize > PANEL_MAX_BYTES) {
+    return {
+      status: "fail",
+      detail: `panel.html exceeds the ${PANEL_MAX_BYTES}-byte limit: ${panelPath}.`,
+    };
+  }
+  if (integritySize > PANEL_INTEGRITY_MAX_BYTES) {
+    return {
+      status: "fail",
+      detail: `integrity.json exceeds the ${PANEL_INTEGRITY_MAX_BYTES}-byte limit: ${integrityPath}.`,
+    };
+  }
+
+  try {
+    const [html, rawManifest] = await Promise.all([
+      readFile(panelPath, "utf8"),
+      readFile(integrityPath, "utf8"),
+    ]);
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawManifest);
+    } catch {
+      return {
+        status: "fail",
+        detail: `Integrity manifest is not valid JSON: ${integrityPath}.`,
+      };
+    }
+    if (!isRecord(parsed) || parsed["schema_version"] !== 1 || !isRecord(parsed["files"])) {
+      return {
+        status: "fail",
+        detail: `Integrity manifest is corrupt or uses an unsupported schema version: ${integrityPath}.`,
+      };
+    }
+
+    const files: Record<string, string> = {};
+    for (const [name, digest] of Object.entries(parsed["files"])) {
+      if (typeof digest !== "string") {
+        return {
+          status: "fail",
+          detail: `Integrity manifest contains a non-string digest for "${name}": ${integrityPath}.`,
+        };
+      }
+      files[name] = digest;
+    }
+
+    const manifest: PanelIntegrityManifest = { schema_version: 1, files };
+    verifyPanelHtmlIntegrity(html, manifest);
+    const digest = files["panel.html"] ?? "";
+    return {
+      status: "ok",
+      detail: `panel.html matches integrity.json (SHA-256 ${digest.slice(0, 12)}…) in ${panelDir}.`,
+    };
+  } catch (error) {
+    return { status: "fail", detail: `Panel integrity check failed: ${errorMessage(error)}` };
+  }
+}
+
 function statusLabel(status: DoctorCheckStatus): string {
   return status.toUpperCase();
 }
@@ -235,6 +365,12 @@ function formatDoctorReportLines(report: DoctorReport): string[] {
   for (const check of report.checks) {
     const duration = check.duration_ms !== undefined ? ` (${check.duration_ms} ms)` : "";
     lines.push(`[${statusLabel(check.status)}] ${check.name}: ${check.detail}${duration}`);
+  }
+  if (report.fixes !== undefined && report.fixes.length > 0) {
+    lines.push("", "Applied fixes:");
+    for (const fix of report.fixes) {
+      lines.push(`- ${fix}`);
+    }
   }
   lines.push(
     "",
@@ -432,6 +568,19 @@ export async function runDoctorDiagnostics(options: DoctorOptions = {}): Promise
     );
   }
 
+  const panelStartedAt = now();
+  try {
+    const panel = await checkPanelIntegrity(options.panelDir ?? MODULE_DIR);
+    record("panel_integrity", panel.status, panel.detail, now() - panelStartedAt);
+  } catch (error) {
+    record(
+      "panel_integrity",
+      "fail",
+      `Panel integrity check failed: ${errorMessage(error)}`,
+      now() - panelStartedAt,
+    );
+  }
+
   return {
     ok: checks.every((check) => check.status !== "fail"),
     version: SERVER_VERSION,
@@ -446,9 +595,9 @@ export async function runDoctorDiagnostics(options: DoctorOptions = {}): Promise
 /**
  * CLI entry point for `server.mjs doctor`.
  *
- * Supports `--json` and `--data-dir=<path>` (or the spaced form). Returns `0`
- * when the report is healthy, `1` when any check failed, and `2` for usage
- * errors.
+ * Supports `--json`, `--fix` and `--data-dir=<path>` (or the spaced form).
+ * Returns `0` when the report is healthy, `1` when any check failed, and `2`
+ * for usage errors.
  */
 export async function runDoctorCommand(
   argv: readonly string[],
@@ -463,6 +612,7 @@ export async function runDoctorCommand(
   ];
 
   let json = false;
+  let fix = false;
   let dataDir: string | undefined;
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -471,6 +621,10 @@ export async function runDoctorCommand(
 
     if (raw === "--json") {
       json = true;
+      continue;
+    }
+    if (raw === "--fix") {
+      fix = true;
       continue;
     }
     if (raw === "--help" || raw === "-h") {
@@ -502,6 +656,30 @@ export async function runDoctorCommand(
     return 2;
   }
 
+  const fixes: string[] = [];
+  if (fix) {
+    const targetDir = resolveDoctorDataDir(dataDir ?? options.dataDir, env);
+    const existed = await pathExists(targetDir);
+    try {
+      await mkdir(targetDir, { recursive: true, mode: 0o700 });
+      if (process.platform === "win32") {
+        fixes.push(`${existed ? "Verified" : "Created"} data directory ${targetDir}.`);
+      } else {
+        await chmod(targetDir, 0o700);
+        fixes.push(
+          `${existed ? "Verified" : "Created"} data directory ${targetDir} with mode 0700.`,
+        );
+      }
+    } catch (error) {
+      writeErr(
+        redactSecrets(
+          `[doctor] error: Could not remediate data directory ${targetDir}: ${errorMessage(error)}`,
+          commandSecrets(),
+        ),
+      );
+    }
+  }
+
   const report = await runDoctorDiagnostics({
     env,
     ...(dataDir !== undefined
@@ -513,11 +691,12 @@ export async function runDoctorCommand(
     ...(options.probeSse !== undefined ? { probeSse: options.probeSse } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
   });
+  const finalReport: DoctorReport = fixes.length > 0 ? { ...report, fixes } : report;
 
   const secrets: (string | undefined)[] = [env["OPENCODE_PASSWORD"], options.config?.password];
   const output = json
-    ? JSON.stringify(redactObjectStrings(report, secrets), null, 2)
-    : redactSecrets(formatDoctorReportLines(report).join("\n"), secrets);
+    ? JSON.stringify(redactObjectStrings(finalReport, secrets), null, 2)
+    : redactSecrets(formatDoctorReportLines(finalReport).join("\n"), secrets);
   writeOut(output);
-  return report.ok ? 0 : 1;
+  return finalReport.ok ? 0 : 1;
 }

@@ -1,4 +1,4 @@
-import { copyToClipboard, el, renderDiffPatch } from "../dom";
+import { copyTextReliable, copyToClipboard, el, renderDiffPatch } from "../dom";
 import type { CompactDiffFile, CompactDiffSummary } from "../types";
 import { openSheet } from "./sheet";
 import { showToast } from "./toast";
@@ -67,6 +67,18 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function matchesFilter(file: CompactDiffFile, query: string): boolean {
+  if (!query) return true;
+  return normalizePath(file.file).toLowerCase().includes(query);
+}
+
+function buildPatchBundle(files: readonly CompactDiffFile[]): string {
+  return files
+    .filter((file) => (file.patch ?? "").length > 0)
+    .map((file) => `--- ${file.file}\n${file.patch ?? ""}`)
+    .join("\n\n");
+}
+
 /**
  * Opens a non-destructive diff review drawer for an explicit session. Files are
  * grouped by directory, patches are rendered with textContent-only DOM nodes,
@@ -94,6 +106,18 @@ export function openDiffReviewDrawer(options: DiffReviewDrawerOptions): () => vo
       el("div", "muted", "The daemon truncated this diff; only the reported files are shown."),
     );
   }
+
+  const controls = el("div", "inline-bar diff-drawer-controls");
+  const filterInput = el("input", "input input-grow diff-filter-input");
+  filterInput.type = "search";
+  filterInput.placeholder = "Filter files…";
+  filterInput.setAttribute("aria-label", "Filter changed files");
+
+  const copyAllBtn = el("button", "btn btn-sm btn-ghost", "Copy all patches");
+  copyAllBtn.type = "button";
+  copyAllBtn.title = "Copy patches for all visible files";
+  copyAllBtn.disabled = true;
+  controls.append(filterInput, copyAllBtn);
 
   const treeHost = el("div");
   treeHost.setAttribute("role", "group");
@@ -123,10 +147,11 @@ export function openDiffReviewDrawer(options: DiffReviewDrawerOptions): () => vo
   actions.append(copyBtn);
   if (onRevert) actions.append(previewBtn);
 
-  body.append(summaryCard, treeHost, detailHost, previewHost, actions);
+  body.append(summaryCard, controls, treeHost, detailHost, previewHost, actions);
 
   let selectedPath: string | null = files[0]?.file ?? null;
   let selectedPatch = "";
+  let filterQuery = "";
   let previewing = false;
   let reverting = false;
 
@@ -135,9 +160,26 @@ export function openDiffReviewDrawer(options: DiffReviewDrawerOptions): () => vo
     body,
   });
 
+  const visibleFiles = (): readonly CompactDiffFile[] => {
+    const query = filterQuery.trim().toLowerCase();
+    if (!query) return files;
+    return files.filter((file) => matchesFilter(file, query));
+  };
+
   const findSelected = (): CompactDiffFile | null => {
-    const match = files.find((file) => file.file === selectedPath);
-    return match ?? files[0] ?? null;
+    const visible = visibleFiles();
+    const match = visible.find((file) => file.file === selectedPath);
+    return match ?? visible[0] ?? null;
+  };
+
+  const updateCopyAllState = (): void => {
+    const visible = visibleFiles();
+    const patchCount = visible.filter((file) => (file.patch ?? "").length > 0).length;
+    copyAllBtn.disabled = patchCount === 0;
+    copyAllBtn.title =
+      patchCount > 0
+        ? `Copy patches for ${patchCount} visible file${patchCount === 1 ? "" : "s"}`
+        : "No patches available for the visible files";
   };
 
   const updateSelectionStyles = (): void => {
@@ -156,7 +198,10 @@ export function openDiffReviewDrawer(options: DiffReviewDrawerOptions): () => vo
     if (!selected) {
       selectedPatch = "";
       copyBtn.disabled = true;
-      detailHost.append(el("div", "muted", "No changed files reported for this session."));
+      const message = filterQuery.trim()
+        ? `No files match "${filterQuery.trim()}".`
+        : "No changed files reported for this session.";
+      detailHost.append(el("div", "muted", message));
       return;
     }
     selectedPath = selected.file;
@@ -195,13 +240,21 @@ export function openDiffReviewDrawer(options: DiffReviewDrawerOptions): () => vo
   };
 
   const renderTree = (): void => {
+    const visible = visibleFiles();
     treeHost.replaceChildren();
     if (files.length === 0) {
       treeHost.append(el("div", "muted", "No changed files reported for this session."));
       return;
     }
+    if (visible.length === 0) {
+      treeHost.append(
+        el("div", "empty-state empty-state-compact", `No files match "${filterQuery.trim()}".`),
+      );
+      updateCopyAllState();
+      return;
+    }
 
-    for (const group of groupByDirectory(files)) {
+    for (const group of groupByDirectory(visible)) {
       const groupEl = el("div");
       groupEl.style.display = "flex";
       groupEl.style.flexDirection = "column";
@@ -244,6 +297,7 @@ export function openDiffReviewDrawer(options: DiffReviewDrawerOptions): () => vo
       treeHost.append(groupEl);
     }
     updateSelectionStyles();
+    updateCopyAllState();
   };
 
   const renderPreview = (): void => {
@@ -347,6 +401,30 @@ export function openDiffReviewDrawer(options: DiffReviewDrawerOptions): () => vo
   copyBtn.addEventListener("click", () => {
     if (selectedPatch.length === 0) return;
     copyToClipboard(selectedPatch, copyBtn, "Copy patch");
+  });
+
+  filterInput.addEventListener("input", () => {
+    filterQuery = filterInput.value;
+    const visible = visibleFiles();
+    if (!visible.some((file) => file.file === selectedPath)) {
+      selectedPath = visible[0]?.file ?? null;
+    }
+    renderTree();
+    renderDetail();
+  });
+
+  copyAllBtn.addEventListener("click", () => {
+    const bundle = buildPatchBundle(visibleFiles());
+    if (bundle.length === 0) return;
+    copyAllBtn.disabled = true;
+    void copyTextReliable(bundle).then((ok) => {
+      copyAllBtn.textContent = ok ? "Copied!" : "Copy failed";
+      setTimeout(() => {
+        if (!copyAllBtn.isConnected) return;
+        copyAllBtn.textContent = "Copy all patches";
+        updateCopyAllState();
+      }, 1_400);
+    });
   });
 
   renderTree();

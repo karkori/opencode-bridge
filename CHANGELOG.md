@@ -2,6 +2,23 @@
 
 All notable changes to `opencode-bridge` are documented in this file.
 
+## [1.2.0] — 2026-12-06
+
+### Added
+
+- **Cost & Timeout Guardrail Parity (Phase 14 Track A):**
+  - Added `--max-cost-usd` and `--timeout-ms` flags to `opencode-bridge watch` (`src/watch.ts`).
+  - Added optional `max_cost_usd` enforcement to `opencode_session_status({ wait_ms })` (`src/tools/session-status.ts`, `src/opencode-client.ts`, `src/opencode/types.ts`, `src/opencode/waiter.ts`).
+  - Rolled up descendant child subagent session spend into `SessionSupervisor` budget enforcement (`src/opencode/supervisor.ts`).
+- **First-Class CLI & Diagnostics (Phase 14 Track B):**
+  - Added `run --session-id <ses_...>` to resume an existing session and `run --ndjson` for redacted newline-delimited JSON progress streaming (`src/run-cli.ts`).
+  - Added `panel_integrity` SHA-256 verification and `doctor --fix` data-dir remediation (`src/doctor.ts`).
+- **Pro Workspace UI Productivity (Phase 14 Track C):**
+  - Added live file filter search input and **"Copy all patches"** button in `ui/components/diff-drawer.ts`.
+  - Added **Cache hit ratio** efficiency display in `ui/components/quota-cockpit.ts`.
+  - Added **"Save as template"** action in `ui/views/new-session.ts` persisting the current workspace/model/agent/permission setup via `saveDefaults`.
+- **Tests:** added `tests/unit/phase14-cost-parity.test.ts`, `tests/unit/phase14-cli-doctor.test.ts`, and `tests/ui/phase14-productivity.test.ts` (43 test files, 404 tests passing; V8 coverage 75.88% stmts / 64.43% branches / 72.07% funcs / 78.72% lines).
+
 ## [1.1.0] — 2026-12-06
 
 ### Added

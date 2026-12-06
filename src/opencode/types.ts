@@ -190,6 +190,8 @@ export interface SessionStatusParams {
   readonly messages_limit?: number;
   readonly include_diff?: boolean;
   readonly wait_ms?: number;
+  /** Optional USD ceiling enforced only while `wait_ms` is active. */
+  readonly max_cost_usd?: number;
 }
 
 /** Compact agent TODO entry surfaced by `opencode_session_status`. */

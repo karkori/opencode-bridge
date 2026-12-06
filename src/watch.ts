@@ -58,6 +58,10 @@ export interface WatchCommandOptions {
   readonly dataDir?: string;
   readonly cwd?: string;
   readonly permissionMode?: WatchPermissionMode;
+  /** Optional USD ceiling forwarded to the supervisor (`--max-cost-usd`). */
+  readonly maxCostUsd?: number;
+  /** Optional overall wait cap in ms forwarded to the supervisor (`--timeout-ms`). */
+  readonly timeoutMs?: number;
   /** Suppress per-step `[watch]` milestone lines on stderr (live-status still updates). */
   readonly quiet?: boolean;
 }
@@ -89,6 +93,8 @@ export interface WatchSessionSummary {
   readonly response_truncated?: boolean;
   readonly tools_used?: readonly string[];
   readonly cost_usd?: number;
+  readonly cost_limit_exceeded?: boolean;
+  readonly timed_out?: boolean;
   readonly denied_permissions?: readonly DeniedPermissionRecord[];
   readonly error?: string;
   readonly diff: CompactDiffSummary;
@@ -97,6 +103,8 @@ export interface WatchSessionSummary {
 export interface WatchSummary {
   readonly mode: WatchMode;
   readonly status: WatchFinalStatus;
+  readonly timed_out?: boolean;
+  readonly cost_limit_exceeded?: boolean;
   readonly sessions: readonly WatchSessionSummary[];
 }
 
@@ -118,6 +126,25 @@ const DEFAULT_WATCH_HANDOFF_GRACE_MS = 8_000;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error && error.message.length > 0 ? error.message : String(error);
+}
+
+function parsePositiveCost(raw: string, flag: string): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new WatchArgumentError(`${flag} must be a positive number.`);
+  }
+  return value;
+}
+
+function parsePositiveInt(raw: string, flag: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new WatchArgumentError(`${flag} must be a positive integer.`);
+  }
+  const value = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new WatchArgumentError(`${flag} must be a positive integer.`);
+  }
+  return value;
 }
 
 function hasOwn(record: Record<string, unknown>, key: string): boolean {
@@ -165,6 +192,8 @@ export function parseWatchArgs(argv: readonly string[]): WatchCommandOptions {
   let dataDir: string | undefined;
   let cwd: string | undefined;
   let permissionMode: WatchPermissionMode | undefined;
+  let maxCostUsd: number | undefined;
+  let timeoutMs: number | undefined;
 
   for (let index = 0; index < argv.length; index += 1) {
     const raw = argv[index];
@@ -194,13 +223,23 @@ export function parseWatchArgs(argv: readonly string[]): WatchCommandOptions {
     const flag = equalsIndex >= 0 ? raw.slice(0, equalsIndex) : raw;
     const inlineValue = equalsIndex >= 0 ? raw.slice(equalsIndex + 1) : undefined;
 
-    if (flag === "--data-dir" || flag === "--cwd" || flag === "--permission-mode") {
+    if (
+      flag === "--data-dir" ||
+      flag === "--cwd" ||
+      flag === "--permission-mode" ||
+      flag === "--max-cost-usd" ||
+      flag === "--timeout-ms"
+    ) {
       const parsed = readFlagValue(argv, index, flag, inlineValue);
       index = parsed.nextIndex;
       if (flag === "--data-dir") {
         dataDir = parsed.value;
       } else if (flag === "--cwd") {
         cwd = parsed.value;
+      } else if (flag === "--max-cost-usd") {
+        maxCostUsd = parsePositiveCost(parsed.value, flag);
+      } else if (flag === "--timeout-ms") {
+        timeoutMs = parsePositiveInt(parsed.value, flag);
       } else {
         const normalized = parsed.value.toLowerCase();
         if (normalized !== "safe" && normalized !== "readonly") {
@@ -238,8 +277,16 @@ export function parseWatchArgs(argv: readonly string[]): WatchCommandOptions {
     ...(dataDir !== undefined ? { dataDir } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
     ...(permissionMode !== undefined ? { permissionMode } : {}),
+    ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   };
 }
+
+/** CLI-facing alias for {@link WatchCommandOptions}. */
+export type WatchCliOptions = WatchCommandOptions;
+
+/** CLI-facing alias for {@link parseWatchArgs}. */
+export const parseWatchCliArgs = parseWatchArgs;
 
 function liveStatusForPhase(phase: MilestonePhase): LiveSessionStatus {
   if (phase === "completed" || phase === "failed" || phase === "interrupted") return phase;
@@ -360,6 +407,8 @@ async function buildSessionSummary(
     ...(responseTruncated !== undefined ? { response_truncated: responseTruncated } : {}),
     ...(aggregatedTools.size > 0 ? { tools_used: [...aggregatedTools] } : {}),
     ...(costUsd !== undefined ? { cost_usd: costUsd } : {}),
+    ...(outcome.costLimitExceeded === true ? { cost_limit_exceeded: true } : {}),
+    ...(outcome.timedOut ? { timed_out: true } : {}),
     ...(deniedPermissions.length > 0 ? { denied_permissions: deniedPermissions } : {}),
     ...(executionError !== undefined ? { error: executionError } : {}),
     diff,
@@ -377,6 +426,12 @@ export function formatWatchSummaryText(
   const lines: string[] = [
     `[watch] ${summary.sessions.length} settled session(s) · mode: ${summary.mode} · status: ${summary.status}`,
   ];
+  if (summary.timed_out === true) {
+    lines.push("Timed out: yes (wait cap reached before all sessions settled)");
+  }
+  if (summary.cost_limit_exceeded === true) {
+    lines.push("Cost limit exceeded: max_cost_usd reached; session tree auto-aborted");
+  }
 
   for (const session of summary.sessions) {
     const meta = [
@@ -385,6 +440,12 @@ export function formatWatchSummaryText(
       session.agent ?? "(default agent)",
     ].join(" | ");
     lines.push("", `Session: ${session.session_id} ("${session.title}")`, `Status: ${meta}`);
+    if (session.cost_limit_exceeded === true) {
+      lines.push("Cost limit exceeded: max_cost_usd reached; session tree auto-aborted");
+    }
+    if (session.timed_out === true) {
+      lines.push("Timed out: yes");
+    }
     if (session.response !== undefined) {
       lines.push(
         `Response: ${session.response}${session.response_truncated === true ? " [truncated]" : ""}`,
@@ -570,7 +631,8 @@ async function executeWatch(
       client,
       sessionIDs,
       mode: options.mode,
-      waitMs: undefined,
+      waitMs: options.timeoutMs,
+      maxCostUsd: options.maxCostUsd,
       effectiveMode: (sessionID) => modes.get(sessionID) ?? config.permissionMode,
       hooks: { signal: controller.signal },
       deps: {
@@ -640,6 +702,10 @@ async function executeWatch(
   const summary: WatchSummary = {
     mode: options.mode,
     status: overallStatus(summaries),
+    ...(result.timedOut ? { timed_out: true } : {}),
+    ...(result.results.some((outcome) => outcome.costLimitExceeded === true)
+      ? { cost_limit_exceeded: true }
+      : {}),
     sessions: summaries,
   };
 

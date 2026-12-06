@@ -387,6 +387,7 @@ export async function waitUntilSessionSettles(
   effectiveMode: PermissionMode,
   hooks: PromptProgressHooks,
   deps: WaiterDeps,
+  maxCostUsd?: number,
 ): Promise<void> {
   if (hooks.signal?.aborted) return;
 
@@ -432,6 +433,7 @@ export async function waitUntilSessionSettles(
     effectiveMode: resolvedMode,
     hooks,
     deps,
+    ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
     ...(deps.onMilestone !== undefined ? { onMilestone: deps.onMilestone } : {}),
     initialState: {
       sawBackgroundJobs: initialJobs.length > 0,

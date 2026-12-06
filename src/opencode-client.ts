@@ -692,6 +692,13 @@ export class OpenCodeBridgeService implements BridgeBackend {
           this.sessionModes.set(sessionID, effectiveMode);
         }
 
+        const maxCostUsd =
+          params.max_cost_usd !== undefined &&
+          Number.isFinite(params.max_cost_usd) &&
+          params.max_cost_usd > 0
+            ? params.max_cost_usd
+            : undefined;
+
         await waitUntilSessionSettles(
           client,
           sessionID,
@@ -699,6 +706,7 @@ export class OpenCodeBridgeService implements BridgeBackend {
           effectiveMode,
           hooks,
           this.getWaiterDeps(),
+          maxCostUsd,
         );
       }
 

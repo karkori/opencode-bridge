@@ -1,11 +1,18 @@
-import { handleCreateSession, loadModels } from "../api";
+import { handleCreateSession, loadModels, saveBridgeDefaults } from "../api";
 import { buildAgentChip, buildModelChip } from "../components/model-picker";
 import { openPopover } from "../components/popover";
 import { buildPromptPresetChips } from "../components/prompt-presets";
+import { showToast } from "../components/toast";
 import { buildViewHeader } from "../components/view-header";
 import { el, shortWorkspaceName } from "../dom";
 import { getBackTargetLabel, navigateBack } from "../router";
-import { getKnownWorkspaces, parseModelString, requestRender, state } from "../state";
+import {
+  composeModelString,
+  getKnownWorkspaces,
+  parseModelString,
+  requestRender,
+  state,
+} from "../state";
 import type { SessionTemplate } from "../types";
 
 function buildWorkspaceChip(): HTMLButtonElement {
@@ -173,15 +180,83 @@ function applySessionTemplate(template: SessionTemplate): void {
   requestRender();
 }
 
-function buildTemplatePillRow(): HTMLElement | null {
-  const templates =
+function currentSessionTemplates(): SessionTemplate[] {
+  return (
     state.bridgeDefaults.session_templates ??
     state.modelsData?.bridge_defaults?.session_templates ??
-    [];
-  if (templates.length === 0) return null;
+    []
+  );
+}
 
+function deriveTemplateName(): string {
+  const title = state.newTitle.trim();
+  if (title) return title.length > 60 ? `${title.slice(0, 57)}…` : title;
+  const cwd = state.newCwd.trim();
+  return cwd ? shortWorkspaceName(cwd) : "Workspace";
+}
+
+function buildTemplateFromCurrentSetup(): SessionTemplate {
+  const template: SessionTemplate = {
+    id: `tpl-${Date.now()}`,
+    name: deriveTemplateName(),
+    permission_mode: state.newPermissionMode,
+  };
+  const cwd = state.newCwd.trim();
+  if (cwd) template.cwd = cwd;
+  const model = composeModelString(state.newSel);
+  if (model) template.model = model;
+  const agent = state.newSel.agent.trim();
+  if (agent) template.agent = agent;
+  return template;
+}
+
+async function saveCurrentAsTemplate(): Promise<void> {
+  const template = buildTemplateFromCurrentSetup();
+  const next = [...currentSessionTemplates().filter((entry) => entry.id !== template.id), template];
+  try {
+    await saveBridgeDefaults({ session_templates: next });
+    if (state.error) {
+      showToast(`Template save failed: ${state.error}`, "error");
+      return;
+    }
+    showToast(`Saved template "${template.name}".`, "info");
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    showToast(`Template save failed: ${message}`, "error");
+  }
+}
+
+function buildSaveTemplateButton(): HTMLButtonElement {
+  const btn = el("button", "btn btn-sm btn-ghost", "Save as template");
+  btn.type = "button";
+  btn.title = "Save the current workspace, model, agent and permission as a template";
+  btn.style.marginLeft = "auto";
+  let saving = false;
+
+  btn.addEventListener("click", () => {
+    if (saving) return;
+    saving = true;
+    btn.disabled = true;
+    btn.textContent = "Saving…";
+    void saveCurrentAsTemplate().finally(() => {
+      saving = false;
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.textContent = "Save as template";
+      }
+    });
+  });
+
+  return btn;
+}
+
+function buildTemplatePillRow(): HTMLElement {
+  const templates = currentSessionTemplates();
   const row = el("div", "template-pill-row");
   row.append(el("span", "template-pill-label", "Templates"));
+  if (templates.length === 0) {
+    row.append(el("span", "muted", "No templates saved yet."));
+  }
   for (const template of templates) {
     const pill = el("button", "template-pill");
     pill.type = "button";
@@ -195,6 +270,7 @@ function buildTemplatePillRow(): HTMLElement | null {
     pill.addEventListener("click", () => applySessionTemplate(template));
     row.append(pill);
   }
+  row.append(buildSaveTemplateButton());
   return row;
 }
 
@@ -296,9 +372,7 @@ export function renderNewSessionView(container: HTMLElement): void {
   optionsBody.append(titleLabel, optsRow);
   optionsDetails.append(optionsBody);
 
-  wrap.append(top, presets);
-  if (templateRow) wrap.append(templateRow);
-  wrap.append(promptArea, chipsRow, optionsDetails);
+  wrap.append(top, presets, templateRow, promptArea, chipsRow, optionsDetails);
   container.append(wrap);
 
   setTimeout(() => {

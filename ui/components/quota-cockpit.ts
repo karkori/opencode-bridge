@@ -110,6 +110,10 @@ export function openQuotaCockpit(options: QuotaCockpitOptions): () => void {
   const tokens = detail.tokens;
   const total = totalTokens(tokens);
   const contextLimit = resolveContextLimit(detail.model, modelsData);
+  const cacheRead = tokens?.cache_read ?? 0;
+  const promptTokens = (tokens?.input ?? 0) + cacheRead;
+  const cacheHitPercent =
+    cacheRead > 0 && promptTokens > 0 ? Math.round((cacheRead / promptTokens) * 100) : null;
 
   const body = el("div");
   body.style.display = "flex";
@@ -142,8 +146,15 @@ export function openQuotaCockpit(options: QuotaCockpitOptions): () => void {
       "Cache write",
       tokens?.cache_write !== undefined ? formatCompactTokens(tokens.cache_write) : "—",
     ),
-    buildTokenRow("Total", tokens ? formatCompactTokens(total) : "—", true),
   );
+
+  if (cacheHitPercent !== null) {
+    const cacheRow = buildTokenRow("Cache efficiency", `${cacheHitPercent}%`);
+    cacheRow.title = `Cache hit ratio: ${cacheHitPercent}% of prompt tokens were served from cache.`;
+    tokensCard.append(cacheRow);
+  }
+
+  tokensCard.append(buildTokenRow("Total", tokens ? formatCompactTokens(total) : "—", true));
 
   if (contextLimit !== null && tokens && total > 0) {
     const percent = (total / contextLimit) * 100;

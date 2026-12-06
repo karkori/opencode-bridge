@@ -32,6 +32,14 @@ const inputSchema = z.object({
     .describe(
       "Optional max wait in ms if the session (or its background jobs) is still running (default: 0 = instant snapshot). Returns immediately as soon as OpenCode finishes — never blocks once idle.",
     ),
+  max_cost_usd: z
+    .number()
+    .positive()
+    .finite()
+    .optional()
+    .describe(
+      "Optional USD ceiling enforced only while wait_ms is active: warns at 80% and auto-aborts the session tree at 100%.",
+    ),
 });
 
 const outputSchema = z.object({
@@ -123,6 +131,7 @@ export function registerSessionStatusTool(server: McpServer, deps: ToolDeps): vo
           ...(args.messages_limit !== undefined ? { messages_limit: args.messages_limit } : {}),
           ...(args.include_diff !== undefined ? { include_diff: args.include_diff } : {}),
           ...(args.wait_ms !== undefined ? { wait_ms: args.wait_ms } : {}),
+          ...(args.max_cost_usd !== undefined ? { max_cost_usd: args.max_cost_usd } : {}),
         },
         progress,
       );

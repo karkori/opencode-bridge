@@ -668,7 +668,7 @@ describe("Bundled stdio binary smoke test", () => {
       const serverInfo = init.result?.["serverInfo"] as
         { name?: string; version?: string } | undefined;
       expect(serverInfo?.name).toBe(SERVER_NAME);
-      expect(serverInfo?.version).toBe("1.1.0");
+      expect(serverInfo?.version).toBe("1.2.0");
       expect(serverInfo?.version).toBe(SERVER_VERSION);
       expect(client.getStderr()).toContain("[opencode-bridge]");
 

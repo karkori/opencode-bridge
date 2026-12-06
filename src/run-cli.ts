@@ -30,12 +30,18 @@ import type {
   SessionStatusResult,
 } from "./opencode/types.js";
 import { resolveDefaultDataDir } from "./preferences.js";
-import { formatModelRef, parseModelSpec, resolveAndValidateCwd } from "./security.js";
+import {
+  assertValidSessionId,
+  formatModelRef,
+  parseModelSpec,
+  resolveAndValidateCwd,
+} from "./security.js";
 
 export interface RunCliOptions {
   readonly cwd: string;
   readonly prompt?: string;
   readonly promptFile?: string;
+  readonly sessionId?: string;
   readonly model?: string;
   readonly agent?: string;
   readonly permissionMode?: "safe" | "readonly";
@@ -44,6 +50,7 @@ export interface RunCliOptions {
   readonly dataDir?: string;
   readonly worktree: boolean;
   readonly json: boolean;
+  readonly ndjson: boolean;
   readonly includeDiff: boolean;
 }
 
@@ -108,11 +115,30 @@ export class RunCliArgumentError extends Error {
   }
 }
 
+export const RUN_USAGE = [
+  "Usage: opencode-bridge run --cwd=<path> (--prompt=<text> | --prompt-file=<path>) [options]",
+  "",
+  "Options:",
+  "  --session-id=<ses_...>   Resume an existing session instead of creating one.",
+  "  --ndjson                 Stream redacted newline-delimited JSON events to stdout.",
+  "  --json                   Print the final summary as a single JSON object.",
+  "  --model=<provider/model[#variant]>",
+  "  --agent=<name>",
+  "  --permission-mode=<safe|readonly>",
+  "  --worktree               Create a Git worktree for the session (not valid with --session-id).",
+  "  --no-diff                Omit the bounded diff from the summary.",
+  "  --max-cost-usd=<usd>",
+  "  --timeout-ms=<ms>",
+  "  --data-dir=<path>",
+  "  --help, -h               Show this help.",
+].join("\n");
+
 const MAX_TIMEOUT_MS = 86_400_000; // 24 hours
 const VALUE_FLAGS = new Set([
   "--cwd",
   "--prompt",
   "--prompt-file",
+  "--session-id",
   "--model",
   "--agent",
   "--permission-mode",
@@ -210,6 +236,7 @@ export function parseRunCliArgs(argv: readonly string[]): RunCliOptions {
   let cwd: string | undefined;
   let prompt: string | undefined;
   let promptFile: string | undefined;
+  let sessionId: string | undefined;
   let model: string | undefined;
   let agent: string | undefined;
   let permissionMode: "safe" | "readonly" | undefined;
@@ -218,6 +245,7 @@ export function parseRunCliArgs(argv: readonly string[]): RunCliOptions {
   let dataDir: string | undefined;
   let worktree = false;
   let json = false;
+  let ndjson = false;
   let includeDiff = true;
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -230,6 +258,10 @@ export function parseRunCliArgs(argv: readonly string[]): RunCliOptions {
     }
     if (raw === "--json") {
       json = true;
+      continue;
+    }
+    if (raw === "--ndjson") {
+      ndjson = true;
       continue;
     }
     if (raw === "--no-diff") {
@@ -260,6 +292,13 @@ export function parseRunCliArgs(argv: readonly string[]): RunCliOptions {
         break;
       case "--prompt-file":
         promptFile = parsed.value;
+        break;
+      case "--session-id":
+        try {
+          sessionId = assertValidSessionId(parsed.value);
+        } catch (error) {
+          throw new RunCliArgumentError(errorMessage(error));
+        }
         break;
       case "--model":
         model = normalizeModelSpec(parsed.value);
@@ -300,11 +339,22 @@ export function parseRunCliArgs(argv: readonly string[]): RunCliOptions {
   if (prompt === undefined && promptFile === undefined) {
     throw new RunCliArgumentError("run requires --prompt=<text> or --prompt-file=<path>.");
   }
+  if (sessionId !== undefined && worktree) {
+    throw new RunCliArgumentError(
+      "--session-id cannot be combined with --worktree; resume an existing session or create a new worktree, not both.",
+    );
+  }
+  if (json && ndjson) {
+    throw new RunCliArgumentError(
+      "--json and --ndjson are mutually exclusive; choose one output format.",
+    );
+  }
 
   return {
     cwd,
     ...(prompt !== undefined ? { prompt } : {}),
     ...(promptFile !== undefined ? { promptFile } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(agent !== undefined ? { agent } : {}),
     ...(permissionMode !== undefined ? { permissionMode } : {}),
@@ -313,6 +363,7 @@ export function parseRunCliArgs(argv: readonly string[]): RunCliOptions {
     ...(dataDir !== undefined ? { dataDir } : {}),
     worktree,
     json,
+    ndjson,
     includeDiff,
   };
 }
@@ -418,6 +469,11 @@ export async function runHeadlessCommand(
     options.config?.password,
   ];
 
+  if (argv.includes("--help") || argv.includes("-h")) {
+    writeOut(RUN_USAGE);
+    return 0;
+  }
+
   let parsed: RunCliOptions;
   try {
     parsed = parseRunCliArgs(argv);
@@ -503,10 +559,23 @@ export async function runHeadlessCommand(
 
   let backend: RunCliBackend | undefined = options.backend;
   let created: CreateSessionResult | undefined;
+  let sessionId: string | undefined = parsed.sessionId;
   let result: PromptSessionResult | undefined;
   let failure: string | undefined;
   let costUsd: number | undefined;
   let status: RunCliFinalStatus = "failed";
+
+  const currentSecrets = (): readonly (string | undefined)[] => {
+    const merged = new Set<string>(secrets);
+    try {
+      for (const secret of backend?.getActiveSecrets?.() ?? []) {
+        if (secret !== undefined && secret.length > 0) merged.add(secret);
+      }
+    } catch {
+      // Best-effort only.
+    }
+    return [...merged];
+  };
 
   try {
     try {
@@ -522,18 +591,47 @@ export async function runHeadlessCommand(
         // Discovery secrets are best-effort; never fail the run over them.
       }
 
-      created = await backend.createSession({
-        cwd,
-        ...(parsed.model !== undefined ? { model: parsed.model } : {}),
-        ...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
-        ...(parsed.permissionMode !== undefined ? { permission_mode: parsed.permissionMode } : {}),
-        ...(parsed.worktree ? { worktree: true } : {}),
-      });
+      if (sessionId === undefined) {
+        created = await backend.createSession({
+          cwd,
+          ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+          ...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
+          ...(parsed.permissionMode !== undefined
+            ? { permission_mode: parsed.permissionMode }
+            : {}),
+          ...(parsed.worktree ? { worktree: true } : {}),
+        });
+        sessionId = created.session_id;
+      }
+
+      if (parsed.ndjson) {
+        writeOut(
+          JSON.stringify(
+            redactObjectStrings(
+              { type: "started", session_id: sessionId, cwd: created?.cwd ?? cwd },
+              currentSecrets(),
+            ),
+          ),
+        );
+      }
 
       if (!controller.signal.aborted) {
+        const promptHooks: PromptProgressHooks = parsed.ndjson
+          ? {
+              signal: controller.signal,
+              onProgress: (step, message) => {
+                writeOut(
+                  JSON.stringify(
+                    redactObjectStrings({ type: "progress", step, message }, currentSecrets()),
+                  ),
+                );
+              },
+            }
+          : { signal: controller.signal };
+
         result = await backend.promptSession(
           {
-            session_id: created.session_id,
+            session_id: sessionId,
             prompt: promptText,
             wait: true,
             include_diff: parsed.includeDiff,
@@ -542,7 +640,7 @@ export async function runHeadlessCommand(
             ...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
             ...(parsed.maxCostUsd !== undefined ? { max_cost_usd: parsed.maxCostUsd } : {}),
           },
-          { signal: controller.signal },
+          promptHooks,
         );
       }
     } catch (error) {
@@ -552,45 +650,33 @@ export async function runHeadlessCommand(
     // A timeout, a signal or a thrown prompt error can leave work running in
     // the daemon. Headless runs must not leak that work into CI.
     const sessionToAbort =
-      created !== undefined &&
+      sessionId !== undefined &&
       result?.cost_limit_exceeded !== true &&
       (receivedSignal !== undefined ||
         result === undefined ||
         result.status === "running" ||
         result.status === "cancelled" ||
         result.status === "interrupted")
-        ? created
+        ? sessionId
         : undefined;
 
     if (sessionToAbort !== undefined) {
       try {
-        await backend?.abortSession?.({ session_id: sessionToAbort.session_id });
+        await backend?.abortSession?.({ session_id: sessionToAbort });
       } catch (error) {
         logger.warn("Failed to abort the headless OpenCode session", {
-          session_id: sessionToAbort.session_id,
+          session_id: sessionToAbort,
           error: redactSecrets(errorMessage(error), getSecrets()),
         });
       }
     }
 
-    const currentSecrets = (): readonly (string | undefined)[] => {
-      const merged = new Set<string>(secrets);
-      try {
-        for (const secret of backend?.getActiveSecrets?.() ?? []) {
-          if (secret !== undefined && secret.length > 0) merged.add(secret);
-        }
-      } catch {
-        // Best-effort only.
-      }
-      return [...merged];
-    };
-
     status = resolveFinalStatus(result, failure, receivedSignal);
 
-    if (created !== undefined) {
+    if (sessionId !== undefined) {
       try {
         const statusInfo = await backend?.getSessionStatus?.({
-          session_id: created.session_id,
+          session_id: sessionId,
           messages_limit: 1,
           include_diff: false,
         });
@@ -618,9 +704,9 @@ export async function runHeadlessCommand(
       status,
       duration_ms: Math.max(0, Math.round(now() - startedAt)),
       cwd: created?.cwd ?? cwd,
+      ...(sessionId !== undefined ? { session_id: sessionId } : {}),
       ...(created !== undefined
         ? {
-            session_id: created.session_id,
             title: created.title,
             permission_mode: created.permission_mode,
           }
@@ -646,9 +732,12 @@ export async function runHeadlessCommand(
     };
 
     const finalSecrets = currentSecrets();
-    const output = parsed.json
-      ? JSON.stringify(redactObjectStrings(summary, finalSecrets))
-      : redactSecrets(formatHeadlessRunSummary(summary), finalSecrets);
+    const redactedSummary = redactObjectStrings(summary, finalSecrets);
+    const output = parsed.ndjson
+      ? JSON.stringify({ type: "result", ...redactedSummary })
+      : parsed.json
+        ? JSON.stringify(redactedSummary)
+        : redactSecrets(formatHeadlessRunSummary(summary), finalSecrets);
     try {
       writeOut(output);
     } catch (error) {
