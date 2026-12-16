@@ -96,6 +96,14 @@ flowchart LR
 
 The bridge is a single self-contained bundle (no `node_modules`): an MCP v2 server, the `/opencode` skill, and an MCP App panel. It talks to OpenCode through the official `@opencode/client`.
 
+## Terms of Service & compliance
+
+`opencode-bridge` is designed to operate strictly within Google Antigravity's official extension model:
+
+- **One-way delegation from inside Antigravity:** The plugin runs inside the official Google Antigravity client via the standard Antigravity Plugin and MCP v2 specifications. It does **not** expose Antigravity quotas or models to external harnesses (it is the opposite of unofficial auth proxies that route Google subscriptions into third-party agents).
+- **Zero Google credential handling:** The bridge never reads, extracts, or forwards Google OAuth tokens, never patches the Antigravity binary, and never wraps `agy` in an external agent loop. It only communicates with your configured OpenCode daemon.
+- **Third-party provider terms & privacy:** You are responsible for complying with the terms of service and data-retention policies of any plan or provider you connect through OpenCode (e.g., OpenCode Go, API keys, or free-tier models). Avoid sending proprietary code to models or accounts whose privacy settings do not match your workspace policy.
+
 ## Troubleshooting
 
 <details>
