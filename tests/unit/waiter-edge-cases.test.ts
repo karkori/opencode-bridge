@@ -269,6 +269,58 @@ describe("enqueueAndWaitForPrompt", () => {
     expect(client.session.interrupt).not.toHaveBeenCalled();
   });
 
+  it("attaches actionable guidance note when provider rejects a tool name > 64 chars", async () => {
+    const ready = deferred<void>();
+    const release = inboxReady(ready);
+    const client = makeClient({
+      subscribe: createEventStream({
+        ready: ready.promise,
+        events: [
+          {
+            event: {
+              type: "session.execution.failed",
+              data: {
+                sessionID: SESSION_ID,
+                error: {
+                  message: "AI.Error.InvalidRequest: `name` must be at most 64 characters, got 72",
+                },
+              },
+            },
+            delayMs: 5,
+          },
+        ],
+      }),
+      session: {
+        prompt: vi.fn().mockImplementation(() => {
+          release();
+          return Promise.resolve({
+            id: "inbox_1",
+            type: "user",
+            time: { created: Date.now() },
+          });
+        }),
+      },
+    });
+
+    const result = await enqueueAndWaitForPrompt(
+      client,
+      {
+        sessionID: SESSION_ID,
+        promptText: "run",
+        timeoutMs: 400,
+        includeDiff: false,
+        effectiveMode: "safe",
+        hooks: {},
+      },
+      waiterDeps({ pollIntervalMs: 15 }),
+    );
+
+    expect(result.status).toBe("failed");
+    expect(result.error).toContain("at most 64 characters, got 72");
+    expect(result.note).toContain("exceeding 64 characters");
+    expect(result.note).toContain("do NOT switch models");
+  });
+
   it("maps SSE session.execution.interrupted to an interrupted result", async () => {
     const ready = deferred<void>();
     const release = inboxReady(ready);

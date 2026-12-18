@@ -7,6 +7,7 @@ import { loadConfig } from "../../src/config.js";
 import { LiveStatusStore } from "../../src/live-status.js";
 import { createLogger } from "../../src/logger.js";
 import { OpenCodeBridgeService } from "../../src/opencode-client.js";
+import { PreferencesStore } from "../../src/preferences.js";
 
 const silentLogger = createLogger({ level: "error", write: () => undefined });
 
@@ -1672,6 +1673,49 @@ describe("OpenCodeBridgeService live status wiring", () => {
       expect(healed?.status).toBe("failed");
       expect(healed?.phase).toBe("failed");
       expect(healed?.completed_at).toBeDefined();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("warns in note when opencode_prompt overrides pinned bridge_defaults.default_model", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "opencode-bridge-pref-warn-"));
+    try {
+      const config = loadConfig({});
+      const preferences = new PreferencesStore(dir, silentLogger);
+      await preferences.update({ default_model: "opencode-go/muse-ember-1.1#max" }, config);
+
+      const fakeClient = {
+        session: {
+          get: vi.fn().mockResolvedValue(baseSession({ id: "ses_override1" })),
+          switchModel: vi.fn().mockResolvedValue(undefined),
+          prompt: vi
+            .fn()
+            .mockResolvedValue({ id: "inbox_1", type: "user", time: { created: Date.now() } }),
+        },
+      } as unknown as OpenCodeClient;
+
+      const service = new OpenCodeBridgeService(config, silentLogger, preferences, {
+        client: fakeClient,
+      });
+
+      const overridden = await service.promptSession({
+        session_id: "ses_override1",
+        prompt: "Inspect repo",
+        model: "opencode-go/gemini-4-argon#high",
+        wait: false,
+      });
+      expect(overridden.note).toContain(
+        'Warning: opencode_prompt overrode pinned bridge_defaults.default_model ("opencode-go/muse-ember-1.1#max") with "opencode-go/gemini-4-argon#high"',
+      );
+
+      const matched = await service.promptSession({
+        session_id: "ses_override1",
+        prompt: "Inspect repo",
+        model: "opencode-go/muse-ember-1.1#max",
+        wait: false,
+      });
+      expect(matched.note).not.toContain("overrode pinned bridge_defaults.default_model");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

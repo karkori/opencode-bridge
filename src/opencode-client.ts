@@ -597,9 +597,23 @@ export class OpenCodeBridgeService implements BridgeBackend {
     const includeDiff = params.include_diff ?? true;
 
     let parsedModel: ParsedModelRef | undefined;
+    let modelOverrideWarning: string | undefined;
     if (params.model !== undefined && params.model.trim().length > 0) {
       parsedModel = parseModelSpec(params.model);
-      assertModelAllowed(formatModelRef(parsedModel) ?? params.model, this.config);
+      const normalizedModel = formatModelRef(parsedModel) ?? params.model;
+      assertModelAllowed(normalizedModel, this.config);
+      const defaults = await this.getBridgeDefaults();
+      if (defaults.default_model !== undefined && normalizedModel !== defaults.default_model) {
+        modelOverrideWarning =
+          `Warning: opencode_prompt overrode pinned bridge_defaults.default_model ` +
+          `("${defaults.default_model}") with "${normalizedModel}". ` +
+          `Never switch away from the user's default model after an error without explicit approval.`;
+        this.logger.warn("opencode_prompt overriding pinned bridge_defaults.default_model", {
+          session_id: sessionID,
+          default_model: defaults.default_model,
+          requested_model: normalizedModel,
+        });
+      }
     }
 
     const executePreFlight = async () => {
@@ -674,10 +688,12 @@ export class OpenCodeBridgeService implements BridgeBackend {
             pre.maxCostUsd !== undefined
               ? " max_cost_usd is only enforced while waiting (wait: true)."
               : "";
-          const note =
+          const baseNote =
             watchHint.length > 0
               ? `Prompt enqueued asynchronously (wait=false).${watchHint} (or call opencode_session_status / opencode_abort).${costHint}`
               : `Prompt enqueued asynchronously (wait=false). Call opencode_session_status to check progress or opencode_abort to cancel.${costHint}`;
+          const note =
+            modelOverrideWarning !== undefined ? `${baseNote} ${modelOverrideWarning}` : baseNote;
           return {
             cancelled: false as const,
             asyncResult: {
@@ -705,11 +721,19 @@ export class OpenCodeBridgeService implements BridgeBackend {
         return prepared.asyncResult;
       }
 
-      return enqueueAndWaitForPrompt(
+      const result = await enqueueAndWaitForPrompt(
         prepared.client,
         prepared.enqueueOptions,
         this.getWaiterDeps(),
       );
+      if (modelOverrideWarning === undefined) {
+        return result;
+      }
+      const mergedNote = [result.note, modelOverrideWarning].filter(Boolean).join(" ");
+      return {
+        ...result,
+        note: mergedNote,
+      };
     };
 
     return runTurn();

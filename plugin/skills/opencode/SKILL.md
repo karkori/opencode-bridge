@@ -24,9 +24,11 @@ Use the `opencode-bridge` MCP tools (exposed by the `opencode-bridge_opencode-br
 2. **Pass the right target `cwd`:**
    - Pass the absolute path of the active workspace when calling `opencode_list_models`, `opencode_list_sessions`, or `opencode_create_session` so OpenCode loads the right repository and `AGENTS.md`.
    - If the active workspace is a multi-repo container (e.g., `workspace/repos/<service>`) and the user's request targets a single service/repository inside it, pass that **specific repository directory** as `cwd` so OpenCode inherits its exact toolchain, `.tool-versions`, and git root.
-3. **Respect the user's pinned Bridge Default & never guess exact model IDs:**
+3. **Respect the user's pinned Bridge Default & NEVER switch models silently:**
    - If the user did **not** specify a model, **omit `model`** when calling `opencode_create_session` so OpenCode Bridge automatically applies the user's pinned default model and effort level (configured in the OpenCode panel) or falls back to OpenCode's native default.
    - If the user asks for a specific model family or wants to pick a model, call `opencode_list_models` first to inspect exact `provider/model` IDs, available `#variant` effort levels, and any pinned `bridge_defaults`.
+   - **NEVER switch models or providers on your own after an error:** if `bridge_defaults`, OpenCode's default model, or the requested model fails for **any** reason (e.g. tool-name length limit like `` `name` must be at most 64 characters ``, quota/rate limit, provider error, or unavailability), **STOP immediately**, report the exact error and `session_id` to the user, and **ask the user** how they want to proceed before using any other model or provider.
+   - **NEVER launch silent probe/test prompts** (e.g. `"Reply OK"`, `"Test"`) against paid or quota-limited models to probe which model works without explicit user authorization.
 4. **Strict session scoping & context hygiene (`session_id`):**
    - Start a new task with `opencode_create_session` (omit `title` to let OpenCode auto-generate one, or pass a concise title in the user's language) and save the returned `session_id` (`ses_...`).
    - For direct follow-up turns on the **same task**, **reuse that exact `session_id`** in `opencode_prompt` — e.g., fixing a lint/test failure in that same change, answering a clarification, or iterating on the same module. Never create a brand-new session for every follow-up turn unless the user asks for a fresh session.
@@ -135,6 +137,8 @@ fixes, several candidate approaches), never serialize them inside a single sessi
 
    `--all` waits for every session; `--any` wakes on the first terminal event (useful for
    racing models).
+
+> **Hard guardrail on parallel fan-out:** **NEVER** re-launch multiple parallel sessions after a failure or with a substitute model without explicit user approval. On paid or quota-limited providers (`opencode-go`, `anthropic`, `openai`, `openrouter`, etc.), never fan out in parallel unless the user explicitly approved the exact model and session count (and pass `max_cost_usd` when budgeting or fanning out).
 
 ### `/opencode compare`
 

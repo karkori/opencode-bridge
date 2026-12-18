@@ -20,6 +20,19 @@ import type { MilestoneSnapshot } from "./milestones.js";
 import { superviseSession } from "./supervisor.js";
 import type { PromptProgressHooks, PromptSessionResult } from "./types.js";
 
+const TOOL_NAME_LIMIT_ERROR_RE = /`?name`?\s+must be at most 64 characters/i;
+
+function buildErrorGuidanceNote(error: string | undefined): string | undefined {
+  if (!error) return undefined;
+  if (TOOL_NAME_LIMIT_ERROR_RE.test(error)) {
+    return (
+      "Provider rejected an MCP tool name exceeding 64 characters (e.g. a remote MCP server tool with a long prefix). " +
+      "Stop and report this error to the user—do NOT switch models or retry in parallel without explicit user approval."
+    );
+  }
+  return undefined;
+}
+
 export function formatSafeError(error: unknown, secrets: readonly (string | undefined)[]): string {
   const raw = error instanceof Error ? error.message : String(error);
   return redactSecrets(raw, secrets);
@@ -364,6 +377,7 @@ export async function enqueueAndWaitForPrompt(
       : undefined;
   const modelStr = formatModelRef(finalAssistant?.model ?? sessionInfo.model);
   const agentStr = finalAssistant?.agent ?? sessionInfo.agent;
+  const errorNote = buildErrorGuidanceNote(executionError);
 
   return {
     session_id: sessionID,
@@ -376,6 +390,7 @@ export async function enqueueAndWaitForPrompt(
     ...(executionError !== undefined ? { error: executionError } : {}),
     ...(loop.deniedPermissions.length > 0 ? { denied_permissions: loop.deniedPermissions } : {}),
     ...(diffSummary !== undefined ? { diff: diffSummary } : {}),
+    ...(errorNote !== undefined ? { note: errorNote } : {}),
     ...(loop.costLimitExceeded ? { cost_limit_exceeded: true } : {}),
   };
 }
